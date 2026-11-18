@@ -2,9 +2,46 @@ import { z } from "zod";
 
 export const API_VERSION = 1;
 export const ErrorResponseSchema = z.object({ error: z.object({ code: z.string(), message: z.string() }) });
+const providerUrl = z.url().refine(value => {
+  const url = new URL(value);
+  return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash;
+}).transform(value => value.replace(/\/+$/, ""));
+export const ProviderInputSchema = z.strictObject({
+  name: z.string().trim().min(1).max(80), protocol: z.literal("openai-chat"), baseUrl: providerUrl,
+  // Omitted on edit = retain; empty = remove; a value = replace. Never returned.
+  apiKey: z.string().trim().max(8192).refine(value => !/[\r\n\0]/.test(value)).optional(),
+  maxTokensField: z.enum(["max_tokens", "max_completion_tokens"]),
+});
+export const ProviderDetailsSchema = ProviderInputSchema.omit({ apiKey: true }).extend({ id: z.uuid(), hasApiKey: z.boolean() });
+export const ProviderListSchema = z.array(ProviderDetailsSchema);
+export type ProviderInput = z.infer<typeof ProviderInputSchema>;
+export type ProviderDetails = z.infer<typeof ProviderDetailsSchema>;
+export const ModelParametersSchema = z.strictObject({
+  temperature: z.number().min(0).max(2).optional(),
+  topP: z.number().min(0).max(1).optional(),
+  maxOutputTokens: z.number().int().min(1).max(2_147_483_647).optional(),
+});
+export const ModelPolicyInputSchema = z.strictObject({
+  name: z.string().trim().min(1).max(80), providerId: z.uuid(), model: z.string().trim().min(1).max(256), parameters: ModelParametersSchema,
+});
+export const ModelPolicySchema = ModelPolicyInputSchema.extend({ id: z.uuid() });
+export const ModelUsageSchema = z.enum(["default", "chat", "title"]);
+export const ModelUsageInputSchema = z.strictObject({ primaryPolicyId: z.uuid().nullable() });
+export const ModelUsageDetailsSchema = ModelUsageInputSchema.extend({ usage: ModelUsageSchema });
+export const ModelSettingsSchema = z.object({
+  providers: ProviderListSchema, policies: z.array(ModelPolicySchema), usages: z.array(ModelUsageDetailsSchema),
+});
+export const PolicySnapshotSchema = ModelPolicySchema.extend({ providerName: z.string(), maxTokensField: z.enum(["max_tokens", "max_completion_tokens"]) });
+export type ModelParameters = z.infer<typeof ModelParametersSchema>;
+export type ModelPolicyInput = z.infer<typeof ModelPolicyInputSchema>;
+export type ModelPolicy = z.infer<typeof ModelPolicySchema>;
+export type ModelUsage = z.infer<typeof ModelUsageSchema>;
+export type ModelUsageInput = z.infer<typeof ModelUsageInputSchema>;
+export type ModelSettings = z.infer<typeof ModelSettingsSchema>;
+export type PolicySnapshot = z.infer<typeof PolicySnapshotSchema>;
 export const ServerInfoSchema = z.object({
   version: z.literal(API_VERSION),
-  providers: z.array(z.object({ id: z.string(), protocol: z.string() })),
+  chatPolicy: z.object({ id: z.uuid(), name: z.string() }).nullable(),
   tools: z.array(z.string()),
 });
 export const ModelsSchema = z.array(z.object({ id: z.string(), name: z.string() }));
@@ -13,6 +50,7 @@ export const ConversationsSchema = z.array(ConversationSchema);
 export const RunStatusSchema = z.enum(["running", "completed", "failed", "cancelled", "limited", "interrupted"]);
 export const RunSchema = z.object({
   id: z.string(), conversationId: z.string(), requestId: z.string(), providerId: z.string(), model: z.string(),
+  policy: PolicySnapshotSchema.optional(),
   status: RunStatusSchema, text: z.string(), reasoning: z.string(), turns: z.number(),
   tools: z.array(z.object({
     callId: z.string(), name: z.string(), arguments: z.string(),
@@ -32,7 +70,6 @@ export const ConversationDetailSchema = z.object({
 });
 export const SubmitMessageSchema = z.strictObject({
   requestId: z.uuid(), text: z.string().trim().min(1).max(32_000),
-  providerId: z.string().min(1), model: z.string().min(1).max(256),
 });
 export type ServerInfo = z.infer<typeof ServerInfoSchema>;
 export type Conversation = z.infer<typeof ConversationSchema>;

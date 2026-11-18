@@ -1,8 +1,8 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
-import { API_VERSION, SubmitMessageSchema, type RunSnapshot } from "../api/contracts.ts";
-import { ProviderError, type ProviderRegistry } from "../provider/index.ts";
+import { API_VERSION, ProviderInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema, type RunSnapshot } from "../api/contracts.ts";
+import { ProviderError, ModelConfigurationError, type ModelConfiguration } from "../provider/index.ts";
 import { ApplicationError, type RunService } from "../runs/index.ts";
 
 function authenticate(request: IncomingMessage, token: string): boolean {
@@ -25,9 +25,9 @@ async function body(request: IncomingMessage): Promise<unknown> {
   catch { throw new ApplicationError(400, "json", "JSON 格式不正确。"); }
 }
 
-export function createBackendServer(options: { token: string; service: RunService; providers: ProviderRegistry; toolNames: string[] }) {
+export function createBackendServer(options: { token: string; service: RunService; models: ModelConfiguration; toolNames: string[] }) {
   if (options.token.length < 24) throw new Error("Backend token must contain at least 24 characters");
-  const { service, providers } = options;
+  const { service, models } = options;
   const server = createServer((request, response) => {
     const json = (status: number, value: unknown) => {
       response.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
@@ -40,16 +40,38 @@ export function createBackendServer(options: { token: string; service: RunServic
       if (parts[0] !== "api" || parts[1] !== "v1") throw new ApplicationError(404, "not-found", "接口不存在或版本不受支持。");
       const method = request.method;
       if (method === "GET" && parts.length === 3 && parts[2] === "info") {
-        return json(200, { version: API_VERSION, providers: providers.list(), tools: options.toolNames });
+        const policy = models.effectivePolicy("chat");
+        return json(200, { version: API_VERSION, chatPolicy: policy ? { id: policy.id, name: policy.name } : null, tools: options.toolNames });
       }
-      if (method === "GET" && parts.length === 5 && parts[2] === "providers" && parts[4] === "models") {
-        let provider;
-        try { provider = providers.get(parts[3]!); } catch { throw new ApplicationError(404, "provider", "模型服务不存在。"); }
-        const controller = new AbortController();
-        const cancel = () => controller.abort();
-        response.once("close", cancel);
-        try { return json(200, await provider.listModels({ timeoutMs: 15_000, signal: controller.signal })); }
-        finally { response.off("close", cancel); }
+      if (parts.length === 3 && parts[2] === "model-settings" && method === "GET") return json(200, models.settings());
+      if (parts[2] === "providers") {
+        if (parts.length === 3 && method === "GET") return json(200, models.list());
+        if (parts.length === 3 && method === "POST") return json(201, await models.saveProvider(ProviderInputSchema.parse(await body(request))));
+        if (parts.length === 4 && parts[3] === "test" && method === "POST") return json(200, await models.testProvider(ProviderInputSchema.parse(await body(request))));
+        if (parts[3] && parts.length >= 4) {
+          const id = z.uuid().parse(parts[3]);
+          if (parts.length === 4 && method === "PUT") return json(200, await models.saveProvider(ProviderInputSchema.parse(await body(request)), id));
+          if (parts.length === 4 && method === "DELETE") { await models.removeProvider(id); return json(200, {}); }
+          if (parts.length === 5 && parts[4] === "test" && method === "POST") return json(200, await models.testProvider(ProviderInputSchema.parse(await body(request)), id));
+          if (parts.length === 5 && parts[4] === "models" && method === "GET") {
+            const controller = new AbortController();
+            const cancel = () => controller.abort(); response.once("close", cancel);
+            try { return json(200, await models.models(id, controller.signal)); }
+            finally { response.off("close", cancel); }
+          }
+        }
+      }
+      if (parts[2] === "model-policies") {
+        if (parts.length === 3 && method === "POST") return json(201, await models.savePolicy(ModelPolicyInputSchema.parse(await body(request))));
+        if (parts.length === 4) {
+          const id = z.uuid().parse(parts[3]);
+          if (method === "PUT") return json(200, await models.savePolicy(ModelPolicyInputSchema.parse(await body(request)), id));
+          if (method === "DELETE") { await models.removePolicy(id); return json(200, {}); }
+        }
+      }
+      if (parts[2] === "model-usages" && parts.length === 4 && method === "PUT") {
+        await models.setUsage(ModelUsageSchema.parse(parts[3]), ModelUsageInputSchema.parse(await body(request)));
+        return json(200, {});
       }
       if (parts[2] === "conversations") {
         if (parts.length === 3 && method === "GET") return json(200, service.listConversations());
@@ -93,6 +115,7 @@ export function createBackendServer(options: { token: string; service: RunServic
     })().catch(error => {
       if (response.headersSent) { response.destroy(); return; }
       if (error instanceof ApplicationError) return json(error.status, { error: { code: error.code, message: error.message } });
+      if (error instanceof ModelConfigurationError) return json(error.status, { error: { code: "model-configuration", message: error.message } });
       if (error instanceof z.ZodError || error instanceof URIError) return json(400, { error: { code: "invalid-request", message: "请求参数不正确。" } });
       if (error instanceof ProviderError) return json(502, { error: { code: error.code, message: error.message } });
       json(500, { error: { code: "internal", message: "后端暂时无法完成请求。" } });

@@ -1,4 +1,4 @@
-import type { Conversation, ConversationDetail, RunSnapshot, ServerInfo, SubmitMessage } from "../api/contracts.ts";
+import type { ModelSettings, ModelPolicyInput, ModelPolicy, ModelUsage, ModelUsageInput, Conversation, ConversationDetail, ProviderDetails, ProviderInput, RunSnapshot, ServerInfo, SubmitMessage } from "../api/contracts.ts";
 
 export interface ConnectionInput { baseUrl: string; token: string }
 export interface ConnectionState { state: "connected" | "disconnected" | "reconnecting"; message?: string }
@@ -10,6 +10,15 @@ export interface DesktopBridge {
   restore(): Promise<BridgeResult<ServerInfo | undefined>>;
   connect(input: ConnectionInput): Promise<BridgeResult<ServerInfo>>;
   models(providerId: string): Promise<BridgeResult<{ id: string; name: string }[]>>;
+  info(): Promise<BridgeResult<ServerInfo>>;
+  modelSettings(): Promise<BridgeResult<ModelSettings>>;
+  savePolicy(input: ModelPolicyInput, id?: string): Promise<BridgeResult<ModelPolicy>>;
+  deletePolicy(id: string): Promise<BridgeResult<Record<string, never>>>;
+  setUsage(usage: ModelUsage, input: ModelUsageInput): Promise<BridgeResult<Record<string, never>>>;
+  providers(): Promise<BridgeResult<ProviderDetails[]>>;
+  saveProvider(input: ProviderInput, id?: string): Promise<BridgeResult<ProviderDetails>>;
+  deleteProvider(id: string): Promise<BridgeResult<Record<string, never>>>;
+  testProvider(input: ProviderInput, id?: string): Promise<BridgeResult<{ id: string; name: string }[]>>;
   conversations(): Promise<BridgeResult<Conversation[]>>;
   createConversation(): Promise<BridgeResult<Conversation>>;
   conversation(id: string): Promise<BridgeResult<ConversationDetail>>;

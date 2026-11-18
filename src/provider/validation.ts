@@ -38,6 +38,7 @@ const requestSchema = z.strictObject({
   toolChoice: z.union([z.enum(["auto", "none", "required"]), z.strictObject({ name: toolName })]).optional(),
   maxOutputTokens: z.number().int().positive().optional(),
   temperature: z.number().min(0).max(2).optional(),
+  topP: z.number().min(0).max(1).optional(),
 });
 
 export function parseConfig(input: ProviderConfig): ProviderConfig {

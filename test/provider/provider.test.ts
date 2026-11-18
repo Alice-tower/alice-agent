@@ -244,6 +244,25 @@ test("does not follow redirects with API credentials", async t => {
   assert.equal(server.requests.length, 1);
 });
 
+test("rejects normalized duplicate IDs before constructing or replacing a provider", () => {
+  let created = 0;
+  const registry = new ProviderRegistry([{ protocol: "test-protocol", create: config => {
+    created++;
+    return {
+      id: config.id, protocol: config.protocol, listModels: async () => [],
+      complete: async () => ({ providerId: config.id, model: "test", message: { role: "assistant", content: [] }, finishReason: "stop" }),
+      stream: async function* () { yield { type: "start" }; },
+    };
+  } }]);
+  const original = registry.add({ id: " provider-a ", protocol: "test-protocol", baseUrl: "http://localhost/v1" });
+  for (const id of ["provider-a", " provider-a ", "\tprovider-a\n"]) {
+    assert.throws(() => registry.add({ id, protocol: "test-protocol", baseUrl: "http://other/v1" }), errorCode("configuration"));
+    assert.equal(registry.get("provider-a"), original);
+  }
+  assert.equal(created, 1);
+  assert.deepEqual(registry.list(), [{ id: "provider-a", protocol: "test-protocol" }]);
+});
+
 test("registers new protocols without changing the registry or public completion contract", () => {
   const registry = new ProviderRegistry();
   const custom: LlmProvider = {

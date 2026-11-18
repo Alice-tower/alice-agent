@@ -1,5 +1,6 @@
 import type { DesktopBridge, BridgeResult } from "./bridge.ts";
 import type { Conversation, ConversationDetail, RunSnapshot, ServerInfo } from "../api/contracts.ts";
+import { ModelSettings } from "./model-settings.ts";
 
 declare global { interface Window { alice: DesktopBridge } }
 
@@ -11,14 +12,17 @@ function element<T extends HTMLElement>(id: string): T {
 const ui = {
   connectionForm: element<HTMLFormElement>("connection-form"),
   dialog: element<HTMLDialogElement>("connection-dialog"),
+  settingsDialog: element<HTMLDialogElement>("settings-dialog"),
+  settingsNav: element<HTMLElement>("settings-nav"),
+  setupConnectionSlot: element<HTMLElement>("setup-connection-slot"), settingsConnectionSlot: element<HTMLElement>("settings-connection-slot"),
+  settingsCurrentUrl: element<HTMLElement>("settings-current-url"), settingsConnectionStatus: element<HTMLElement>("settings-connection-status"),
   workspace: element<HTMLElement>("workspace"), setup: element<HTMLElement>("setup-screen"),
   connectionError: element<HTMLElement>("connection-error"),
-  editConnection: element<HTMLButtonElement>("edit-connection"), closeSettings: element<HTMLButtonElement>("close-settings"),
+  openSettings: element<HTMLButtonElement>("open-settings"), closeSettings: element<HTMLButtonElement>("close-settings"),
   url: element<HTMLInputElement>("backend-url"), token: element<HTMLInputElement>("access-token"),
   connect: element<HTMLButtonElement>("connect"),
   connectionStatus: element<HTMLSpanElement>("connection-status"),
   connectionDescription: element<HTMLParagraphElement>("connection-description"),
-  provider: element<HTMLSelectElement>("provider-select"), model: element<HTMLSelectElement>("model-select"),
   newConversation: element<HTMLButtonElement>("new-conversation"), list: element<HTMLElement>("conversation-list"),
   messages: element<HTMLElement>("messages"), title: element<HTMLElement>("conversation-title"),
   form: element<HTMLFormElement>("message-form"), input: element<HTMLTextAreaElement>("message-input"),
@@ -35,10 +39,18 @@ let sending = false;
 let connecting = false;
 let configured = false;
 let entered = false;
+let savedUrl = "";
 let selectionGeneration = 0;
-let modelGeneration = 0;
 let backendGeneration = 0;
-let pendingSubmit: { requestId: string; text: string; conversationId: string; providerId: string; model: string } | undefined;
+let pendingSubmit: { requestId: string; text: string; conversationId: string } | undefined;
+const modelSettings = new ModelSettings(window.alice, async () => {
+  try {
+    info = await unwrap(window.alice.info());
+    showError(info.chatPolicy ? undefined : "请先在“设置 → 模型服务 → 功能使用”设置主策略，或单独设置对话策略。");
+    updateControls();
+  }
+  catch (error) { showError(error); throw error; }
+}, updateControls);
 
 // REST responses and SSE can arrive in a different order. Terminal snapshots are final.
 function acceptRun(next: RunSnapshot | undefined) {
@@ -65,18 +77,16 @@ function showError(error?: unknown) {
 }
 function updateControls() {
   const active = currentRun?.status === "running";
-  ui.send.disabled = !connected || !ui.model.value || !ui.input.value.trim() || active || sending;
+  ui.send.disabled = !connected || !info?.chatPolicy || !ui.input.value.trim() || active || sending;
   ui.cancel.hidden = !active;
   ui.cancel.disabled = !connected;
   ui.input.disabled = !connected;
-  ui.provider.disabled = !connected || active || sending;
-  ui.model.disabled = !connected || active || sending;
   ui.newConversation.disabled = !connected || sending;
-  ui.connect.disabled = connecting;
+  ui.connect.disabled = connecting || modelSettings.busy;
   ui.url.disabled = connecting; ui.token.disabled = connecting;
-  ui.closeSettings.hidden = !entered || !connected;
-  ui.closeSettings.disabled = connecting;
+  ui.closeSettings.disabled = connecting || modelSettings.busy;
   ui.connect.textContent = connecting ? "连接中…" : entered ? "保存并连接" : "连接并进入";
+  for (const button of ui.settingsNav.querySelectorAll<HTMLButtonElement>("button")) button.disabled = connecting;
   for (const button of ui.list.querySelectorAll<HTMLButtonElement>("button")) button.disabled = sending;
 }
 
@@ -113,6 +123,15 @@ const statusLabels: Record<RunSnapshot["status"], string> = {
 
 function runDetails(run: RunSnapshot) {
   const container = document.createElement("div"); container.className = "run-details";
+  if (run.policy) {
+    const policy = document.createElement("details");
+    const summary = document.createElement("summary"); summary.textContent = `模型策略 · ${run.policy.name}`;
+    const body = document.createElement("p");
+    const parameters = run.policy.parameters;
+    const values = [parameters.temperature === undefined ? "" : `temperature ${parameters.temperature}`, parameters.topP === undefined ? "" : `top_p ${parameters.topP}`, parameters.maxOutputTokens === undefined ? "" : `输出上限 ${parameters.maxOutputTokens} Token`].filter(Boolean);
+    body.textContent = `${run.policy.providerName} · ${run.policy.model} · ${values.join(" · ") || "服务默认参数"}`;
+    policy.append(summary, body); container.append(policy);
+  }
   if (run.tools.length) {
     const section = document.createElement("details"); section.open = run.status === "running"; section.className = "tool-section";
     const summary = document.createElement("summary"); summary.textContent = `工具活动 · ${run.tools.length}`; section.append(summary);
@@ -188,50 +207,67 @@ async function loadConversation(id: string) {
   if (currentRun?.status === "running") await unwrap(window.alice.watch(currentRun.id));
 }
 
-async function loadModels() {
-  const generation = ++modelGeneration;
-  ui.model.replaceChildren(); updateControls();
-  if (!ui.provider.value) return;
-  const models = await unwrap(window.alice.models(ui.provider.value));
-  if (generation !== modelGeneration) return;
-  for (const model of models) { const option = document.createElement("option"); option.value = model.id; option.textContent = model.name; ui.model.append(option); }
-  if (!models.length) showError("后端暂无可用模型，请先在模型服务中准备模型。");
-  updateControls();
-}
-
 function showConnectionError(error?: unknown) {
   ui.connectionError.textContent = error instanceof Error ? error.message : typeof error === "string" ? error : "";
   ui.connectionError.hidden = !ui.connectionError.textContent;
 }
-function openSettings() {
+function selectSettingsSection(id: string, focus = false) {
+  for (const button of ui.settingsNav.querySelectorAll<HTMLButtonElement>("button[data-section]")) {
+    const active = button.dataset.section === id;
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+    const section = element<HTMLElement>(button.getAttribute("aria-controls") ?? "");
+    section.hidden = !active;
+    if (active && focus) section.querySelector<HTMLElement>("h2")?.focus();
+  }
+}
+function openSettings(resetDraft = false) {
+  if (resetDraft) { ui.url.value = savedUrl; showConnectionError(); }
   ui.token.value = "";
   ui.token.placeholder = configured ? "留空使用此后端已保存的令牌" : "输入后端访问令牌";
-  if (!ui.dialog.open) ui.dialog.showModal();
+  if (entered) {
+    ui.settingsConnectionSlot.append(ui.connectionForm);
+    selectSettingsSection("backend");
+    if (!ui.settingsDialog.open) ui.settingsDialog.showModal();
+  } else {
+    ui.setupConnectionSlot.append(ui.connectionForm);
+    if (!ui.dialog.open) ui.dialog.showModal();
+  }
   updateControls();
+}
+function closeSettings() {
+  ui.token.value = ""; ui.url.value = savedUrl; showConnectionError();
+  modelSettings.discardDraft();
+  ui.settingsDialog.close();
 }
 async function enterWorkspace(nextInfo: ServerInfo) {
   info = nextInfo; connected = true; configured = true;
+  modelSettings.reset();
   // A backend switch must not carry the previous backend's transient business state.
-  selectionGeneration++; modelGeneration++;
+  selectionGeneration++;
   selected = undefined; detail = undefined; currentRun = undefined; conversations = []; pendingSubmit = undefined; ui.input.value = "";
   ui.token.value = "";
-  ui.provider.replaceChildren(); ui.model.replaceChildren(); renderConversations(); renderMessages();
-  for (const provider of info.providers) {
-    const option = document.createElement("option"); option.value = provider.id; option.textContent = provider.id; ui.provider.append(option);
-  }
+  renderConversations(); renderMessages();
   entered = true; ui.workspace.hidden = false; ui.setup.hidden = true;
   if (ui.dialog.open) ui.dialog.close();
+  if (ui.settingsDialog.open) closeSettings();
+  ui.settingsCurrentUrl.textContent = savedUrl;
   await refreshConversations();
   if (conversations[0]) await loadConversation(conversations[0].id);
-  try { await loadModels(); } catch (error) { showError(error); }
+  if (!info.chatPolicy) showError("请先在“设置 → 模型服务 → 功能使用”设置主策略，或单独设置对话策略。");
   ui.input.focus();
 }
 async function connect(event?: SubmitEvent) {
-  event?.preventDefault(); connecting = true; updateControls(); showError();
+  event?.preventDefault();
+  if (connecting || modelSettings.busy) return;
+  connecting = true; updateControls(); showError();
   backendGeneration++;
   showConnectionError();
   try {
-    await enterWorkspace(await unwrap(window.alice.connect({ baseUrl: ui.url.value.trim(), token: ui.token.value })));
+    const baseUrl = ui.url.value.trim().replace(/\/+$/, "");
+    const nextInfo = await unwrap(window.alice.connect({ baseUrl, token: ui.token.value }));
+    savedUrl = baseUrl;
+    await enterWorkspace(nextInfo);
   } catch (error) { openSettings(); showConnectionError(error); }
   finally { connecting = false; updateControls(); }
 }
@@ -244,18 +280,17 @@ async function createConversation() {
 async function send(event: SubmitEvent) {
   event.preventDefault();
   const text = ui.input.value.trim();
-  if (!connected || !text || !ui.model.value || sending || currentRun?.status === "running") return;
+  if (!connected || !text || !info?.chatPolicy || sending || currentRun?.status === "running") return;
   sending = true; showError(); updateControls();
   try {
     if (!selected) await createConversation();
     const conversationId = selected;
     if (!conversationId) throw new Error("请先建立会话。");
-    if (!pendingSubmit || pendingSubmit.text !== text || pendingSubmit.conversationId !== conversationId
-      || pendingSubmit.providerId !== ui.provider.value || pendingSubmit.model !== ui.model.value) {
-      pendingSubmit = { requestId: crypto.randomUUID(), text, conversationId, providerId: ui.provider.value, model: ui.model.value };
+    if (!pendingSubmit || pendingSubmit.text !== text || pendingSubmit.conversationId !== conversationId) {
+      pendingSubmit = { requestId: crypto.randomUUID(), text, conversationId };
     }
-    const { requestId, providerId, model } = pendingSubmit;
-    const run = await unwrap(window.alice.submit(conversationId, { requestId, text, providerId, model }));
+    const { requestId } = pendingSubmit;
+    const run = await unwrap(window.alice.submit(conversationId, { requestId, text }));
     pendingSubmit = undefined; ui.input.value = "";
     await loadConversation(conversationId);
     acceptRun(run);
@@ -267,12 +302,17 @@ async function send(event: SubmitEvent) {
 }
 
 ui.connectionForm.addEventListener("submit", event => { void connect(event); });
-ui.editConnection.addEventListener("click", () => { showConnectionError(); openSettings(); });
-ui.closeSettings.addEventListener("click", () => { if (entered && connected) ui.dialog.close(); });
-ui.dialog.addEventListener("cancel", event => { if (!entered || !connected || connecting) event.preventDefault(); });
+ui.openSettings.addEventListener("click", () => { openSettings(true); });
+ui.closeSettings.addEventListener("click", () => { if (!connecting && !modelSettings.busy) closeSettings(); });
+ui.dialog.addEventListener("cancel", event => { event.preventDefault(); });
+ui.settingsDialog.addEventListener("cancel", event => { event.preventDefault(); if (!connecting && !modelSettings.busy) closeSettings(); });
+for (const button of ui.settingsNav.querySelectorAll<HTMLButtonElement>("button[data-section]")) {
+  button.addEventListener("click", () => {
+    selectSettingsSection(button.dataset.section ?? "backend", true);
+    if (button.dataset.section === "models") void modelSettings.load();
+  });
+}
 ui.newConversation.addEventListener("click", () => { void createConversation().catch(showError); });
-ui.provider.addEventListener("change", () => { void loadModels().catch(showError); });
-ui.model.addEventListener("change", updateControls);
 ui.input.addEventListener("input", updateControls);
 ui.input.addEventListener("keydown", event => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); if (!ui.send.disabled) ui.form.requestSubmit(); } });
 ui.form.addEventListener("submit", event => { void send(event); });
@@ -288,6 +328,8 @@ window.alice.onConnection(connection => {
   connected = connection.state !== "disconnected";
   ui.connectionStatus.textContent = connection.state === "connected" ? "已连接" : connection.state === "reconnecting" ? "重连中" : "未连接";
   ui.connectionStatus.dataset.state = connection.state;
+  ui.settingsConnectionStatus.textContent = ui.connectionStatus.textContent;
+  ui.settingsConnectionStatus.dataset.state = connection.state;
   ui.connectionDescription.textContent = connection.message ?? (connection.state === "connected" ? "执行与数据保留在后端" : "连接你自己的 Agent 后端");
   updateControls();
   if (connection.state === "disconnected") { openSettings(); if (connection.message) showConnectionError(connection.message); }
@@ -308,7 +350,7 @@ window.alice.onRun(run => {
 async function initialize() {
   try {
     const settings = await unwrap(window.alice.settings());
-    ui.url.value = settings.baseUrl; configured = settings.configured;
+    savedUrl = settings.baseUrl; ui.url.value = savedUrl; configured = settings.configured;
     if (settings.configured) {
       backendGeneration++;
       connecting = true; updateControls();

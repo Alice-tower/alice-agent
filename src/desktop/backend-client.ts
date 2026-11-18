@@ -1,9 +1,9 @@
 import { z } from "zod";
 import {
   ConversationDetailSchema, ConversationSchema, ConversationsSchema, ErrorResponseSchema,
-  ModelsSchema, RunSchema, ServerInfoSchema, SubmitMessageSchema,
+  ModelsSchema, ModelSettingsSchema, ModelPolicyInputSchema, ModelPolicySchema, ModelUsageInputSchema, ProviderInputSchema, ProviderDetailsSchema, ProviderListSchema, RunSchema, ServerInfoSchema, SubmitMessageSchema,
 } from "../api/contracts.ts";
-import type { RunSnapshot, SubmitMessage } from "../api/contracts.ts";
+import type { ModelPolicyInput, ModelUsage, ModelUsageInput, ProviderInput, RunSnapshot, SubmitMessage } from "../api/contracts.ts";
 import type { ConnectionInput } from "./bridge.ts";
 
 const connectionSchema = z.strictObject({
@@ -62,6 +62,15 @@ export class BackendClient {
     }
     const payload = ErrorResponseSchema.safeParse(await response.json().catch(() => null));
     const code = payload.success ? payload.data.error.code : "";
+    if (code === "model-configuration" && payload.success) throw new ClientError(payload.data.error.message);
+    if (response.status === 502) {
+      const messages: Record<string, string> = {
+        authentication: "供应商拒绝了访问，请检查 API 密钥。", network: "无法连接模型供应商，请检查 API 地址与后端网络。",
+        timeout: "模型供应商响应超时，请稍后重试。", protocol: "供应商返回了不兼容的数据，请检查 API 类型和地址。",
+        "not-found": "供应商接口不存在，请检查 API 基础地址及其是否支持获取模型列表。", "rate-limit": "供应商请求过于频繁，请稍后重试。",
+      };
+      throw new ClientError(messages[code] ?? "模型供应商暂时无法完成请求，请检查配置。");
+    }
     if (response.status === 409) throw new ClientError("此会话已有任务正在执行，请等待完成或停止任务。");
     if (response.status === 404) throw new ClientError("内容已不存在，请刷新会话列表。");
     if (code === "invalid_request") throw new ClientError("请求内容不完整，请检查模型和消息。");
@@ -69,13 +78,27 @@ export class BackendClient {
   }
 
   info() { return this.#request("/info", ServerInfoSchema); }
+  modelSettings() { return this.#request("/model-settings", ModelSettingsSchema); }
+  savePolicy(input: ModelPolicyInput, id?: string) {
+    return this.#request(id ? `/model-policies/${encodeURIComponent(id)}` : "/model-policies", ModelPolicySchema, id ? "PUT" : "POST", ModelPolicyInputSchema.parse(input));
+  }
+  deletePolicy(id: string) { return this.#request(`/model-policies/${encodeURIComponent(id)}`, z.strictObject({}), "DELETE"); }
+  setUsage(usage: ModelUsage, input: ModelUsageInput) { return this.#request(`/model-usages/${usage}`, z.strictObject({}), "PUT", ModelUsageInputSchema.parse(input)); }
+  providers() { return this.#request("/providers", ProviderListSchema); }
+  saveProvider(input: ProviderInput, id?: string) {
+    return this.#request(id ? `/providers/${encodeURIComponent(id)}` : "/providers", ProviderDetailsSchema, id ? "PUT" : "POST", ProviderInputSchema.parse(input));
+  }
+  deleteProvider(id: string) { return this.#request(`/providers/${encodeURIComponent(id)}`, z.strictObject({}), "DELETE"); }
+  testProvider(input: ProviderInput, id?: string) {
+    return this.#request(id ? `/providers/${encodeURIComponent(id)}/test` : "/providers/test", ModelsSchema, "POST", ProviderInputSchema.parse(input));
+  }
   models(providerId: string) { return this.#request(`/providers/${encodeURIComponent(providerId)}/models`, ModelsSchema); }
   conversations() { return this.#request("/conversations", ConversationsSchema); }
   createConversation() { return this.#request("/conversations", ConversationSchema, "POST", {}); }
   conversation(id: string) { return this.#request(`/conversations/${encodeURIComponent(id)}`, ConversationDetailSchema); }
   submit(id: string, input: SubmitMessage) {
     const parsed = SubmitMessageSchema.safeParse(input);
-    if (!parsed.success) throw new ClientError("请先选择模型并输入消息。");
+    if (!parsed.success) throw new ClientError("请先输入消息。");
     return this.#request(`/conversations/${encodeURIComponent(id)}/messages`, RunSchema, "POST", parsed.data);
   }
   cancel(id: string) { return this.#request(`/runs/${encodeURIComponent(id)}/cancel`, RunSchema, "POST", {}); }

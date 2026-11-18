@@ -11,8 +11,10 @@ import { ProviderRegistry, type LlmProvider, type ProviderMessage } from "../../
 import type { AgentRuntime, RuntimeRequest, RuntimeServices } from "../../src/runtime/index.ts";
 import { ConversationSchema, RunSchema, type RunSnapshot } from "../../src/api/contracts.ts";
 
+import { memoryModelConfiguration, configureChat } from "./model-fixture.ts";
+
 const token = "test-backend-token-0123456789";
-const input = () => ({ requestId: randomUUID(), text: "你好", providerId: "mock", model: "test-model" });
+const input = () => ({ requestId: randomUUID(), text: "你好" });
 
 test("stream message creation time stays fixed across bursts and consecutive requests", async t => {
   let round = 0;
@@ -44,13 +46,12 @@ test("stream message creation time stays fixed across bursts and consecutive req
 
 function mockProviders() {
   const provider: LlmProvider = {
-    id: "mock", protocol: "mock",
+    id: "mock", protocol: "openai-chat",
     listModels: async () => [{ id: "test-model", name: "Test model" }],
     complete: async () => { throw new Error("Fake runtime does not call model"); },
     stream: async function* () { throw new Error("Fake runtime does not call model"); },
   };
-  const registry = new ProviderRegistry([{ protocol: "mock", create: () => provider }]);
-  registry.add({ id: "mock", protocol: "mock", baseUrl: "http://127.0.0.1/mock" });
+  const registry = new ProviderRegistry([{ protocol: "openai-chat", create: config => ({ ...provider, id: config.id }) }]);
   return registry;
 }
 
@@ -78,8 +79,10 @@ function controlledRuntime() {
 
 async function fixture(t: TestContext, runtime: AgentRuntime, store = new SqliteChatStore(":memory:")) {
   const providers = mockProviders();
-  const service = new RunService({ store, providers, runtime, tools: [] });
-  const server = createBackendServer({ token, service, providers, toolNames: [] });
+  const { models } = await memoryModelConfiguration(providers);
+  const { provider, policy } = await configureChat(models);
+  const service = new RunService({ store, models, runtime, tools: [] });
+  const server = createBackendServer({ token, service, models, toolNames: [] });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing address");
@@ -105,7 +108,7 @@ async function fixture(t: TestContext, runtime: AgentRuntime, store = new Sqlite
     }
     throw new Error(`Run did not reach ${status}`);
   };
-  return { request, create, submit, wait, service, store };
+  return { request, create, submit, wait, service, store, models, provider, policy };
 }
 
 test("API requires bearer authentication, reports version and validates requests", async t => {
@@ -114,13 +117,13 @@ test("API requires bearer authentication, reports version and validates requests
   assert.equal((await api.request("/info", undefined, "wrong-token")).status, 401);
   const info = await (await api.request("/info")).json();
   assert.equal(info.version, 1);
-  assert.deepEqual(info.providers, [{ id: "mock", protocol: "mock" }]);
+  assert.deepEqual(info.chatPolicy, { id: api.policy.id, name: "Test policy" });
   assert.doesNotMatch(JSON.stringify(info), /test-backend-token|baseUrl|apiKey/);
   assert.equal((await api.request("/conversations", { extra: true })).status, 400);
   assert.equal((await api.request("/does-not-exist")).status, 404);
   assert.equal((await api.request("/conversations/not-real")).status, 404);
-  assert.equal((await api.request("/providers/mock/models")).status, 200);
-  assert.equal((await api.request("/providers/unknown/models")).status, 404);
+  assert.equal((await api.request(`/providers/${api.provider.id}/models`)).status, 200);
+  assert.equal((await api.request(`/providers/${randomUUID()}/models`)).status, 404);
   const conversation = await api.create();
   assert.equal((await api.request(`/conversations/${conversation.id}/messages`, { ...input(), text: "" })).status, 400);
   assert.equal(controlled.requests.length, 0);
@@ -155,6 +158,46 @@ test("submitting retries is idempotent, changed payload conflicts, and same conv
   await api.wait(second.id, "completed");
   assert.equal(controlled.requests.length, 2);
   assert.ok(controlled.requests[1]?.messages.some(message => message.role === "assistant"));
+});
+
+test("chat resolves its policy on the backend and freezes parameters across edits and idempotent retries", async t => {
+  const controlled = controlledRuntime();
+  const api = await fixture(t, controlled.runtime);
+  await api.models.setUsage("default", { primaryPolicyId: api.policy.id });
+  await api.models.setUsage("chat", { primaryPolicyId: null });
+  await api.models.savePolicy({ name: "First", providerId: api.provider.id, model: "test-model", parameters: { temperature: 0, topP: 0.8, maxOutputTokens: 50 } }, api.policy.id);
+  const conversation = await api.create();
+  const body = input();
+  const first = await api.submit(conversation.id, body);
+  await api.models.savePolicy({ name: "Edited", providerId: api.provider.id, model: "test-model", parameters: { temperature: 0.7 } }, api.policy.id);
+  const retry = await api.submit(conversation.id, body);
+  assert.equal(retry.id, first.id);
+  assert.equal(retry.policy?.name, "First");
+  assert.deepEqual(retry.policy?.parameters, { temperature: 0, topP: 0.8, maxOutputTokens: 50 });
+  controlled.gate.resolve(); await api.wait(first.id, "completed");
+  const second = await api.submit(conversation.id); await api.wait(second.id, "completed");
+  assert.equal(second.policy?.name, "Edited");
+  assert.deepEqual(second.policy?.parameters, { temperature: 0.7 });
+  assert.equal(controlled.requests[0]?.temperature, 0);
+  assert.equal(controlled.requests[0]?.topP, 0.8);
+  assert.equal(controlled.requests[0]?.maxOutputTokens, 50);
+  assert.equal(controlled.requests[1]?.maxOutputTokens, undefined);
+  assert.equal((await api.request(`/conversations/${conversation.id}/messages`, { ...input(), providerId: api.provider.id, model: "override" })).status, 400);
+});
+
+test("failed policy and usage persistence leaves the entire reference graph unchanged", async () => {
+  const registry = mockProviders();
+  const { models, store } = await memoryModelConfiguration(registry);
+  const { provider, policy } = await configureChat(models);
+  const unused = await models.savePolicy({ name: "Unused", providerId: provider.id, model: "test-model", parameters: {} });
+  const before = models.settings();
+  store.save = async () => { throw new Error("disk full"); };
+  await assert.rejects(() => models.savePolicy({ name: "Changed", providerId: provider.id, model: "test-model", parameters: { temperature: 1 } }, policy.id), /disk full/);
+  await assert.rejects(() => models.setUsage("chat", { primaryPolicyId: unused.id }), /disk full/);
+  await assert.rejects(() => models.setUsage("default", { primaryPolicyId: unused.id }), /disk full/);
+  await assert.rejects(() => models.removePolicy(unused.id), /disk full/);
+  assert.deepEqual(models.settings(), before);
+  assert.equal(models.resolve("chat").policy.id, policy.id);
 });
 
 test("disconnecting SSE does not cancel a run, and reconnect after completion returns the final snapshot", async t => {

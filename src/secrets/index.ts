@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile, chmod } from "node:fs/promises";
+import { mkdir, readFile, writeFile, chmod, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 
@@ -56,4 +56,10 @@ export class LocalSecretStore {
     }
     return token;
   }
+
+  /** New immutable credential version; never overwrite an existing credential. */
+  async write(name: string, value: string): Promise<void> {
+    await writeFile(this.path(name), validate(value) + "\n", { mode: 0o600, flag: "wx" });
+  }
+  async remove(name: string): Promise<void> { await rm(this.path(name), { force: true }); }
 }

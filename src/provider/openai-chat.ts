@@ -154,6 +154,11 @@ class OpenAIChatProvider implements LlmProvider {
             };
           }
         },
+        onPayload: payload => {
+          if (request.topP === undefined) return;
+          if (typeof payload !== "object" || payload === null || Array.isArray(payload)) throw new ProviderError("protocol", this.id, "Invalid completion payload.");
+          return { ...payload, top_p: request.topP };
+        },
       };
       const context = normalizeContext({
         messages: toPiMessages(request.messages, model),

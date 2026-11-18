@@ -53,6 +53,7 @@ export interface CompletionRequest {
   toolChoice?: "auto" | "none" | "required" | { name: string };
   maxOutputTokens?: number;
   temperature?: number;
+  topP?: number;
 }
 
 export interface RequestOptions {
@@ -115,4 +116,12 @@ export interface LlmProvider {
 export interface ProviderAdapter {
   readonly protocol: string;
   create(config: ProviderConfig): LlmProvider;
+}
+
+export interface ResolvedModel {
+  provider: LlmProvider;
+  policy: import("../api/contracts.ts").PolicySnapshot;
+}
+export interface ModelResolver {
+  resolve(usage: import("../api/contracts.ts").ModelUsage): ResolvedModel;
 }

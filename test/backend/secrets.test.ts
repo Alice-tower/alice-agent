@@ -43,3 +43,16 @@ test("reads optional API keys and rejects traversal and multiline secrets withou
   await writeFile(store.path("llm-api-key"), "private-value\nsecond-line");
   await assert.rejects(() => store.read("llm-api-key"), error => error instanceof Error && !error.message.includes("private-value"));
 });
+
+test("new supplier credentials use private files and cannot overwrite an existing credential", async () => {
+  const { store } = await fixture();
+  const name = `provider-${randomUUID()}`;
+  await store.write(name, "first-key");
+  assert.equal(await store.read(name), "first-key");
+  if (process.platform !== "win32") assert.equal((await stat(store.path(name))).mode & 0o777, 0o600);
+  await assert.rejects(() => store.write(name, "replacement"));
+  assert.equal(await store.read(name), "first-key");
+  await store.remove(name);
+  assert.equal(await store.read(name), undefined);
+  await store.remove(name);
+});

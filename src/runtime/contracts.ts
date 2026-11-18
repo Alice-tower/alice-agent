@@ -9,6 +9,8 @@ export interface RuntimeRequest {
   model: string;
   maxTurns?: number;
   maxOutputTokens?: number;
+  temperature?: number;
+  topP?: number;
   timeoutMs?: number;
 }
 

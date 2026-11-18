@@ -11,8 +11,7 @@ test("Electron talks to an independent backend process and local Ollama", { skip
   await mkdir(data, { recursive: true });
   const token = randomUUID() + randomUUID();
   const backend = spawn(process.execPath, [resolve("dist/backend/main.js")], {
-    env: { ...process.env, ALICE_HOST: "127.0.0.1", ALICE_PORT: "0", ALICE_DATA_DIR: data, ALICE_SECRETS_DIR: resolve(data, "secrets"), ALICE_ACCESS_TOKEN: token,
-      ALICE_LLM_BASE_URL: process.env.OLLAMA_BASE_URL ?? "http://127.0.0.1:11434/v1" },
+    env: { ...process.env, ALICE_HOST: "127.0.0.1", ALICE_PORT: "0", ALICE_DATA_DIR: data, ALICE_SECRETS_DIR: resolve(data, "secrets"), ALICE_ACCESS_TOKEN: token },
     stdio: ["ignore", "pipe", "pipe"],
   });
   t.after(async () => {
@@ -31,6 +30,21 @@ test("Electron talks to an independent backend process and local Ollama", { skip
     });
   });
   const env: Record<string, string> = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
+  const configured = await fetch(`${baseUrl}/api/v1/providers`, {
+    method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Ollama test", protocol: "openai-chat", baseUrl: process.env.OLLAMA_BASE_URL ?? "http://127.0.0.1:11434/v1",
+      ...(process.env.OLLAMA_API_KEY ? { apiKey: process.env.OLLAMA_API_KEY } : {}), maxTokensField: "max_tokens" }),
+  });
+  assert.equal(configured.status, 201);
+  const provider = await configured.json();
+  const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  const models = await (await fetch(`${baseUrl}/api/v1/providers/${provider.id}/models`, { headers })).json();
+  const model = process.env.OLLAMA_MODEL ?? models[0]?.id;
+  assert.ok(model);
+  const policyResponse = await fetch(`${baseUrl}/api/v1/model-policies`, { method: "POST", headers, body: JSON.stringify({ name: "Ollama policy", providerId: provider.id, model, parameters: {} }) });
+  assert.equal(policyResponse.status, 201);
+  const policy = await policyResponse.json();
+  assert.equal((await fetch(`${baseUrl}/api/v1/model-usages/chat`, { method: "PUT", headers, body: JSON.stringify({ primaryPolicyId: policy.id }) })).status, 200);
   delete env.ELECTRON_RUN_AS_NODE;
   env.ALICE_E2E_URL = baseUrl;
   env.ALICE_DESKTOP_DATA_DIR = resolve(data, "desktop");
@@ -39,8 +53,7 @@ test("Electron talks to an independent backend process and local Ollama", { skip
   const page = await app.firstWindow();
   await page.getByTestId("access-token").fill(token);
   await page.getByTestId("connect").click();
-  await page.getByTestId("model-select").locator("option").first().waitFor({ state: "attached" });
-  if (process.env.OLLAMA_MODEL) await page.getByTestId("model-select").selectOption(process.env.OLLAMA_MODEL);
+  await page.getByTestId("workspace").waitFor({ state: "visible" });
   await page.getByTestId("message-input").fill("请务必先调用 get_backend_time 工具，再简短报告工具返回的当前本地时间。/no_think");
   await page.getByTestId("send").click();
   await page.getByTestId("run-status").filter({ hasText: /已完成|执行失败|执行上限/ }).waitFor({ timeout: 200_000 });

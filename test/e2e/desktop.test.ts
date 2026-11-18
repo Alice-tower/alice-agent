@@ -10,6 +10,7 @@ import { createPiRuntime } from "../../src/runtime/index.ts";
 import { createBackendTimeTool } from "../../src/tools/index.ts";
 import { SqliteChatStore } from "../../src/storage/index.ts";
 import { RunService } from "../../src/runs/index.ts";
+import { memoryModelConfiguration, configureChat } from "../backend/model-fixture.ts";
 import { createBackendServer } from "../../src/backend/index.ts";
 
 // Explicit desktop test: launches a real Electron window against a real API and Pi loop.
@@ -20,7 +21,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   const registry = new ProviderRegistry([]);
   let calls = 0;
   const provider: LlmProvider = {
-    id: "default", protocol: "simulated",
+    id: "default", protocol: "openai-chat",
     listModels: async () => [{ id: "test-model", name: "Test model" }],
     complete: async function (request, options) {
       for await (const event of this.stream(request, options)) if (event.type === "done") return event.result;
@@ -34,25 +35,26 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
       if (slow) {
         for (let index = 0; index < 200; index++) {
           await delay(30);
-          if (options?.signal?.aborted) throw new ProviderError("cancelled", "default", "Cancelled");
+          if (options?.signal?.aborted) throw new ProviderError("cancelled", this.id, "Cancelled");
           yield { type: "text-delta", index: 0, text: "正在回答…" };
         }
       }
       const result: CompletionResult = {
-        providerId: "default", model: request.model, finishReason: last?.role === "tool" ? "stop" : "tool-calls",
+        providerId: this.id, model: request.model, finishReason: last?.role === "tool" ? "stop" : "tool-calls",
         message: { role: "assistant", content: last?.role === "tool" ? [{ type: "text", text: "后端时间已读取，今天剩余时间已计算。" }] : [{ type: "tool-call", id: `time-${calls}`, name: "get_backend_time", arguments: {} }] },
       };
       if (last?.role === "tool") yield { type: "text-delta", index: 0, text: "后端时间已读取，今天剩余时间已计算。" };
       yield { type: "done", result };
     },
   };
-  registry.registerAdapter({ protocol: "simulated", create: () => provider });
-  registry.add({ id: "default", protocol: "simulated", baseUrl: "http://localhost" });
+  registry.registerAdapter({ protocol: "openai-chat", create: config => ({ ...provider, id: config.id }) });
+  const { models } = await memoryModelConfiguration(registry);
+  await configureChat(models);
   const store = new SqliteChatStore(resolve(temp, "test.sqlite"));
   const tools = [createBackendTimeTool()];
-  const service = new RunService({ store, providers: registry, runtime: createPiRuntime(), tools });
+  const service = new RunService({ store, models, runtime: createPiRuntime(), tools });
   const token = randomUUID() + randomUUID();
-  const server = createBackendServer({ token, service, providers: registry, toolNames: tools.map(tool => tool.name) });
+  const server = createBackendServer({ token, service, models, toolNames: tools.map(tool => tool.name) });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   assert.ok(address && typeof address === "object");
@@ -74,7 +76,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
     await page.getByTestId("access-token").fill(token);
     await page.getByTestId("connect").click();
     await page.getByTestId("connection-status").filter({ hasText: "已连接" }).waitFor();
-    await page.getByTestId("model-select").locator("option").first().waitFor({ state: "attached" });
+    await page.getByTestId("workspace").waitFor({ state: "visible" });
   };
   await page.getByTestId("connection-dialog").waitFor({ state: "visible" });
   assert.ok(!await page.getByTestId("workspace").isVisible());
@@ -97,6 +99,57 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
   assert.match(await page.getByTestId("messages").innerText(), /后端时间已读取/);
   assert.match(await page.getByTestId("messages").innerText(), /工具活动/);
+  // Settings are separate from first-run setup; navigating and dismissing drafts
+  // must preserve the current conversation and the saved backend connection.
+  await page.getByTestId("open-settings").click();
+  const settingsDialog = page.getByTestId("settings-dialog");
+  await settingsDialog.waitFor({ state: "visible" });
+  assert.ok(!await page.getByTestId("connection-dialog").isVisible());
+  assert.equal(await page.getByTestId("settings-current-url").innerText(), env.ALICE_E2E_URL);
+  const settingsNav = page.getByRole("navigation", { name: "设置分类" });
+  for (const name of ["模型服务", "工具与权限", "记忆", "平台接入"]) {
+    await settingsNav.getByRole("button", { name: new RegExp(name) }).click();
+    assert.ok(await settingsDialog.getByRole("heading", { name, exact: true }).isVisible());
+    assert.ok(!await page.getByTestId("backend-url").isVisible());
+  }
+  await settingsNav.getByRole("button", { name: "后端连接", exact: true }).click();
+  await mkdir(resolve("tmp/screenshots"), { recursive: true });
+  await page.screenshot({ path: resolve("tmp/screenshots/alice-settings.png") });
+  await application.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0]!.setContentSize(840, 620); });
+  assert.ok(await settingsDialog.evaluate(dialog => {
+    const bounds = dialog.getBoundingClientRect();
+    return bounds.left >= 0 && bounds.top >= 0 && bounds.right <= innerWidth && bounds.bottom <= innerHeight;
+  }));
+  await page.getByTestId("connect").scrollIntoViewIfNeeded();
+  assert.ok(await page.getByTestId("connect").evaluate(button => {
+    const bounds = button.getBoundingClientRect();
+    return bounds.top >= 0 && bounds.bottom <= innerHeight;
+  }));
+  await page.screenshot({ path: resolve("tmp/screenshots/alice-settings-compact.png") });
+  await application.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0]!.setContentSize(1180, 820); });
+  await page.getByTestId("backend-url").fill("http://localhost:4999");
+  await page.getByTestId("access-token").fill("unsaved-token");
+  await page.keyboard.press("Escape");
+  assert.ok(!await settingsDialog.isVisible());
+  assert.equal(await page.getByTestId("access-token").inputValue(), "");
+  assert.equal(await readFile(resolve(temp, "desktop/connection.json"), "utf8"), saved);
+  assert.ok(await page.getByTestId("open-settings").evaluate(button => button === document.activeElement));
+  await page.getByTestId("open-settings").click();
+  assert.equal(await page.getByTestId("backend-url").inputValue(), env.ALICE_E2E_URL);
+  await page.getByTestId("access-token").fill("invalid-token");
+  await page.getByTestId("connect").click();
+  await page.getByTestId("connection-error").waitFor();
+  assert.ok(await settingsDialog.isVisible());
+  assert.ok(await page.getByTestId("workspace").isVisible());
+  assert.match(await page.getByTestId("messages").innerText(), /后端时间已读取/);
+  assert.equal(await readFile(resolve(temp, "desktop/connection.json"), "utf8"), saved);
+  await page.getByTestId("close-settings").click();
+  await page.getByTestId("open-settings").click();
+  assert.ok(!await page.getByTestId("connection-error").isVisible());
+  // A blank token reuses the encrypted saved credential for this backend.
+  await page.getByTestId("connect").click();
+  await settingsDialog.waitFor({ state: "hidden" });
+  await page.getByTestId("workspace").waitFor({ state: "visible" });
   await mkdir(resolve("tmp/screenshots"), { recursive: true });
   await page.screenshot({ path: resolve("tmp/screenshots/alice-desktop.png") });
   // Restart the whole client: connection restores, business data comes from the backend.

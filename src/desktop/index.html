@@ -13,15 +13,97 @@
     <div class="dialog-symbol">✳</div>
     <h1 id="connection-title">连接你的后端</h1>
     <p class="dialog-description">Alice 将在后端处理任务并保存对话。</p>
-    <form id="connection-form">
+    <div id="setup-connection-slot"><form id="connection-form">
       <label for="backend-url">后端地址</label>
       <input id="backend-url" data-testid="backend-url" type="url" value="http://127.0.0.1:4317" required spellcheck="false" autocomplete="off">
       <label for="access-token">访问令牌</label>
       <input id="access-token" data-testid="access-token" type="password" autocomplete="off" placeholder="输入后端访问令牌">
       <p class="connection-hint">只在本机保存连接设置；访问令牌会加密保存。</p>
       <p id="connection-error" data-testid="connection-error" role="alert" hidden></p>
-      <div class="dialog-actions"><button id="close-settings" type="button" hidden>返回对话</button><button id="connect" data-testid="connect" class="connect-button" type="submit">连接并进入</button></div>
-    </form>
+      <div class="dialog-actions"><button id="connect" data-testid="connect" class="connect-button" type="submit">连接并进入</button></div>
+    </form></div>
+  </dialog>
+  <dialog id="settings-dialog" data-testid="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
+    <header class="settings-header">
+      <div><h1 id="settings-title">设置</h1><p>管理 Alice 的连接与工作方式</p></div>
+      <button id="close-settings" data-testid="close-settings" class="close-settings" type="button" aria-label="关闭设置">×</button>
+    </header>
+    <div class="settings-layout">
+      <nav id="settings-nav" class="settings-nav" aria-label="设置分类">
+        <span class="settings-nav-label">连接</span>
+        <button type="button" data-section="backend" aria-controls="settings-backend" aria-current="page">后端连接</button>
+        <span class="settings-nav-label">助手</span>
+        <button type="button" data-section="models" aria-controls="settings-models">模型服务</button>
+        <button type="button" data-section="tools" aria-controls="settings-tools">工具与权限 <small>待开放</small></button>
+        <button type="button" data-section="memory" aria-controls="settings-memory">记忆 <small>待开放</small></button>
+        <span class="settings-nav-label">接入</span>
+        <button type="button" data-section="channels" aria-controls="settings-channels">平台接入 <small>待开放</small></button>
+      </nav>
+      <div class="settings-content">
+        <section id="settings-backend" aria-labelledby="settings-backend-title">
+          <div class="settings-section-heading"><h2 id="settings-backend-title" tabindex="-1">后端连接</h2><p>连接运行 Alice 的后端，管理对话与任务。</p></div>
+          <div class="settings-connection-summary"><div><span class="settings-caption">当前后端</span><strong id="settings-current-url" data-testid="settings-current-url"></strong></div><span id="settings-connection-status" data-state="disconnected">未连接</span></div>
+          <div class="settings-card"><h3>连接配置</h3><p class="settings-card-description">修改后点击“保存并连接”，验证成功后切换到新的后端。</p><div id="settings-connection-slot"></div></div>
+          <div class="settings-note"><h3>数据保存在哪里？</h3><p>本机只保存后端连接设置，访问令牌加密保存。对话、任务及其他业务数据由后端保存。</p><p>切换后端会显示该后端的会话；原后端的历史会保留，正在执行的任务也会继续运行。</p></div>
+        </section>
+        <section id="settings-models" aria-labelledby="settings-models-title" hidden>
+          <div class="settings-section-heading"><h2 id="settings-models-title" tabindex="-1">模型服务</h2><p>管理 Alice 使用的模型与服务。</p></div>
+          <div id="model-tabs" class="model-tabs" role="tablist" aria-label="模型服务管理">
+            <button id="model-tab-providers" type="button" role="tab" aria-selected="true" aria-controls="model-pane-providers" data-pane="providers">供应商</button>
+            <button id="model-tab-policies" type="button" role="tab" aria-selected="false" aria-controls="model-pane-policies" data-pane="policies" tabindex="-1">模型策略</button>
+            <button id="model-tab-usages" type="button" role="tab" aria-selected="false" aria-controls="model-pane-usages" data-pane="usages" tabindex="-1">功能使用</button>
+          </div>
+          <p id="model-feedback" data-testid="model-feedback" class="provider-feedback" role="status" hidden></p>
+          <div id="model-pane-providers" role="tabpanel" aria-labelledby="model-tab-providers">
+            <div class="provider-toolbar"><p>保存连接信息，供模型策略使用。</p><button id="add-provider" data-testid="add-provider" class="settings-primary" type="button">＋ 添加供应商</button></div>
+            <div id="provider-list" data-testid="provider-list" class="provider-list"></div>
+            <form id="provider-form" data-testid="provider-form" class="settings-card provider-form" hidden>
+              <h3 id="provider-form-title">添加供应商</h3>
+              <div class="provider-field-row"><div><label for="provider-name">供应商名称</label><input id="provider-name" data-testid="provider-name" maxlength="80" placeholder="例如：我的模型服务" required autocomplete="off"></div><div><label for="provider-protocol">接口类型</label><select id="provider-protocol"><option value="openai-chat">OpenAI 兼容 API</option></select></div></div>
+              <label for="provider-url">API 地址</label><input id="provider-url" data-testid="provider-url" type="url" placeholder="https://api.example.com/v1" required autocomplete="off" spellcheck="false"><p class="field-hint">填写 API 基础地址，无需添加 /chat/completions。地址由后端访问。</p>
+              <div id="provider-key-status" class="provider-key-status" hidden><div><span class="settings-caption">API 密钥</span><span id="provider-key-state" data-testid="provider-key-state">已配置密钥</span></div><div class="provider-item-actions"><button id="replace-provider-key" data-testid="replace-provider-key" class="settings-secondary" type="button">更换</button><button id="remove-provider-key" data-testid="remove-provider-key" class="settings-secondary" type="button">移除</button><button id="undo-provider-key" data-testid="undo-provider-key" class="settings-secondary" type="button" hidden>取消修改</button></div></div>
+              <div id="provider-key-field"><label id="provider-key-label" for="provider-key">API 密钥</label><input id="provider-key" data-testid="provider-key" type="password" maxlength="8192" placeholder="可选；留空即不使用密钥" autocomplete="off"></div><p id="provider-key-hint" class="field-hint">密钥仅保存在后端，保存后不会回显。</p>
+              <details class="provider-advanced"><summary>接口兼容设置</summary><label for="provider-token-field">输出长度参数</label><select id="provider-token-field" data-testid="provider-token-field"><option value="max_completion_tokens">max_completion_tokens</option><option value="max_tokens">max_tokens</option></select><p class="field-hint">按供应商接口要求选择；只影响设置了输出上限的策略。</p></details>
+              <div class="provider-form-actions"><button id="test-provider" data-testid="test-provider" class="settings-secondary" type="button">测试连接</button><div><button id="cancel-provider" class="settings-secondary" type="button">取消</button><button id="save-provider" data-testid="save-provider" class="settings-primary" type="submit">保存供应商</button></div></div>
+            </form>
+          </div>
+          <div id="model-pane-policies" role="tabpanel" aria-labelledby="model-tab-policies" hidden>
+            <div class="provider-toolbar"><p>为具体模型保存一套可复用的参数。</p><button id="add-policy" data-testid="add-policy" class="settings-primary" type="button">＋ 添加策略</button></div>
+            <div id="policy-list" data-testid="policy-list" class="provider-list"></div>
+            <form id="policy-form" data-testid="policy-form" class="settings-card provider-form" hidden>
+              <h3 id="policy-form-title">添加模型策略</h3>
+              <label for="policy-name">策略名称</label><input id="policy-name" data-testid="policy-name" maxlength="80" placeholder="例如：日常助手、轻量标题" required autocomplete="off">
+              <label for="policy-provider">供应商</label><select id="policy-provider" data-testid="policy-provider" required></select>
+              <div class="provider-label-row"><label for="policy-model">模型</label><button id="refresh-policy-models" data-testid="refresh-policy-models" class="settings-secondary" type="button">刷新列表</button></div><select id="policy-model" data-testid="policy-model" required></select><p id="policy-model-hint" class="field-hint">先选择供应商，自动获取可用模型。</p>
+              <div class="policy-parameters"><h4>生成参数</h4><p class="field-hint">留空使用服务默认值；填写后才随请求发送。</p>
+                <label for="policy-temperature">温度 temperature</label><input id="policy-temperature" data-testid="policy-temperature" type="number" min="0" max="2" step="any" placeholder="服务默认值（0–2）">
+                <label for="policy-top-p">采样范围 top_p</label><input id="policy-top-p" data-testid="policy-top-p" type="number" min="0" max="1" step="any" placeholder="服务默认值（0–1）">
+                <label for="policy-max-tokens">最大输出 Token</label><input id="policy-max-tokens" data-testid="policy-max-tokens" type="number" min="1" max="2147483647" step="1" placeholder="服务默认值">
+              </div>
+              <div class="dialog-actions"><button id="cancel-policy" class="settings-secondary" type="button">取消</button><button id="save-policy" data-testid="save-policy" class="settings-primary" type="submit">保存策略</button></div>
+            </form>
+          </div>
+          <div id="model-pane-usages" role="tabpanel" aria-labelledby="model-tab-usages" hidden>
+            <p class="model-section-description">各功能默认继承主策略，也可单独指定。修改仅用于后续任务。</p>
+            <div id="model-usages" data-testid="model-usages" class="model-usages"></div>
+          </div>
+          <div id="model-delete-confirmation" class="settings-card provider-delete-confirmation" role="group" aria-labelledby="model-delete-title" hidden><h3 id="model-delete-title">确认删除？</h3><p>被策略或功能引用的配置需要先解除引用。已有会话历史和任务记录会保留。</p><div class="dialog-actions"><button id="cancel-model-delete" type="button" class="settings-secondary">取消</button><button id="confirm-model-delete" data-testid="confirm-model-delete" type="button" class="settings-danger">确认删除</button></div></div>
+          <div class="settings-note"><p>供应商、模型策略和功能使用配置均保存在当前后端。密钥不会回显。</p></div>
+        </section>
+        <section id="settings-tools" aria-labelledby="settings-tools-title" hidden>
+          <div class="settings-section-heading"><h2 id="settings-tools-title" tabindex="-1">工具与权限</h2><p>了解并管理 Alice 可以执行的操作。</p></div>
+          <div class="settings-card settings-planned"><span class="planned-badge">待开放</span><h3>按需开放工具能力</h3><p>计划在这里展示可用工具，并配置工具的使用权限。</p><p>当前工具由后端提供，默认操作后端所在的机器。</p></div>
+        </section>
+        <section id="settings-memory" aria-labelledby="settings-memory-title" hidden>
+          <div class="settings-section-heading"><h2 id="settings-memory-title" tabindex="-1">记忆</h2><p>管理 Alice 长期记住的信息。</p></div>
+          <div class="settings-card settings-planned"><span class="planned-badge">待开放</span><h3>让记忆可查看、可管理</h3><p>计划支持查看和管理长期记忆，并配置记忆的使用范围。</p><p>长期记忆功能尚未接入；已有会话历史由后端保存。</p></div>
+        </section>
+        <section id="settings-channels" aria-labelledby="settings-channels-title" hidden>
+          <div class="settings-section-heading"><h2 id="settings-channels-title" tabindex="-1">平台接入</h2><p>从更多聊天平台使用同一个 Alice。</p></div>
+          <div class="settings-card settings-planned"><span class="planned-badge">待开放</span><h3>集中管理平台连接</h3><p>计划在这里配置聊天平台接入，并查看连接状态。</p><p>当前可通过桌面客户端与 Alice 对话。</p></div>
+        </section>
+      </div>
+    </div>
   </dialog>
   <div id="workspace" data-testid="workspace" hidden>
   <aside class="sidebar">
@@ -30,7 +112,7 @@
     <div class="section-label">会话</div>
     <nav id="conversation-list" data-testid="conversation-list" class="conversation-list" aria-label="会话列表"></nav>
     <div class="connection-panel">
-      <button id="edit-connection" data-testid="edit-connection" class="connection-link"><span class="connection-dot"></span>后端设置 <span id="connection-status" data-testid="connection-status" data-state="disconnected">未连接</span></button>
+      <button id="open-settings" data-testid="open-settings" class="settings-link" type="button" aria-haspopup="dialog"><span class="settings-icon" aria-hidden="true">⚙</span>设置 <span id="connection-status" data-testid="connection-status" data-state="disconnected">未连接</span></button>
       <p id="connection-description">执行与数据保留在后端</p>
     </div>
   </aside>
@@ -39,7 +121,7 @@
     <div id="error" data-testid="error" role="alert" hidden></div>
     <section id="messages" data-testid="messages" class="messages" aria-label="对话消息" aria-live="polite"></section>
     <footer class="composer-area">
-      <div class="composer-top"><div class="model-controls"><select id="provider-select" data-testid="provider-select" aria-label="模型服务" disabled></select><span class="model-separator">/</span><select id="model-select" data-testid="model-select" aria-label="模型" disabled></select></div><span id="run-status" data-testid="run-status" class="run-status"></span></div>
+      <div class="composer-top"><span class="composer-caption">和 Alice 一起完成</span><span id="run-status" data-testid="run-status" class="run-status"></span></div>
       <form id="message-form" class="composer">
         <textarea id="message-input" data-testid="message-input" rows="3" placeholder="告诉 Alice，你想做些什么…" aria-label="输入消息" disabled></textarea>
         <div class="composer-bottom"><span>Enter 发送 · Shift + Enter 换行</span><div><button id="cancel" data-testid="cancel" type="button" class="cancel-button" hidden>停止</button><button id="send" data-testid="send" type="submit" class="send-button" disabled>发送 <span>↑</span></button></div></div>

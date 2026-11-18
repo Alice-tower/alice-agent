@@ -22,15 +22,25 @@ export class ProviderRegistry {
   add(input: ProviderConfig): LlmProvider {
     const config = parseConfig(input);
     if (this.providers.has(config.id)) throw new ProviderError("configuration", config.id, "Provider ID is already registered.");
+    const provider = this.create(config);
+    this.set(provider);
+    return provider;
+  }
+
+  /** Prepare a validated connection before committing its persistent configuration. */
+  create(input: ProviderConfig): LlmProvider {
+    const config = parseConfig(input);
     const adapter = this.adapters.get(config.protocol);
     if (!adapter) throw new ProviderError("unsupported-protocol", config.id, "Provider protocol is not registered.");
     const provider = adapter.create(config);
     if (provider.id !== config.id || provider.protocol !== config.protocol) {
       throw new ProviderError("configuration", config.id, "Protocol adapter returned an inconsistent provider identity.");
     }
-    this.providers.set(config.id, provider);
     return provider;
   }
+
+  set(provider: LlmProvider): void { this.providers.set(provider.id, provider); }
+  remove(id: string): void { this.providers.delete(id); }
 
   get(id: string): LlmProvider {
     const provider = this.providers.get(id);

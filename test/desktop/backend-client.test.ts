@@ -28,13 +28,13 @@ test("authenticates requests and validates the backend protocol before exposing 
     requested = String(url);
     assert.equal(new Headers(init?.headers).get("authorization"), "Bearer private-token");
     assert.equal(init?.redirect, "error");
-    return Response.json({ version: 1, providers: [{ id: "ollama", protocol: "openai-chat" }], tools: [] });
+    return Response.json({ version: 1, chatPolicy: { id: "00000000-0000-4000-8000-000000000004", name: "Custom policy" }, tools: [] });
   };
   const client = new BackendClient(connection);
-  assert.equal((await client.info()).providers[0]?.id, "ollama");
+  assert.equal((await client.info()).chatPolicy?.name, "Custom policy");
   assert.equal(requested, "http://127.0.0.1:4317/api/v1/info");
   assert.doesNotMatch(JSON.stringify(client), /private-token/);
-  globalThis.fetch = async () => Response.json({ version: 99, providers: [], tools: [] });
+  globalThis.fetch = async () => Response.json({ version: 99, chatPolicy: null, tools: [] });
   await assert.rejects(() => client.info(), error => error instanceof ClientError && error.kind === "protocol");
 });
 
@@ -49,6 +49,8 @@ test("does not forward provider error bodies or credentials to the renderer", as
     assert.doesNotMatch(error.message, /private-token|secret input/);
     return true;
   });
+  globalThis.fetch = async () => Response.json({ error: { code: "authentication", message: "private-token secret input" } }, { status: 502 });
+  await assert.rejects(() => client.info(), error => error instanceof ClientError && error.message === "供应商拒绝了访问，请检查 API 密钥。");
 });
 
 test("decodes SSE snapshots across UTF-8 and CRLF chunk boundaries", async t => {

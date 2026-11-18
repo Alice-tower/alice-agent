@@ -1,0 +1,287 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { emptyModelConfiguration, ModelConfiguration, ModelConfigurationError, ProviderRegistry, type ModelConfigurationStore, type ProviderCredentials } from "../../src/provider/index.ts";
+import { FileModelConfigurationStore, SqliteChatStore } from "../../src/storage/index.ts";
+import { LocalSecretStore } from "../../src/secrets/index.ts";
+import { RunService } from "../../src/runs/index.ts";
+import { createPiRuntime } from "../../src/runtime/index.ts";
+import { createBackendServer } from "../../src/backend/index.ts";
+import { BackendClient } from "../../src/desktop/backend-client.ts";
+import { ProviderDetailsSchema, type ProviderInput } from "../../src/api/contracts.ts";
+import { fixture as modelServer, chunk } from "../provider/fixture.ts";
+
+const token = "provider-settings-test-access-token";
+const input = (baseUrl = "https://example.test/v1"): ProviderInput => ({ name: "My provider", protocol: "openai-chat", baseUrl, maxTokensField: "max_completion_tokens" });
+async function fixture(t: TestContext) {
+  const directory = resolve("tmp/provider-settings", randomUUID());
+  await mkdir(directory, { recursive: true });
+  const credentials = new LocalSecretStore(resolve(directory, "secrets")); await credentials.initialize();
+  const metadata = new FileModelConfigurationStore(resolve(directory, "model-settings.json"));
+  const registry = new ProviderRegistry();
+  const configuration = new ModelConfiguration(registry, metadata, credentials); await configuration.initialize();
+  const store = new SqliteChatStore(":memory:");
+  const service = new RunService({ store, models: configuration, runtime: createPiRuntime(), tools: [] });
+  const server = createBackendServer({ token, service, models: configuration, toolNames: [] });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address(); assert.ok(address && typeof address === "object");
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const client = new BackendClient({ baseUrl, token });
+  const request = (path: string, method = "GET", body?: unknown, key = token) => fetch(`${baseUrl}/api/v1${path}`, {
+    method, headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  t.after(async () => { await service.stop(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); store.close(); });
+  return { client, configuration, registry, credentials, metadata, directory, request, service };
+}
+
+test("provider CRUD persists metadata and write-only credentials; restored providers can chat through the same adapter", async t => {
+  const gate = Promise.withResolvers<void>();
+  t.after(() => { gate.resolve(); });
+  const remote = await modelServer(t, async (request, response) => {
+    assert.equal(request.headers.authorization, "Bearer remote-key");
+    if (request.path.endsWith("/models")) response.end(JSON.stringify({ data: [{ id: "test-model" }] }));
+    else {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.write(`data: ${JSON.stringify(chunk({ content: "custom provider response" }))}\n\n`);
+      await gate.promise;
+      response.end(`data: ${JSON.stringify(chunk({}, "stop"))}\n\ndata: [DONE]\n\n`);
+    }
+  });
+  const api = await fixture(t);
+  assert.deepEqual(await api.client.providers(), []);
+  assert.deepEqual((await api.client.info()).chatPolicy, null);
+  const provider = await api.client.saveProvider({ ...input(remote.baseUrl), apiKey: "remote-key" });
+  assert.equal(provider.hasApiKey, true);
+  assert.doesNotMatch(JSON.stringify(provider), /remote-key|secretRef/);
+  assert.doesNotMatch(await readFile(api.metadata.path, "utf8"), /remote-key/);
+  const policy = await api.client.savePolicy({ name: "Chat policy", providerId: provider.id, model: "test-model", parameters: { temperature: 0.2, topP: 0.8, maxOutputTokens: 37 } });
+  await api.client.setUsage("chat", { primaryPolicyId: policy.id });
+  assert.deepEqual((await api.client.info()).chatPolicy, { id: policy.id, name: policy.name });
+  assert.deepEqual(await api.client.models(provider.id), [{ id: "test-model", name: "test-model" }]);
+  const registry = new ProviderRegistry();
+  const restored = new ModelConfiguration(registry, api.metadata, api.credentials); await restored.initialize();
+  assert.deepEqual(restored.list(), [provider]);
+  const heldConnection = registry.get(provider.id);
+  assert.equal((await heldConnection.listModels())[0]?.id, "test-model");
+  const conversation = await api.client.createConversation();
+  const run = await api.client.submit(conversation.id, { requestId: randomUUID(), text: "hello" });
+  for (let attempt = 0; attempt < 100 && !api.service.run(run.id).text; attempt++) await delay(10);
+  assert.equal(api.service.run(run.id).status, "running");
+  await api.client.savePolicy({ name: "Edited policy", providerId: provider.id, model: "test-model", parameters: { temperature: 0.9 } }, policy.id);
+  await api.client.saveProvider({ ...input(remote.baseUrl), apiKey: "replacement-key" }, provider.id);
+  await assert.rejects(() => api.client.deleteProvider(provider.id), /仍被模型策略引用/);
+  await assert.rejects(() => api.client.deletePolicy(policy.id), /策略仍被功能使用/);
+  await api.client.setUsage("chat", { primaryPolicyId: null });
+  await api.client.deletePolicy(policy.id);
+  await api.client.deleteProvider(provider.id);
+  gate.resolve();
+  for (let attempt = 0; attempt < 100 && api.service.run(run.id).status === "running"; attempt++) await delay(10);
+  assert.equal(api.service.run(run.id).status, "completed");
+  assert.equal(api.service.run(run.id).text, "custom provider response");
+  assert.deepEqual(api.service.run(run.id).policy?.parameters, { temperature: 0.2, topP: 0.8, maxOutputTokens: 37 });
+  assert.equal(api.service.run(run.id).policy?.name, "Chat policy");
+  const completion = remote.requests.find(request => request.path.endsWith("/chat/completions"));
+  assert.equal(completion?.body.temperature, 0.2); assert.equal(completion?.body.top_p, 0.8); assert.equal(completion?.body.max_completion_tokens, 37);
+  assert.deepEqual(await api.client.providers(), []);
+  assert.deepEqual(await readdir(resolve(api.directory, "secrets")), []);
+  assert.equal((await api.client.conversation(conversation.id)).messages.length, 2);
+  assert.throws(() => api.registry.get(provider.id));
+  // A run captures its connection at submission, so deleting configuration does
+  // not invalidate an already acquired provider object.
+  assert.equal((await heldConnection.complete({ model: "test-model", messages: [{ role: "user", content: "hello" }] })).finishReason, "stop");
+});
+
+test("test-and-discover never saves drafts; key edits retain, replace and clear without forwarding to a new address", async t => {
+  const remote = await modelServer(t, (request, response) => {
+    response.end(JSON.stringify({ data: [{ id: "one" }, { id: "two" }] }));
+  });
+  const other = await modelServer(t, (_request, response) => { response.end(JSON.stringify({ data: [] })); });
+  const api = await fixture(t);
+  const draft = { ...input(remote.baseUrl), apiKey: "first-key" };
+  assert.deepEqual((await api.client.testProvider(draft)).map(model => model.id), ["one", "two"]);
+  assert.deepEqual(await api.client.providers(), []);
+  assert.deepEqual(await readdir(resolve(api.directory, "secrets")), []);
+  const saved = await api.client.saveProvider(draft);
+  const kept = await api.client.saveProvider({ ...input(remote.baseUrl), name: "Renamed" }, saved.id);
+  assert.equal(kept.hasApiKey, true);
+  await api.client.testProvider({ ...input(remote.baseUrl) }, saved.id);
+  assert.equal(remote.requests.at(-1)?.headers.authorization, "Bearer first-key");
+  await assert.rejects(() => api.client.testProvider(input(other.baseUrl), saved.id), /更换 API 地址/);
+  await assert.rejects(() => api.client.saveProvider(input(other.baseUrl), saved.id), /更换 API 地址/);
+  assert.equal(other.requests.length, 0);
+  await api.client.saveProvider({ ...input(remote.baseUrl), apiKey: "second-key" }, saved.id);
+  assert.equal((await readdir(resolve(api.directory, "secrets"))).length, 1);
+  await api.client.testProvider(input(remote.baseUrl), saved.id);
+  assert.equal(remote.requests.at(-1)?.headers.authorization, "Bearer second-key");
+  await api.client.saveProvider({ ...input(other.baseUrl), apiKey: "" }, saved.id);
+  await api.client.testProvider(input(other.baseUrl), saved.id);
+  assert.equal(other.requests.at(-1)?.headers.authorization, undefined);
+  assert.deepEqual(await readdir(resolve(api.directory, "secrets")), []);
+});
+
+test("management endpoints authenticate and validate before writing or making upstream requests", async t => {
+  const api = await fixture(t);
+  for (const [path, method] of [["/providers", "GET"], ["/providers", "POST"], ["/providers/test", "POST"], [`/providers/${randomUUID()}`, "DELETE"]]) {
+    assert.equal((await api.request(path!, method, method === "GET" ? undefined : input(), "invalid-token")).status, 401);
+  }
+  const badInputs = [
+    { ...input(), protocol: "anthropic" }, { ...input(), name: " " }, { ...input(), apiKey: "private\nsecret" },
+    { ...input(), baseUrl: "file:///etc/passwd" }, { ...input(), baseUrl: "https://user:key@example.test/v1" },
+    { ...input(), baseUrl: "https://example.test/v1?key=secret" }, { ...input(), surprise: true },
+  ];
+  for (const invalid of badInputs) assert.equal((await api.request("/providers", "POST", invalid)).status, 400);
+  assert.equal((await api.request(`/providers/${randomUUID()}`, "PUT", input())).status, 404);
+  assert.equal((await api.request(`/providers/${randomUUID()}`, "DELETE")).status, 404);
+  const results = await Promise.all([api.client.saveProvider(input()), api.client.saveProvider({ ...input(), name: "Second" })]);
+  assert.equal(new Set(results.map(item => item.id)).size, 2);
+  assert.equal((await api.metadata.load()).providers.length, 2);
+  assert.equal(ProviderDetailsSchema.safeParse({ ...results[0], protocol: "other" }).success, false);
+});
+
+test("failed metadata or credential writes leave the live registry and previous credentials intact", async () => {
+  const records: ModelConfigurationStore = { load: async () => emptyModelConfiguration(), save: async () => { throw new Error("disk full"); } };
+  const values = new Map<string, string>();
+  const credentials: ProviderCredentials = { read: async name => values.get(name), write: async (name, value) => { values.set(name, value); }, remove: async name => { values.delete(name); } };
+  const registry = new ProviderRegistry();
+  const configuration = new ModelConfiguration(registry, records, credentials); await configuration.initialize();
+  await assert.rejects(() => configuration.saveProvider({ ...input(), apiKey: "secret" }), /disk full/);
+  assert.deepEqual(registry.list(), []); assert.equal(values.size, 0);
+  let persisted = emptyModelConfiguration();
+  records.save = async next => { persisted = structuredClone(next); };
+  const saved = await configuration.saveProvider({ ...input(), apiKey: "old-secret" });
+  const previous = registry.get(saved.id);
+  records.save = async () => { throw new Error("disk full"); };
+  await assert.rejects(() => configuration.saveProvider({ ...input(), apiKey: "new-secret" }, saved.id), /disk full/);
+  await assert.rejects(() => configuration.removeProvider(saved.id), /disk full/);
+  assert.equal(registry.get(saved.id), previous); assert.deepEqual([...values.values()], ["old-secret"]);
+  assert.equal(persisted.providers.length, 1);
+  credentials.write = async () => { throw new Error("credential directory unavailable"); };
+  await assert.rejects(() => configuration.saveProvider({ ...input(), apiKey: "new-secret" }, saved.id), /credential directory/);
+  assert.equal(registry.get(saved.id), previous);
+  await assert.rejects(() => configuration.removeProvider(randomUUID()), ModelConfigurationError);
+});
+
+test("invalid stored metadata or missing credentials are rejected instead of silently replacing configuration", async t => {
+  const api = await fixture(t);
+  const saved = await api.client.saveProvider({ ...input(), apiKey: "secret" });
+  const metadata = await readFile(api.metadata.path, "utf8");
+  const records = await api.metadata.load();
+  await api.credentials.remove(records.providers[0]!.secretRef!);
+  await assert.rejects(() => new ModelConfiguration(new ProviderRegistry(), api.metadata, api.credentials).initialize(), /credential is missing/);
+  assert.equal(await readFile(api.metadata.path, "utf8"), metadata);
+  await writeFile(api.metadata.path, "invalid json");
+  await assert.rejects(() => api.metadata.load());
+  assert.equal(await readFile(api.metadata.path, "utf8"), "invalid json");
+  assert.equal(api.configuration.list()[0]?.id, saved.id);
+});
+
+test("three layers are independent, validate references, and reject unavailable fallback configuration", async t => {
+  const remote = await modelServer(t, (_request, response) => { response.end(JSON.stringify({ data: [{ id: "chat-model" }, { id: "cheap-model" }] })); });
+  const api = await fixture(t);
+  const provider = await api.client.saveProvider(input(remote.baseUrl));
+  assert.equal((await api.client.info()).chatPolicy, null);
+  const policyInput = { name: "Daily", providerId: provider.id, model: "chat-model", parameters: {} };
+  const chat = await api.client.savePolicy(policyInput);
+  const title = await api.client.savePolicy({ ...policyInput, name: "Titles", model: "cheap-model" });
+  assert.equal((await api.client.info()).chatPolicy, null, "saving a strategy must not implicitly activate it");
+  const conversation = await api.client.createConversation();
+  await assert.rejects(() => api.client.submit(conversation.id, { requestId: randomUUID(), text: "hello" }), /首选策略/);
+  assert.equal(api.service.conversation(conversation.id).runs.length, 0);
+  await api.client.setUsage("chat", { primaryPolicyId: chat.id });
+  await api.client.setUsage("title", { primaryPolicyId: title.id });
+  assert.equal(api.configuration.resolve("chat").policy.id, chat.id);
+  assert.equal(api.configuration.resolve("title").policy.id, title.id);
+  const invalid = [
+    { ...policyInput, providerId: randomUUID() }, { ...policyInput, model: "missing" },
+    { ...policyInput, parameters: { temperature: 3 } }, { ...policyInput, parameters: { topP: -1 } },
+    { ...policyInput, parameters: { maxOutputTokens: 1.2 } }, { ...policyInput, parameters: { unsupported: true } },
+  ];
+  for (const body of invalid) assert.ok((await api.request("/model-policies", "POST", body)).status >= 400);
+  assert.equal((await api.request("/model-usages/chat", "PUT", { primaryPolicyId: chat.id, fallbackPolicyIds: [title.id] })).status, 400);
+  assert.equal((await api.request("/model-usages/unknown", "PUT", { primaryPolicyId: chat.id })).status, 400);
+  assert.equal((await api.request("/model-usages/chat", "PUT", { primaryPolicyId: randomUUID() })).status, 400);
+  assert.equal((await api.request("/model-policies", "POST", policyInput, "bad-token")).status, 401);
+  assert.equal((await api.request("/model-usages/chat", "PUT", { primaryPolicyId: chat.id }, "bad-token")).status, 401);
+  const restored = new ModelConfiguration(new ProviderRegistry(), api.metadata, api.credentials); await restored.initialize();
+  assert.deepEqual(restored.settings(), api.configuration.settings());
+  assert.equal(restored.resolve("title").policy.model, "cheap-model");
+});
+
+test("service defaults are omitted on the wire and provider failures never invoke another configured strategy", async t => {
+  let fail = false;
+  const remote = await modelServer(t, (request, response) => {
+    if (request.path.endsWith("/models")) { response.end(JSON.stringify({ data: [{ id: "test-model" }] })); return; }
+    if (fail) { response.writeHead(402); response.end("private upstream error"); return; }
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(`data: ${JSON.stringify(chunk({ content: "ok" }))}\n\ndata: ${JSON.stringify(chunk({}, "stop"))}\n\ndata: [DONE]\n\n`);
+  });
+  const api = await fixture(t);
+  const provider = await api.client.saveProvider(input(remote.baseUrl));
+  const policy = await api.client.savePolicy({ name: "Default parameters", providerId: provider.id, model: "test-model", parameters: {} });
+  const unused = await api.client.savePolicy({ name: "Other policy", providerId: provider.id, model: "test-model", parameters: { temperature: 0.9 } });
+  await api.client.setUsage("chat", { primaryPolicyId: policy.id });
+  await api.client.setUsage("default", { primaryPolicyId: unused.id });
+  await api.client.setUsage("title", { primaryPolicyId: unused.id });
+  const conversation = await api.client.createConversation();
+  const run = await api.client.submit(conversation.id, { requestId: randomUUID(), text: "hello" });
+  for (let attempt = 0; attempt < 100 && api.service.run(run.id).status === "running"; attempt++) await delay(10);
+  const request = remote.requests.find(request => request.path.endsWith("/chat/completions"));
+  for (const field of ["temperature", "top_p", "max_tokens", "max_completion_tokens"]) assert.equal(request?.body[field], undefined);
+  fail = true;
+  const failed = await api.client.submit(conversation.id, { requestId: randomUUID(), text: "again" });
+  for (let attempt = 0; attempt < 100 && api.service.run(failed.id).status === "running"; attempt++) await delay(10);
+  assert.equal(api.service.run(failed.id).status, "failed");
+  assert.equal(remote.requests.filter(request => request.path.endsWith("/chat/completions")).length, 2);
+});
+
+test("main policy is inherited by unset features, explicit choices override it, and clearing restores inheritance", async t => {
+  const remote = await modelServer(t, (request, response) => {
+    if (request.path.endsWith("/models")) { response.end(JSON.stringify({ data: [{ id: "one" }, { id: "two" }] })); return; }
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(`data: ${JSON.stringify(chunk({ content: "ok" }))}\n\ndata: ${JSON.stringify(chunk({}, "stop"))}\n\ndata: [DONE]\n\n`);
+  });
+  const api = await fixture(t);
+  const provider = await api.client.saveProvider(input(remote.baseUrl));
+  const first = await api.client.savePolicy({ name: "Main one", providerId: provider.id, model: "one", parameters: { temperature: 0.2 } });
+  const second = await api.client.savePolicy({ name: "Main two", providerId: provider.id, model: "two", parameters: { temperature: 0.8 } });
+  await api.client.setUsage("default", { primaryPolicyId: first.id });
+  assert.equal(api.configuration.resolve("chat").policy.id, first.id);
+  assert.equal(api.configuration.resolve("title").policy.id, first.id);
+  assert.deepEqual((await api.client.info()).chatPolicy, { id: first.id, name: first.name });
+  await assert.rejects(() => api.client.deletePolicy(first.id), /主策略引用/);
+  const conversation = await api.client.createConversation();
+  const run = await api.client.submit(conversation.id, { requestId: randomUUID(), text: "first" });
+  for (let attempt = 0; attempt < 100 && api.service.run(run.id).status === "running"; attempt++) await delay(10);
+  assert.equal(api.service.run(run.id).status, "completed");
+  assert.equal(run.policy?.id, first.id);
+  await api.client.setUsage("title", { primaryPolicyId: first.id });
+  await api.client.setUsage("default", { primaryPolicyId: second.id });
+  assert.equal(api.configuration.resolve("chat").policy.id, second.id);
+  assert.equal(api.configuration.resolve("title").policy.id, first.id);
+  const next = await api.client.submit(conversation.id, { requestId: randomUUID(), text: "second" });
+  for (let attempt = 0; attempt < 100 && api.service.run(next.id).status === "running"; attempt++) await delay(10);
+  assert.equal(next.policy?.id, second.id);
+  assert.equal(api.service.run(run.id).policy?.id, first.id);
+  const calls = remote.requests.filter(request => request.path.endsWith("/chat/completions"));
+  assert.deepEqual(calls.map(call => [call.body.model, call.body.temperature]), [["one", 0.2], ["two", 0.8]]);
+  await api.client.setUsage("title", { primaryPolicyId: null });
+  assert.equal(api.configuration.resolve("title").policy.id, second.id);
+  await api.client.setUsage("chat", { primaryPolicyId: first.id });
+  await api.client.setUsage("default", { primaryPolicyId: null });
+  assert.equal(api.configuration.resolve("chat").policy.id, first.id);
+  assert.throws(() => api.configuration.resolve("title"), /主策略或该功能/);
+  await api.client.setUsage("default", { primaryPolicyId: second.id });
+  // An absent feature configuration has the same inheritance semantics as null.
+  const stored = await api.metadata.load();
+  await api.metadata.save({ ...stored, usages: stored.usages.filter(usage => usage.usage !== "title") });
+  const restored = new ModelConfiguration(new ProviderRegistry(), api.metadata, api.credentials); await restored.initialize();
+  assert.equal(restored.resolve("title").policy.id, second.id);
+  assert.equal(restored.resolve("chat").policy.id, first.id);
+  await restored.setUsage("title", { primaryPolicyId: first.id });
+  assert.equal(restored.resolve("title").policy.id, first.id);
+  await assert.rejects(() => api.client.setUsage("default", { primaryPolicyId: randomUUID() }), /首选策略不存在/);
+});

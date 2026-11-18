@@ -18,7 +18,7 @@ test("a delayed request from the previous backend cannot overwrite the current w
     let backend='A',lists=0;
     const ok=value=>({ok:true,value});
     const conversation=id=>({id,title:'Backend-'+id,createdAt:0,updatedAt:0});
-    const info={version:1,providers:[{id:'default',protocol:'fake'}],tools:[]};
+    const info={version:1,chatPolicy:{id:'00000000-0000-4000-8000-000000000001',name:'Test policy'},tools:[]};
     contextBridge.exposeInMainWorld('alice',{
       settings:async()=>ok({baseUrl:'http://localhost:4001',configured:true}),restore:async()=>ok(info),
       connect:async()=>{backend='B';return ok(info)},models:async()=>ok([{id:'model',name:'model'}]),
@@ -34,7 +34,9 @@ test("a delayed request from the previous backend cannot overwrite the current w
   const page = await app.firstWindow();
   await page.getByTestId("conversation-list").getByText("Backend-A", { exact: true }).waitFor();
   await page.getByTestId("new-conversation").click();
-  await page.getByTestId("edit-connection").click();
+  await page.getByTestId("open-settings").click();
+  await page.getByTestId("settings-dialog").waitFor({ state: "visible" });
+  assert.equal(await page.getByTestId("settings-current-url").innerText(), "http://localhost:4001");
   await page.getByTestId("backend-url").fill("http://localhost:4002");
   await page.getByTestId("access-token").fill("test-token");
   await page.getByTestId("connect").click();

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { RunSnapshot, SubmitMessage } from "../api/contracts.ts";
-import { ProviderError, type ProviderRegistry, type ProviderMessage } from "../provider/index.ts";
+import { ProviderError, type ModelResolver, type ProviderMessage } from "../provider/index.ts";
 import type { AgentRuntime, RuntimeTool } from "../runtime/index.ts";
 import type { ChatStore } from "../storage/index.ts";
 
@@ -14,14 +14,14 @@ export class RunService {
   readonly #active = new Map<string, { controller: AbortController; settled: Promise<void> }>();
   readonly #listeners = new Map<string, Set<(run: RunSnapshot) => void>>();
   readonly #store: ChatStore;
-  readonly #providers: ProviderRegistry;
+  readonly #models: ModelResolver;
   readonly #runtime: AgentRuntime;
   readonly #tools: RuntimeTool[];
-  readonly #limits: { maxTurns: number; timeoutMs: number; maxOutputTokens: number };
+  readonly #limits: { maxTurns: number; timeoutMs: number };
 
-  constructor(options: { store: ChatStore; providers: ProviderRegistry; runtime: AgentRuntime; tools: RuntimeTool[]; limits?: { maxTurns: number; timeoutMs: number; maxOutputTokens: number } }) {
-    this.#store = options.store; this.#providers = options.providers; this.#runtime = options.runtime; this.#tools = options.tools;
-    this.#limits = options.limits ?? { maxTurns: 8, timeoutMs: 180_000, maxOutputTokens: 2048 };
+  constructor(options: { store: ChatStore; models: ModelResolver; runtime: AgentRuntime; tools: RuntimeTool[]; limits?: { maxTurns: number; timeoutMs: number } }) {
+    this.#store = options.store; this.#models = options.models; this.#runtime = options.runtime; this.#tools = options.tools;
+    this.#limits = options.limits ?? { maxTurns: 8, timeoutMs: 180_000 };
     this.#store.interruptRunning();
   }
 
@@ -46,12 +46,13 @@ export class RunService {
       return existing.run;
     }
     if (detail.runs.some(run => run.status === "running")) throw new ApplicationError(409, "conversation-busy", "当前对话仍在执行，请等待或取消后再发送。");
-    let provider;
-    try { provider = this.#providers.get(input.providerId); }
-    catch { throw new ApplicationError(400, "provider", "模型服务未配置。"); }
+    const resolved = this.#models.resolve("chat");
+    const provider = resolved.provider;
+    const policy = resolved.policy;
+    const parameters = policy.parameters;
     const now = Date.now();
     const run: RunSnapshot = {
-      id: randomUUID(), conversationId, requestId: input.requestId, providerId: input.providerId, model: input.model,
+      id: randomUUID(), conversationId, requestId: input.requestId, providerId: provider.id, model: policy.model, policy,
       status: "running", text: "", reasoning: "", turns: 0, tools: [], createdAt: now, updatedAt: now,
     };
     const history = this.#store.history(conversationId);
@@ -74,7 +75,7 @@ export class RunService {
         run.reasoning = [...reasoningByTurn].sort(([a], [b]) => a - b).map(([, value]) => value).filter(Boolean).join("\n\n");
       };
       try {
-        for await (const event of this.#runtime.run({ messages, model: input.model, ...this.#limits }, {
+        for await (const event of this.#runtime.run({ messages, model: policy.model, maxTurns: this.#limits.maxTurns, timeoutMs: this.#limits.timeoutMs, ...parameters }, {
           provider, tools: this.#tools, allowedTools: this.#tools.map(tool => tool.name), signal: controller.signal,
         })) {
           if (event.type === "message-start") startMessage(event.createdAt);
