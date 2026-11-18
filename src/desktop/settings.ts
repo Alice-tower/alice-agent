@@ -1,4 +1,5 @@
-import { readFile, writeFile, mkdir, rename, unlink } from "node:fs/promises";
+import { renameSync } from "node:fs";
+import { readFile, writeFile, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -7,6 +8,11 @@ import type { ConnectionInput } from "./bridge.ts";
 export interface SettingsCipher {
   encrypt(value: string): Promise<Buffer>;
   decrypt(value: Buffer): Promise<string>;
+}
+
+export interface PreparedConnectionSettings {
+  commit(): void;
+  discard(): Promise<void>;
 }
 
 /** The only application-owned persistent frontend data: its backend connection. */
@@ -28,16 +34,31 @@ export class ConnectionSettings {
     } catch { throw new Error("无法解锁后端连接设置，请重新填写。"); }
   }
 
-  async save(connection: ConnectionInput): Promise<void> {
+  async prepare(connection: ConnectionInput): Promise<PreparedConnectionSettings> {
     const temporary = join(this.#directory, `.connection-${randomUUID()}.tmp`);
     try {
       const encrypted = await this.#cipher.encrypt(connection.token);
       await mkdir(this.#directory, { recursive: true, mode: 0o700 });
       await writeFile(temporary, JSON.stringify({ baseUrl: connection.baseUrl, encryptedToken: encrypted.toString("base64") }), { mode: 0o600, flag: "wx" });
-      await rename(temporary, join(this.#directory, "connection.json"));
     } catch {
-      await unlink(temporary).catch(() => undefined);
+      await rm(temporary, { force: true });
       throw new Error("无法安全保存后端连接设置，请检查系统凭据服务与目录权限。");
     }
+    let settled = false;
+    return {
+      // The caller checks its connection immediately before this short rename.
+      // No await separates that check, the rename and adopting the connection.
+      commit: () => {
+        if (settled) throw new Error("连接设置已提交或丢弃。");
+        try { renameSync(temporary, join(this.#directory, "connection.json")); }
+        catch { throw new Error("无法安全保存后端连接设置，请检查系统凭据服务与目录权限。"); }
+        settled = true;
+      },
+      discard: async () => {
+        if (settled) return;
+        settled = true;
+        await rm(temporary, { force: true });
+      },
+    };
   }
 }

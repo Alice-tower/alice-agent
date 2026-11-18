@@ -20,8 +20,20 @@
       <input id="access-token" data-testid="access-token" type="password" autocomplete="off" placeholder="输入后端访问令牌">
       <p class="connection-hint">只在本机保存连接设置；访问令牌会加密保存。</p>
       <p id="connection-error" data-testid="connection-error" role="alert" hidden></p>
-      <div class="dialog-actions"><button id="connect" data-testid="connect" class="connect-button" type="submit">连接并进入</button></div>
+      <div class="dialog-actions"><button id="close-setup" type="button" class="settings-secondary">关闭</button><button id="connect" data-testid="connect" class="connect-button" type="submit">连接并进入</button></div>
     </form></div>
+  </dialog>
+  <dialog id="occupied-dialog" data-testid="occupied-dialog" aria-labelledby="occupied-title">
+    <h1 id="occupied-title">后端已被占用</h1>
+    <p class="dialog-description">另一个客户端正在连接此后端。踢掉后，对方将断开连接，后端任务会继续执行。</p>
+    <p id="occupied-error" role="alert" hidden></p>
+    <div class="dialog-actions"><button id="cancel-connect" data-testid="cancel-connect" class="settings-secondary" type="button">取消连接</button><button id="takeover" data-testid="takeover" class="connect-button" type="button">踢掉并连接</button></div>
+  </dialog>
+  <dialog id="disconnected-dialog" data-testid="disconnected-dialog" aria-labelledby="disconnected-title">
+    <h1 id="disconnected-title">连接已断开</h1>
+    <p id="disconnected-message" class="dialog-description"></p>
+    <p class="connection-hint">后端任务会继续执行，重新连接后可查看最新状态。</p>
+    <div class="dialog-actions"><button id="close-client" data-testid="close-client" class="settings-secondary" type="button">关闭</button><button id="reconnect" data-testid="reconnect" class="connect-button" type="button">重新连接</button></div>
   </dialog>
   <dialog id="settings-dialog" data-testid="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
     <header class="settings-header">
@@ -38,6 +50,8 @@
         <button type="button" data-section="memory" aria-controls="settings-memory">记忆 <small>待开放</small></button>
         <span class="settings-nav-label">接入</span>
         <button type="button" data-section="channels" aria-controls="settings-channels">平台接入 <small>待开放</small></button>
+        <span class="settings-nav-label">开发</span>
+        <button type="button" data-section="developer" aria-controls="settings-developer">开发者选项</button>
       </nav>
       <div class="settings-content">
         <section id="settings-backend" aria-labelledby="settings-backend-title">
@@ -97,6 +111,18 @@
         <section id="settings-memory" aria-labelledby="settings-memory-title" hidden>
           <div class="settings-section-heading"><h2 id="settings-memory-title" tabindex="-1">记忆</h2><p>管理 Alice 长期记住的信息。</p></div>
           <div class="settings-card settings-planned"><span class="planned-badge">待开放</span><h3>让记忆可查看、可管理</h3><p>计划支持查看和管理长期记忆，并配置记忆的使用范围。</p><p>长期记忆功能尚未接入；已有会话历史由后端保存。</p></div>
+        </section>
+        <section id="settings-developer" aria-labelledby="settings-developer-title" hidden>
+          <div class="settings-section-heading"><h2 id="settings-developer-title" tabindex="-1">开发者选项</h2><p>调整当前后端的开发与调试参数。</p></div>
+          <p id="developer-feedback" data-testid="developer-feedback" class="provider-feedback" role="status" hidden></p>
+          <form id="developer-form" class="settings-card provider-form">
+            <h3>连接管理</h3>
+            <label for="client-session-timeout">客户端离线超时（秒）</label>
+            <input id="client-session-timeout" data-testid="client-session-timeout" type="number" min="20" max="300" step="1" required inputmode="numeric">
+            <p class="field-hint">后端连续未收到有效心跳超过此时间后，释放客户端占用。默认 30 秒，可设置为 20–300 秒；心跳间隔保持 10 秒。</p>
+            <p class="field-hint">配置保存在当前后端，保存后当前连接立即生效，不会取消正在执行的任务。</p>
+            <div class="dialog-actions"><button id="save-developer-settings" data-testid="save-developer-settings" class="settings-primary" type="submit">保存</button></div>
+          </form>
         </section>
         <section id="settings-channels" aria-labelledby="settings-channels-title" hidden>
           <div class="settings-section-heading"><h2 id="settings-channels-title" tabindex="-1">平台接入</h2><p>从更多聊天平台使用同一个 Alice。</p></div>

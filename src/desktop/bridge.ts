@@ -1,16 +1,22 @@
-import type { ModelSettings, ModelPolicyInput, ModelPolicy, ModelUsage, ModelUsageInput, Conversation, ConversationDetail, ProviderDetails, ProviderInput, RunSnapshot, ServerInfo, SubmitMessage } from "../api/contracts.ts";
+import type { DeveloperSettings, ModelSettings, ModelPolicyInput, ModelPolicy, ModelUsage, ModelUsageInput, Conversation, ConversationDetail, ProviderDetails, ProviderInput, RunSnapshot, ServerInfo, SubmitMessage } from "../api/contracts.ts";
 
 export interface ConnectionInput { baseUrl: string; token: string }
 export interface ConnectionState { state: "connected" | "disconnected" | "reconnecting"; message?: string }
 export type BridgeResult<T> = { ok: true; value: T } | { ok: false; error: string };
+export type ConnectResult = { status: "connected"; info: ServerInfo } | { status: "occupied"; occupancyId: string };
 
 /** Only these capabilities are available to the isolated renderer. */
 export interface DesktopBridge {
   settings(): Promise<BridgeResult<{ baseUrl: string; configured: boolean; error?: string }>>;
-  restore(): Promise<BridgeResult<ServerInfo | undefined>>;
-  connect(input: ConnectionInput): Promise<BridgeResult<ServerInfo>>;
+  restore(): Promise<BridgeResult<ConnectResult | undefined>>;
+  connect(input: ConnectionInput): Promise<BridgeResult<ConnectResult>>;
+  takeover(occupancyId: string): Promise<BridgeResult<ConnectResult>>;
+  cancelConnect(): Promise<BridgeResult<void>>;
+  close(): Promise<BridgeResult<void>>;
   models(providerId: string): Promise<BridgeResult<{ id: string; name: string }[]>>;
   info(): Promise<BridgeResult<ServerInfo>>;
+  developerSettings(): Promise<BridgeResult<DeveloperSettings>>;
+  saveDeveloperSettings(input: DeveloperSettings): Promise<BridgeResult<DeveloperSettings>>;
   modelSettings(): Promise<BridgeResult<ModelSettings>>;
   savePolicy(input: ModelPolicyInput, id?: string): Promise<BridgeResult<ModelPolicy>>;
   deletePolicy(id: string): Promise<BridgeResult<Record<string, never>>>;

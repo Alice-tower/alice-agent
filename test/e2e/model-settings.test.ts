@@ -5,10 +5,11 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createServer, request as httpRequest } from "node:http";
+import { BackendClient } from "../../src/desktop/backend-client.ts";
 import { _electron } from "playwright";
 import { fixture, sse, chunk } from "../provider/fixture.ts";
 
-test("desktop manages suppliers, reusable model policies and feature assignments independently", { timeout: 90_000 }, async t => {
+test("desktop manages backend developer options, suppliers, reusable model policies and feature assignments independently", { timeout: 90_000 }, async t => {
   const directory = resolve("tmp/model-settings-e2e", randomUUID()); await mkdir(directory, { recursive: true });
   const token = randomUUID() + randomUUID();
   const remote = await fixture(t, (request, response) => {
@@ -50,7 +51,7 @@ test("desktop manages suppliers, reusable model policies and feature assignments
   const proxy = createServer((request, response) => {
     const settingsRead = request.method === "GET" && request.url === "/api/v1/model-settings";
     const infoRead = request.method === "GET" && request.url === "/api/v1/info";
-    const mutation = request.method !== "GET";
+    const mutation = request.method !== "GET" && /^\/api\/v1\/(providers|model-policies|model-usages|developer-settings)(?:\/|$)/.test(request.url ?? "");
     if (infoRead) infoRequests++;
     if ((settingsRead && failSettingsRefresh) || (infoRead && failInfoRefresh) || (mutation && failMutation)) {
       if (settingsRead) failSettingsRefresh = false;
@@ -93,7 +94,11 @@ test("desktop manages suppliers, reusable model policies and feature assignments
     await page.getByRole("navigation", { name: "设置分类" }).getByRole("button", { name: "模型服务", exact: true }).click(); await idle();
   };
   const tab = (name: string) => page.getByRole("tab", { name, exact: true }).click();
-  const state = async () => (await fetch(`${backend.baseUrl}/api/v1/model-settings`, { headers: { Authorization: `Bearer ${token}` } })).json();
+  const state = () => page.evaluate(async () => {
+    const result = await window.alice.modelSettings();
+    if (!result.ok) throw new Error(result.error);
+    return result.value;
+  });
   const refreshFailure = async (action: () => Promise<unknown>, success: string, failedRead: "settings" | "info" = "settings") => {
     if (failedRead === "settings") failSettingsRefresh = true;
     else failInfoRefresh = true;
@@ -110,6 +115,29 @@ test("desktop manages suppliers, reusable model policies and feature assignments
     await page.getByTestId("provider-url").fill(baseUrl); if (key) await page.getByTestId("provider-key").fill(key);
     await page.getByTestId("save-provider").click(); await page.getByTestId("provider-form").waitFor({ state: "hidden" }); await idle();
   };
+  await page.getByTestId("open-settings").click();
+  const openDeveloper = async () => {
+    await page.getByRole("navigation", { name: "设置分类" }).getByRole("button", { name: "开发者选项", exact: true }).click();
+    await page.waitForFunction(() => !document.querySelector<HTMLInputElement>("#client-session-timeout")?.disabled);
+  };
+  await openDeveloper();
+  assert.equal(await page.getByTestId("client-session-timeout").inputValue(), "30");
+  await page.getByTestId("client-session-timeout").fill("19");
+  assert.equal(await page.getByTestId("client-session-timeout").evaluate(input => (input as HTMLInputElement).checkValidity()), false);
+  await page.getByTestId("client-session-timeout").fill("45");
+  failMutation = true; await page.getByTestId("save-developer-settings").click(); await idle();
+  assert.match(await page.getByTestId("developer-feedback").innerText(), /503/);
+  assert.equal(await page.getByTestId("client-session-timeout").inputValue(), "45");
+  await assert.rejects(() => readFile(resolve(directory, "developer-settings.json"), "utf8"), { code: "ENOENT" });
+  await page.getByTestId("save-developer-settings").click(); await idle();
+  assert.match(await page.getByTestId("developer-feedback").innerText(), /已保存.*立即生效/);
+  assert.deepEqual(JSON.parse(await readFile(resolve(directory, "developer-settings.json"), "utf8")), { clientSessionTimeoutSeconds: 45 });
+  assert.deepEqual(Object.keys(JSON.parse(await readFile(resolve(directory, "desktop/connection.json"), "utf8"))), ["baseUrl", "encryptedToken"]);
+  await page.screenshot({ path: resolve(directory, "developer-options.png") });
+  await page.getByTestId("client-session-timeout").fill("90");
+  await page.getByTestId("close-settings").click(); await page.getByTestId("open-settings").click();
+  await openDeveloper(); assert.equal(await page.getByTestId("client-session-timeout").inputValue(), "45");
+  await page.getByTestId("close-settings").click();
   await openModels(); await tab("供应商");
   await page.getByTestId("add-provider").click();
   await page.getByTestId("provider-name").fill("主要服务");
@@ -138,6 +166,7 @@ test("desktop manages suppliers, reusable model policies and feature assignments
   const data = await state();
   const primaryProvider = data.providers.find((item: { name: string }) => item.name === "主要服务");
   const cheapProvider = data.providers.find((item: { name: string }) => item.name === "轻量服务");
+  assert.ok(primaryProvider && cheapProvider);
   await mkdir(resolve("tmp/screenshots"), { recursive: true });
   await page.screenshot({ path: resolve("tmp/screenshots/alice-model-providers.png") });
 
@@ -169,6 +198,7 @@ test("desktop manages suppliers, reusable model policies and feature assignments
   const policies = (await state()).policies;
   const daily = policies.find((item: { name: string }) => item.name === "日常助手");
   const title = policies.find((item: { name: string }) => item.name === "轻量标题");
+  assert.ok(daily && title);
   assert.ok((await state()).usages.every((usage: { primaryPolicyId: string | null }) => usage.primaryPolicyId === null));
   await page.screenshot({ path: resolve("tmp/screenshots/alice-model-policies.png") });
   await tab("功能使用");
@@ -185,13 +215,13 @@ test("desktop manages suppliers, reusable model policies and feature assignments
   await refreshFailure(() => page.getByTestId("save-usage-default").click(), "功能使用配置已保存");
   assert.equal(await page.getByTestId("usage-default").inputValue(), daily.id);
   assert.equal(await page.getByTestId("usage-title").inputValue(), title.id, "saving one usage must preserve other drafts");
-  assert.equal((await state()).usages.find((usage: { usage: string }) => usage.usage === "title").primaryPolicyId, null, "other drafts must not be saved implicitly");
+  assert.equal((await state()).usages.find((usage: { usage: string }) => usage.usage === "title")?.primaryPolicyId, null, "other drafts must not be saved implicitly");
   assert.match(await page.getByTestId("usage-chat").locator("option:checked").innerText(), /继承主策略 · 日常助手/);
   await page.getByTestId("usage-title").selectOption(title.id); await page.getByTestId("save-usage-title").click(); await idle();
   await page.getByTestId("usage-title").selectOption("");
   await page.getByTestId("save-usage-default").click(); await idle();
   assert.equal(await page.getByTestId("usage-title").inputValue(), "", "an unsaved inheritance choice must also survive a successful refresh");
-  assert.equal((await state()).usages.find((usage: { usage: string }) => usage.usage === "title").primaryPolicyId, title.id);
+  assert.equal((await state()).usages.find((usage: { usage: string }) => usage.usage === "title")?.primaryPolicyId, title.id);
   await page.getByTestId("usage-title").selectOption(title.id);
   await page.screenshot({ path: resolve("tmp/screenshots/alice-model-usages.png") });
   await application.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0]!.setContentSize(840, 620); });
@@ -220,7 +250,7 @@ test("desktop manages suppliers, reusable model policies and feature assignments
   await tab("功能使用");
   await page.getByTestId("usage-chat").selectOption(daily.id); await page.getByTestId("save-usage-chat").click(); await idle();
   await page.getByTestId("usage-default").selectOption(title.id); await page.getByTestId("save-usage-default").click(); await idle();
-  assert.equal((await (await fetch(`${backend.baseUrl}/api/v1/info`, { headers: { Authorization: `Bearer ${token}` } })).json()).chatPolicy.id, daily.id);
+  assert.equal((await page.evaluate(async () => { const result = await window.alice.info(); if (!result.ok) throw new Error(result.error); return result.value; })).chatPolicy?.id, daily.id);
   await page.getByTestId("usage-chat").selectOption(""); await page.getByTestId("save-usage-chat").click(); await idle();
   assert.match(await page.getByTestId("usage-chat").locator("option:checked").innerText(), /继承主策略 · 轻量标题/);
   await page.getByTestId("close-settings").click();
@@ -242,10 +272,14 @@ test("desktop manages suppliers, reusable model policies and feature assignments
   assert.doesNotMatch(await readFile(resolve(directory, "model-settings.json"), "utf8"), /model-secret-e2e/);
   await application.close(); await backend.stop();
   const restarted = await startBackend();
-  const restored = await (await fetch(`${restarted.baseUrl}/api/v1/model-settings`, { headers: { Authorization: `Bearer ${token}` } })).json();
+  const restoredClient = new BackendClient({ baseUrl: restarted.baseUrl, token });
+  t.after(() => restoredClient.close());
+  assert.equal((await restoredClient.connect()).status, "connected");
+  assert.deepEqual(await restoredClient.developerSettings(), { clientSessionTimeoutSeconds: 45 });
+  const restored = await restoredClient.modelSettings();
   assert.equal(restored.providers.length, 1); assert.equal(restored.policies.length, 1);
-  assert.equal(restored.usages.find((usage: { usage: string }) => usage.usage === "chat").primaryPolicyId, null);
-  assert.equal(restored.usages.find((usage: { usage: string }) => usage.usage === "default").primaryPolicyId, title.id);
-  assert.equal((await (await fetch(`${restarted.baseUrl}/api/v1/info`, { headers: { Authorization: `Bearer ${token}` } })).json()).chatPolicy.id, title.id);
+  assert.equal(restored.usages.find((usage: { usage: string }) => usage.usage === "chat")?.primaryPolicyId, null);
+  assert.equal(restored.usages.find((usage: { usage: string }) => usage.usage === "default")?.primaryPolicyId, title.id);
+  assert.equal((await restoredClient.info()).chatPolicy?.id, title.id);
   assert.deepEqual(errors, []);
 });

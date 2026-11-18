@@ -11,7 +11,7 @@ import { RunService } from "../../src/runs/index.ts";
 import { createPiRuntime } from "../../src/runtime/index.ts";
 import { createBackendServer } from "../../src/backend/index.ts";
 import { BackendClient } from "../../src/desktop/backend-client.ts";
-import { ProviderDetailsSchema, type ProviderInput } from "../../src/api/contracts.ts";
+import { CLIENT_SESSION_HEADER, ProviderDetailsSchema, type ProviderInput } from "../../src/api/contracts.ts";
 import { fixture as modelServer, chunk } from "../provider/fixture.ts";
 
 const token = "provider-settings-test-access-token";
@@ -30,11 +30,14 @@ async function fixture(t: TestContext) {
   const address = server.address(); assert.ok(address && typeof address === "object");
   const baseUrl = `http://127.0.0.1:${address.port}`;
   const client = new BackendClient({ baseUrl, token });
+  const connected = await client.connect();
+  assert.equal(connected.status, "connected");
+  if (connected.status !== "connected") throw new Error("Expected connection");
   const request = (path: string, method = "GET", body?: unknown, key = token) => fetch(`${baseUrl}/api/v1${path}`, {
-    method, headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    method, headers: { Authorization: `Bearer ${key}`, [CLIENT_SESSION_HEADER]: connected.credential, "Content-Type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  t.after(async () => { await service.stop(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); store.close(); });
+  t.after(async () => { await client.close(); await service.stop(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); store.close(); });
   return { client, configuration, registry, credentials, metadata, directory, request, service };
 }
 

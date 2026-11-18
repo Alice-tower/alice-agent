@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
+import { ClientSessionResultSchema, CLIENT_SESSION_HEADER } from "../../src/api/contracts.ts";
 import { _electron } from "playwright";
 
 test("Electron talks to an independent backend process and local Ollama", { skip: process.env.ALICE_TEST_OLLAMA !== "1", timeout: 240_000 }, async t => {
@@ -30,14 +31,19 @@ test("Electron talks to an independent backend process and local Ollama", { skip
     });
   });
   const env: Record<string, string> = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
+  const connected = ClientSessionResultSchema.parse(await (await fetch(`${baseUrl}/api/v1/client-session`, {
+    method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ attemptId: randomUUID() }),
+  })).json());
+  assert.equal(connected.status, "connected");
+  if (connected.status !== "connected") return;
   const configured = await fetch(`${baseUrl}/api/v1/providers`, {
-    method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    method: "POST", headers: { Authorization: `Bearer ${token}`, [CLIENT_SESSION_HEADER]: connected.credential, "Content-Type": "application/json" },
     body: JSON.stringify({ name: "Ollama test", protocol: "openai-chat", baseUrl: process.env.OLLAMA_BASE_URL ?? "http://127.0.0.1:11434/v1",
       ...(process.env.OLLAMA_API_KEY ? { apiKey: process.env.OLLAMA_API_KEY } : {}), maxTokensField: "max_tokens" }),
   });
   assert.equal(configured.status, 201);
   const provider = await configured.json();
-  const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  const headers = { Authorization: `Bearer ${token}`, [CLIENT_SESSION_HEADER]: connected.credential, "Content-Type": "application/json" };
   const models = await (await fetch(`${baseUrl}/api/v1/providers/${provider.id}/models`, { headers })).json();
   const model = process.env.OLLAMA_MODEL ?? models[0]?.id;
   assert.ok(model);
@@ -48,6 +54,7 @@ test("Electron talks to an independent backend process and local Ollama", { skip
   delete env.ELECTRON_RUN_AS_NODE;
   env.ALICE_E2E_URL = baseUrl;
   env.ALICE_DESKTOP_DATA_DIR = resolve(data, "desktop");
+  assert.equal((await fetch(`${baseUrl}/api/v1/client-session`, { method: "DELETE", headers })).status, 200);
   const app = await _electron.launch({ args: [resolve("dist/desktop/main.cjs")], env });
   t.after(async () => { await app.close(); });
   const page = await app.firstWindow();

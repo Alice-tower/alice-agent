@@ -8,6 +8,8 @@
 
 后端重启后保留历史，将未完成任务标为中断；当前不自动恢复执行。长期记忆、其他聊天平台、文件与 Shell 工具、桌面安装包和自动更新尚未实现。
 
+同一后端强制只允许一个客户端在线；每 10 秒心跳续期，后端默认 30 秒未收到有效心跳后释放占用，可在“设置 → 开发者选项”调整，前端使用最近取得的后端值判断失联。后端被占用时可选择踢掉原客户端或取消连接，断开不会取消后端任务。客户端与后端仍可跨设备运行，使用范围见 [客户端使用范围](docs/architecture.md#客户端使用范围)。
+
 四个 Pi 核心包已纳入统一 npm workspace，构建与调用均使用本地源码。依赖安装和构建在项目根执行，不在源码子目录单独安装。
 
 ## 开发命令
@@ -80,7 +82,7 @@ ALICE_TEST_OLLAMA=1 node --test test/e2e/desktop-ollama.test.ts
 
 ## 本地数据
 
-应用运行数据统一放在 `data/`，应用运行日志放在 `logs/`，凭据统一存放在 `secrets/`；这些目录均不进入 Git。后端访问令牌使用 `secrets/access-token`，可由 `ALICE_ACCESS_TOKEN` 覆盖。三层模型配置保存在 `data/model-settings.json`，API 密钥分别保存在 `secrets/provider-*`，每个凭据文件只存一项值。`.env` 保存地址、端口和目录等启动配置；示例文件不含真实凭据。凭据访问逻辑见 `src/secrets/`。
+应用运行数据统一放在 `data/`，应用运行日志放在 `logs/`，凭据统一存放在 `secrets/`；这些目录均不进入 Git。后端访问令牌使用 `secrets/access-token`，可由 `ALICE_ACCESS_TOKEN` 覆盖。开发者选项保存在 `data/developer-settings.json`；三层模型配置保存在 `data/model-settings.json`，API 密钥分别保存在 `secrets/provider-*`，每个凭据文件只存一项值。`.env` 保存地址、端口和目录等启动配置；示例文件不含真实凭据。凭据访问逻辑见 `src/secrets/`。
 
 开发期间没有长期价值的临时文件、一次性脚本、截图、调试输出和中间产物统一存放在根目录 `tmp/`，可按用途分子目录。该目录及各级 `AGENTS.md` 不进入 Git，也不应强制添加；新检出环境使用前按需创建 `tmp/`。具有长期维护价值的内容再移入正式目录。
 

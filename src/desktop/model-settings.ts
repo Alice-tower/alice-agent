@@ -142,6 +142,7 @@ export class ModelSettings {
     this.#generation++; this.busy = false;
     this.#state = { providers: [], policies: [], usages: [] };
     this.discardDraft(); this.#ui.list.replaceChildren(); this.#ui.policyList.replaceChildren(); this.#feedback(); this.#controls();
+    this.#ui.policyProvider.replaceChildren(); this.#ui.policyModel.replaceChildren();
     this.#selectPane("providers");
   }
   discardDraft(): void {

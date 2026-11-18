@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
+import { request as httpRequest } from "node:http";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { CLIENT_SESSION_HEADER, ClientSessionResultSchema } from "../../src/api/contracts.ts";
+import { ClientSessions } from "../../src/backend/client-sessions.ts";
 import { createBackendServer } from "../../src/backend/server.ts";
 import { RunService } from "../../src/runs/index.ts";
 import { SqliteChatStore } from "../../src/storage/index.ts";
@@ -77,12 +80,12 @@ function controlledRuntime() {
   return { runtime, gate, requests, cancellations: () => cancellations };
 }
 
-async function fixture(t: TestContext, runtime: AgentRuntime, store = new SqliteChatStore(":memory:")) {
+async function fixture(t: TestContext, runtime: AgentRuntime, store = new SqliteChatStore(":memory:"), sessions = new ClientSessions()) {
   const providers = mockProviders();
   const { models } = await memoryModelConfiguration(providers);
   const { provider, policy } = await configureChat(models);
   const service = new RunService({ store, models, runtime, tools: [] });
-  const server = createBackendServer({ token, service, models, toolNames: [] });
+  const server = createBackendServer({ token, service, models, toolNames: [], sessions });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing address");
@@ -93,9 +96,15 @@ async function fixture(t: TestContext, runtime: AgentRuntime, store = new Sqlite
     await new Promise<void>(resolve => server.close(() => resolve()));
     store.close();
   });
+  const acquired = ClientSessionResultSchema.parse(await (await fetch(base + "/client-session", {
+    method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ attemptId: randomUUID() }),
+  })).json());
+  assert.equal(acquired.status, "connected");
+  if (acquired.status !== "connected") throw new Error("Expected connection");
+  const credential = acquired.credential;
   const request = (path: string, body?: unknown, key = token) => fetch(base + path, {
     method: body === undefined ? "GET" : "POST",
-    headers: { Authorization: `Bearer ${key}`, ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
+    headers: { Authorization: `Bearer ${key}`, [CLIENT_SESSION_HEADER]: credential, ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   const create = async () => ConversationSchema.parse(await (await request("/conversations", {})).json());
@@ -108,7 +117,7 @@ async function fixture(t: TestContext, runtime: AgentRuntime, store = new Sqlite
     }
     throw new Error(`Run did not reach ${status}`);
   };
-  return { request, create, submit, wait, service, store, models, provider, policy };
+  return { request, create, submit, wait, service, store, models, provider, policy, base, credential, sessions };
 }
 
 test("API requires bearer authentication, reports version and validates requests", async t => {
@@ -333,4 +342,86 @@ test("a second SQLite owner is rejected without interrupting the live owner's ta
   assert.equal(controlled.cancellations(), 0);
   controlled.gate.resolve();
   await api.wait(run.id, "completed");
+});
+
+test("all business endpoints require a live client session, and a second connection requires explicit takeover", async t => {
+  const api = await fixture(t, controlledRuntime().runtime);
+  const request = (path: string, method = "GET", body?: unknown, credential?: string) => fetch(api.base + path, {
+    method, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...(credential ? { [CLIENT_SESSION_HEADER]: credential } : {}) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  for (const [path, method, body] of [
+    ["/info", "GET"], ["/model-settings", "GET"], ["/providers", "POST", {}],
+    ["/conversations", "POST", {}], [`/runs/${randomUUID()}/events`, "GET"], [`/runs/${randomUUID()}/cancel`, "POST", {}],
+  ] as const) assert.equal((await request(path, method, body)).status, 410);
+  const attemptId = randomUUID();
+  const occupied = ClientSessionResultSchema.parse(await (await request("/client-session", "POST", { attemptId })).json());
+  assert.equal(occupied.status, "occupied");
+  if (occupied.status !== "occupied") return;
+  const responses = await Promise.all([attemptId, randomUUID()].map(id => request("/client-session", "POST", { attemptId: id, replaceOccupancyId: occupied.occupancyId })));
+  const results = await Promise.all(responses.map(async response => ClientSessionResultSchema.parse(await response.json())));
+  assert.equal(results.filter(result => result.status === "connected").length, 1);
+  assert.equal(results.filter(result => result.status === "occupied").length, 1);
+  assert.equal((await api.request("/info")).status, 410);
+  const winner = results.find(result => result.status === "connected"); assert.ok(winner && winner.status === "connected");
+  assert.equal((await request("/info", "GET", undefined, winner.credential)).status, 200);
+  assert.equal((await request("/client-session", "DELETE", undefined, api.credential)).status, 410);
+  assert.equal((await request("/info", "GET", undefined, winner.credential)).status, 200);
+});
+
+test("takeover closes the old event stream without cancelling its task, and the new owner can read the result", async t => {
+  const controlled = controlledRuntime(); const api = await fixture(t, controlled.runtime);
+  const conversation = await api.create(); const run = await api.submit(conversation.id);
+  const stream = await api.request(`/runs/${run.id}/events`); const reader = stream.body!.getReader();
+  assert.match(new TextDecoder().decode((await reader.read()).value), /"status":"running"/);
+  const acquire = async (replaceOccupancyId?: string) => ClientSessionResultSchema.parse(await (await fetch(api.base + "/client-session", {
+    method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ attemptId, ...(replaceOccupancyId ? { replaceOccupancyId } : {}) }),
+  })).json());
+  const attemptId = randomUUID(); const occupied = await acquire(); assert.equal(occupied.status, "occupied");
+  if (occupied.status !== "occupied") return;
+  const connected = await acquire(occupied.occupancyId); assert.equal(connected.status, "connected");
+  if (connected.status !== "connected") return;
+  let remaining = "";
+  while (true) { const chunk = await reader.read(); if (chunk.done) break; remaining += new TextDecoder().decode(chunk.value); }
+  assert.match(remaining, /event: session-invalid/);
+  assert.equal(controlled.cancellations(), 0);
+  assert.equal((await api.request(`/runs/${run.id}/cancel`, {})).status, 410);
+  controlled.gate.resolve();
+  for (let index = 0; index < 100 && api.service.run(run.id).status === "running"; index++) await delay(10);
+  const response = await fetch(api.base + `/runs/${run.id}`, { headers: { Authorization: `Bearer ${token}`, [CLIENT_SESSION_HEADER]: connected.credential } });
+  assert.equal(RunSchema.parse(await response.json()).status, "completed");
+  assert.equal(controlled.cancellations(), 0);
+});
+
+test("an expired session cannot be revived by heartbeat or requests, and expiry does not cancel a task", async t => {
+  let now = 0; const sessions = new ClientSessions(() => now);
+  const controlled = controlledRuntime(); const api = await fixture(t, controlled.runtime, new SqliteChatStore(":memory:"), sessions);
+  const conversation = await api.create(); const run = await api.submit(conversation.id);
+  now = 30_000;
+  assert.equal((await api.request("/client-session/heartbeat", {})).status, 410);
+  assert.equal((await api.request("/conversations", {})).status, 410);
+  assert.equal(api.service.run(run.id).status, "running");
+  assert.equal(controlled.cancellations(), 0);
+  controlled.gate.resolve();
+});
+
+
+test("an old request still uploading its body is rejected after takeover before any task is accepted", async t => {
+  const controlled = controlledRuntime(); const api = await fixture(t, controlled.runtime);
+  const conversation = await api.create();
+  const result = Promise.withResolvers<number>();
+  const request = httpRequest(api.base + `/conversations/${conversation.id}/messages`, {
+    method: "POST", headers: { Authorization: `Bearer ${token}`, [CLIENT_SESSION_HEADER]: api.credential, "Content-Type": "application/json" },
+  }, response => { response.resume(); response.once("end", () => result.resolve(response.statusCode ?? 0)); });
+  request.on("error", result.reject); t.after(() => request.destroy());
+  request.write(JSON.stringify(input()).slice(0, -1));
+  await delay(10);
+  const attemptId = randomUUID(); const occupied = api.sessions.acquire({ attemptId });
+  assert.equal(occupied.status, "occupied"); if (occupied.status !== "occupied") return;
+  assert.equal(api.sessions.acquire({ attemptId, replaceOccupancyId: occupied.occupancyId }).status, "connected");
+  request.end("}");
+  assert.equal(await result.promise, 410);
+  assert.equal(controlled.requests.length, 0);
+  assert.equal(api.service.conversation(conversation.id).messages.length, 0);
 });

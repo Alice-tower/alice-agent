@@ -1,7 +1,22 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { BackendClient, ClientError, validateConnection } from "../../src/desktop/backend-client.ts";
 import type { RunSnapshot } from "../../src/api/contracts.ts";
+
+async function connectedClient(t: TestContext) {
+  const mocked = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ status: "connected", credential: "a".repeat(64), timeoutSeconds: 30 });
+  const client = new BackendClient(connection);
+  await client.connect();
+  globalThis.fetch = mocked;
+  t.after(async () => {
+    const previous = globalThis.fetch;
+    globalThis.fetch = async () => Response.json({});
+    await client.close();
+    globalThis.fetch = previous;
+  });
+  return client;
+}
 
 const connection = { baseUrl: "http://127.0.0.1:4317", token: "private-token" };
 const run: RunSnapshot = {
@@ -30,7 +45,7 @@ test("authenticates requests and validates the backend protocol before exposing 
     assert.equal(init?.redirect, "error");
     return Response.json({ version: 1, chatPolicy: { id: "00000000-0000-4000-8000-000000000004", name: "Custom policy" }, tools: [] });
   };
-  const client = new BackendClient(connection);
+  const client = await connectedClient(t);
   assert.equal((await client.info()).chatPolicy?.name, "Custom policy");
   assert.equal(requested, "http://127.0.0.1:4317/api/v1/info");
   assert.doesNotMatch(JSON.stringify(client), /private-token/);
@@ -42,7 +57,7 @@ test("does not forward provider error bodies or credentials to the renderer", as
   const original = globalThis.fetch;
   t.after(() => { globalThis.fetch = original; });
   globalThis.fetch = async () => Response.json({ error: { code: "unauthorized", message: "private-token secret input" } }, { status: 401 });
-  const client = new BackendClient(connection);
+  const client = await connectedClient(t);
   await assert.rejects(() => client.info(), error => {
     assert.ok(error instanceof ClientError);
     assert.equal(error.kind, "authentication");
@@ -50,7 +65,8 @@ test("does not forward provider error bodies or credentials to the renderer", as
     return true;
   });
   globalThis.fetch = async () => Response.json({ error: { code: "authentication", message: "private-token secret input" } }, { status: 502 });
-  await assert.rejects(() => client.info(), error => error instanceof ClientError && error.message === "供应商拒绝了访问，请检查 API 密钥。");
+  const next = await connectedClient(t);
+  await assert.rejects(() => next.info(), error => error instanceof ClientError && error.message === "供应商拒绝了访问，请检查 API 密钥。");
 });
 
 test("decodes SSE snapshots across UTF-8 and CRLF chunk boundaries", async t => {
@@ -63,7 +79,7 @@ test("decodes SSE snapshots across UTF-8 and CRLF chunk boundaries", async t => 
     cancel() { cancelled = true; },
   }), { headers: { "content-type": "text/event-stream" } });
   const snapshots: RunSnapshot[] = [];
-  await new BackendClient(connection).follow(run.id, new AbortController().signal, snapshot => snapshots.push(snapshot));
+  await (await connectedClient(t)).follow(run.id, new AbortController().signal, snapshot => snapshots.push(snapshot));
   assert.deepEqual(snapshots, [run]);
   assert.equal(cancelled, true);
 });
@@ -72,12 +88,153 @@ test("rejects an unrelated task snapshot rather than mixing conversations", asyn
   const original = globalThis.fetch;
   t.after(() => { globalThis.fetch = original; });
   globalThis.fetch = async () => new Response(`event: run\ndata: ${JSON.stringify({ ...run, id: "other" })}\n\n`, { headers: { "content-type": "text/event-stream" } });
-  await assert.rejects(() => new BackendClient(connection).follow(run.id, new AbortController().signal, () => assert.fail("No invalid snapshot should be delivered")), error => error instanceof ClientError && error.kind === "protocol");
+  const client = await connectedClient(t);
+  await assert.rejects(() => client.follow(run.id, new AbortController().signal, () => assert.fail("No invalid snapshot should be delivered")), error => error instanceof ClientError && error.kind === "protocol");
 });
 
 test("treats a stream ending before task completion as reconnectable", async t => {
   const original = globalThis.fetch;
   t.after(() => { globalThis.fetch = original; });
   globalThis.fetch = async () => new Response(`event: run\ndata: ${JSON.stringify({ ...run, status: "running" })}\n\n`, { headers: { "content-type": "text/event-stream" } });
-  await assert.rejects(() => new BackendClient(connection).follow(run.id, new AbortController().signal, () => undefined), error => error instanceof ClientError && error.kind === "connection");
+  const client = await connectedClient(t);
+  await assert.rejects(() => client.follow(run.id, new AbortController().signal, () => undefined), error => error instanceof ClientError && error.kind === "connection");
+});
+
+test("lost connection responses retry the same attempt, and every business request carries the session credential", async t => {
+  const original = globalThis.fetch; t.after(() => { globalThis.fetch = original; });
+  const attempts: string[] = []; let businessCalls = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/client-session")) {
+      const input: unknown = JSON.parse(String(init?.body));
+      assert.ok(input && typeof input === "object" && "attemptId" in input && typeof input.attemptId === "string");
+      attempts.push(input.attemptId);
+      if (attempts.length === 1) throw new TypeError("Lost response");
+      return Response.json({ status: "connected", credential: "b".repeat(64), timeoutSeconds: 30 });
+    }
+    if (init?.method === "DELETE") return Response.json({});
+    assert.equal(new Headers(init?.headers).get("x-alice-session"), "b".repeat(64)); businessCalls++;
+    return Response.json({ version: 1, chatPolicy: null, tools: [] });
+  };
+  const client = new BackendClient(connection); t.after(() => client.close());
+  assert.equal((await client.connect()).status, "connected"); await client.info();
+  assert.equal(attempts.length, 2); assert.equal(attempts[0], attempts[1]); assert.equal(businessCalls, 1);
+  assert.doesNotMatch(JSON.stringify(client), /bbbbbbbb|private-token/);
+});
+
+test("heartbeats run every 10s and successful confirmations renew the local 30s deadline", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const original = globalThis.fetch; t.after(() => { globalThis.fetch = original; });
+  let now = 0; let heartbeats = 0; let disconnected = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/client-session")) return Response.json({ status: "connected", credential: "c".repeat(64), timeoutSeconds: 30 });
+    if (init?.method === "DELETE") return Response.json({});
+    assert.ok(String(url).endsWith("/heartbeat")); heartbeats++;
+    return Response.json({});
+  };
+  const client = new BackendClient(connection, false, { now: () => now, onDisconnect: () => { disconnected++; } });
+  t.after(() => client.close()); await client.connect();
+  for (let index = 1; index <= 4; index++) {
+    now = index * 10_000; t.mock.timers.tick(10_000);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(heartbeats, index); assert.equal(client.connected, true);
+  }
+  assert.equal(disconnected, 0);
+});
+
+test("pending heartbeats do not overlap, and a response arriving after 30s cannot revive a cleared connection", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const original = globalThis.fetch; t.after(() => { globalThis.fetch = original; });
+  let now = 0; let heartbeats = 0; const disconnected: string[] = [];
+  const gate = Promise.withResolvers<Response>();
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("/client-session")) return Response.json({ status: "connected", credential: "d".repeat(64), timeoutSeconds: 30 });
+    heartbeats++; return gate.promise;
+  };
+  const client = new BackendClient(connection, false, { now: () => now, onDisconnect: message => disconnected.push(message) });
+  await client.connect();
+  now = 10_000; t.mock.timers.tick(10_000); assert.equal(heartbeats, 1);
+  now = 20_000; t.mock.timers.tick(10_000); assert.equal(heartbeats, 1);
+  now = 30_000; t.mock.timers.tick(10_000); assert.equal(disconnected.length, 1);
+  gate.resolve(Response.json({})); await new Promise<void>(resolve => setImmediate(resolve));
+  await assert.rejects(() => client.info(), error => error instanceof ClientError && error.kind === "session");
+  now = 60_000; t.mock.timers.tick(30_000);
+  assert.equal(heartbeats, 1); assert.equal(disconnected.length, 1);
+});
+
+test("session invalidation aborts old requests and emits a single disconnect even when several responses report expiry", async t => {
+  const original = globalThis.fetch; t.after(() => { globalThis.fetch = original; });
+  let disconnected = 0; let signal: AbortSignal | null | undefined;
+  const gate = Promise.withResolvers<Response>();
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/client-session")) return Response.json({ status: "connected", credential: "e".repeat(64), timeoutSeconds: 30 });
+    signal = init?.signal; return gate.promise;
+  };
+  const client = new BackendClient(connection, false, { onDisconnect: () => { disconnected++; } });
+  await client.connect();
+  const requests = [client.info(), client.info()];
+  const checked = Promise.all(requests.map(request => assert.rejects(() => request, error => error instanceof ClientError && error.kind === "session")));
+  gate.resolve(Response.json({ error: { code: "client-session-invalid", message: "private detail" } }, { status: 410 }));
+  await checked;
+  assert.equal(disconnected, 1); assert.ok(signal?.aborted);
+});
+
+test("the connection uses the backend's advertised timeout instead of a fixed 30s deadline", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const original = globalThis.fetch; t.after(() => { globalThis.fetch = original; });
+  let now = 0; const disconnected: string[] = [];
+  const gate = Promise.withResolvers<Response>();
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/client-session")) return Response.json({ status: "connected", credential: "f".repeat(64), timeoutSeconds: 60 });
+    if (init?.method === "DELETE") return Response.json({});
+    return gate.promise;
+  };
+  const client = new BackendClient(connection, false, { now: () => now, onDisconnect: message => disconnected.push(message) });
+  t.after(() => client.close()); await client.connect();
+  now = 30_000; t.mock.timers.tick(30_000);
+  assert.equal(client.connected, true); assert.equal(disconnected.length, 0);
+  now = 60_000; t.mock.timers.tick(30_000);
+  assert.equal(disconnected.length, 1); assert.match(disconnected[0]!, /60 秒/);
+  gate.resolve(Response.json({})); await new Promise<void>(resolve => setImmediate(resolve));
+});
+
+test("successful reads and saves update the remembered timeout without renewing heartbeat, while failed saves retain it", async t => {
+  const original = globalThis.fetch; t.after(() => { globalThis.fetch = original; });
+  let now = 0; let serverTimeout = 30; let failSave = false;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/client-session")) return Response.json({ status: "connected", credential: "a".repeat(64), timeoutSeconds: 30 });
+    if (init?.method === "DELETE") return Response.json({});
+    if (init?.method === "PUT") {
+      if (failSave) return Response.json({ error: { code: "unavailable", message: "Unavailable" } }, { status: 503 });
+      serverTimeout = 60;
+    }
+    return Response.json({ clientSessionTimeoutSeconds: serverTimeout });
+  };
+  const disconnected: string[] = [];
+  const client = new BackendClient(connection, false, { now: () => now, onDisconnect: message => disconnected.push(message) });
+  t.after(() => client.close()); await client.connect();
+  now = 1_000; await client.saveDeveloperSettings({ clientSessionTimeoutSeconds: 60 });
+  now = 30_000; assert.equal(client.connected, true);
+  serverTimeout = 45; now = 31_000; await client.developerSettings();
+  failSave = true; now = 32_000;
+  await assert.rejects(() => client.saveDeveloperSettings({ clientSessionTimeoutSeconds: 90 }), /503/);
+  now = 44_999; assert.equal(client.connected, true);
+  now = 45_000; await assert.rejects(() => client.info(), error => error instanceof ClientError && error.kind === "session");
+  assert.equal(disconnected.length, 1); assert.match(disconnected[0]!, /45 秒/);
+});
+
+test("a late settings response cannot revive a connection whose remembered timeout has already expired", async t => {
+  const original = globalThis.fetch; t.after(() => { globalThis.fetch = original; });
+  let now = 0; let disconnected = 0;
+  const gate = Promise.withResolvers<Response>();
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/client-session")) return Response.json({ status: "connected", credential: "a".repeat(64), timeoutSeconds: 20 });
+    if (init?.method === "DELETE") return Response.json({});
+    return gate.promise;
+  };
+  const client = new BackendClient(connection, false, { now: () => now, onDisconnect: () => { disconnected++; } });
+  t.after(() => client.close()); await client.connect();
+  now = 19_000; const pending = client.developerSettings();
+  const checked = assert.rejects(() => pending, error => error instanceof ClientError && error.kind === "session");
+  now = 20_000; gate.resolve(Response.json({ clientSessionTimeoutSeconds: 60 }));
+  await checked; assert.equal(disconnected, 1);
 });

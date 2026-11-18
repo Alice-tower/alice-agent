@@ -1,6 +1,18 @@
 import { z } from "zod";
 
 export const API_VERSION = 1;
+export const CLIENT_HEARTBEAT_INTERVAL_MS = 10_000;
+export const DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS = 30;
+export const DeveloperSettingsSchema = z.strictObject({ clientSessionTimeoutSeconds: z.number().int().min(20).max(300) });
+export type DeveloperSettings = z.infer<typeof DeveloperSettingsSchema>;
+export const CLIENT_SESSION_HEADER = "x-alice-session";
+export const ClientSessionInputSchema = z.strictObject({ attemptId: z.uuid(), replaceOccupancyId: z.uuid().optional() });
+export const ClientSessionResultSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("connected"), credential: z.string().regex(/^[a-f0-9]{64}$/), timeoutSeconds: DeveloperSettingsSchema.shape.clientSessionTimeoutSeconds }),
+  z.object({ status: z.literal("occupied"), occupancyId: z.uuid() }),
+]);
+export type ClientSessionInput = z.infer<typeof ClientSessionInputSchema>;
+export type ClientSessionResult = z.infer<typeof ClientSessionResultSchema>;
 export const ErrorResponseSchema = z.object({ error: z.object({ code: z.string(), message: z.string() }) });
 const providerUrl = z.url().refine(value => {
   const url = new URL(value);

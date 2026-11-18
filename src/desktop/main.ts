@@ -3,13 +3,46 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { BackendClient, ClientError, validateConnection } from "./backend-client.ts";
-import type { BridgeResult, ConnectionInput, ConnectionState } from "./bridge.ts";
-import { ProviderInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
-import { ConnectionSettings } from "./settings.ts";
+import type { BridgeResult, ConnectionInput, ConnectionState, ConnectResult } from "./bridge.ts";
+import { DeveloperSettingsSchema, ProviderInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
+import { ConnectionSettings, type PreparedConnectionSettings } from "./settings.ts";
 
 let window: BrowserWindow | undefined;
 let client: BackendClient | undefined;
 let watcher: AbortController | undefined;
+interface PendingConnection { next: BackendClient; connection: ConnectionInput; save: boolean; takingOver?: boolean; previousLostMessage?: string }
+let pendingConnection: PendingConnection | undefined;
+let connectionGeneration = 0;
+let quitting = false;
+const releases = new Set<Promise<void>>();
+function release(next: BackendClient): Promise<void> {
+  const work = next.close().finally(() => releases.delete(work));
+  releases.add(work);
+  return work;
+}
+async function cancelPending() {
+  const pending = pendingConnection;
+  pendingConnection = undefined;
+  if (pending) await release(pending.next);
+}
+function disconnect(current: BackendClient, message: string) {
+  if (client !== current) return;
+  // A different URL can point at our current backend. Its old event stream may
+  // report revocation before the successful takeover response reaches us.
+  if (pendingConnection?.takingOver) {
+    client = undefined;
+    stopWatching();
+    void release(current);
+    pendingConnection.previousLostMessage = message;
+    return;
+  }
+  connectionGeneration++;
+  client = undefined;
+  void release(current);
+  stopWatching();
+  void cancelPending();
+  state({ state: "disconnected", message });
+}
 let defaultUrl = process.env.ALICE_E2E_URL ?? "http://127.0.0.1:4317";
 let savedConnection: ConnectionInput | undefined;
 let settingsError: string | undefined;
@@ -46,14 +79,15 @@ async function watch(id: string) {
   while (!active.signal.aborted && client === current) {
     try {
       await current.follow(id, active.signal, run => {
+        if (active.signal.aborted || client !== current) return;
         state({ state: "connected" });
         window?.webContents.send("desktop:run", run);
       });
       return;
     } catch (error) {
-      if (active.signal.aborted) return;
+      if (active.signal.aborted || client !== current) return;
       if (error instanceof ClientError && error.kind !== "connection") {
-        state({ state: "disconnected", message: error.message });
+        disconnect(current, error.message);
         return;
       }
       state({ state: "reconnecting", message: "网络连接中断，正在恢复任务状态…" });
@@ -67,20 +101,54 @@ async function watch(id: string) {
 }
 
 handle("settings", () => ({ baseUrl: defaultUrl, configured: !!savedConnection, ...(settingsError ? { error: settingsError } : {}) }));
-async function connect(connection: ConnectionInput, save: boolean) {
-  const next = new BackendClient(connection, allowInsecureLan);
-  const info = await next.info();
-  if (save) {
-    try { await settings.save(connection); }
+async function finishConnect(pending: PendingConnection, replaceOccupancyId?: string): Promise<ConnectResult> {
+  let prepared: PreparedConnectionSettings | undefined;
+  try {
+    const result = await pending.next.connect(replaceOccupancyId);
+    if (pendingConnection !== pending) throw new ClientError("连接尝试已取消。");
+    if (result.status === "occupied") {
+      pending.takingOver = false;
+      if (pending.previousLostMessage) throw new ClientError(pending.previousLostMessage);
+      return result;
+    }
+    const info = await pending.next.info();
+    if (pendingConnection !== pending) throw new ClientError("连接尝试已取消。");
+    if (pending.save) {
+      try { prepared = await settings.prepare(pending.connection); }
+      catch (error) { throw new ClientError(error instanceof Error ? error.message : "无法保存后端连接。"); }
+    }
+    if (pendingConnection !== pending || !pending.next.connected) throw new ClientError("连接尝试已结束，请重新连接。");
+    try { prepared?.commit(); }
     catch (error) { throw new ClientError(error instanceof Error ? error.message : "无法保存后端连接。"); }
-    savedConnection = connection;
-    settingsError = undefined;
+    if (pending.save) { savedConnection = pending.connection; settingsError = undefined; }
+    const previous = client;
+    stopWatching();
+    client = pending.next;
+    pendingConnection = undefined;
+    connectionGeneration++;
+    defaultUrl = pending.connection.baseUrl;
+    if (previous) await release(previous);
+    if (client !== pending.next) throw new ClientError("连接已结束，请重新连接。");
+    state({ state: "connected" });
+    return { status: "connected", info };
+  } catch (error) {
+    if (pendingConnection === pending) pendingConnection = undefined;
+    try { await prepared?.discard(); }
+    finally { await release(pending.next); }
+    if (pending.previousLostMessage && !client) state({ state: "disconnected", message: pending.previousLostMessage });
+    throw error;
   }
-  stopWatching();
-  client = next;
-  defaultUrl = connection.baseUrl;
-  state({ state: "connected" });
-  return info;
+}
+async function connect(connection: ConnectionInput, save: boolean): Promise<ConnectResult> {
+  const generation = ++connectionGeneration;
+  await cancelPending();
+  if (generation !== connectionGeneration) throw new ClientError("连接尝试已取消。");
+  // Saving the already connected backend must not compete with our own session.
+  if (client?.matches(connection)) return { status: "connected", info: await client.info() };
+  const next = new BackendClient(connection, allowInsecureLan, { onDisconnect: message => disconnect(next, message) });
+  const pending = { next, connection, save };
+  pendingConnection = pending;
+  return finishConnect(pending);
 }
 handle("connect", async (input) => {
   const candidate = z.strictObject({ baseUrl: z.string(), token: z.string() }).parse(input);
@@ -88,8 +156,18 @@ handle("connect", async (input) => {
   return connect(validateConnection(candidate, allowInsecureLan), true);
 });
 handle("restore", () => savedConnection ? connect(savedConnection, false) : undefined);
+handle("takeover", id => {
+  if (!pendingConnection) throw new ClientError("连接尝试已结束，请重新连接。");
+  const occupancyId = idSchema.parse(id);
+  pendingConnection.takingOver = true;
+  return finishConnect(pendingConnection, occupancyId);
+});
+handle("cancelConnect", async () => { connectionGeneration++; await cancelPending(); });
+handle("close", () => { app.quit(); });
 handle("models", input => requireClient().models(idSchema.parse(input)));
 handle("info", () => requireClient().info());
+handle("developerSettings", () => requireClient().developerSettings());
+handle("saveDeveloperSettings", input => requireClient().saveDeveloperSettings(DeveloperSettingsSchema.parse(input)));
 handle("modelSettings", () => requireClient().modelSettings());
 handle("savePolicy", (input, id) => requireClient().savePolicy(ModelPolicyInputSchema.parse(input), idSchema.optional().parse(id)));
 handle("deletePolicy", id => requireClient().deletePolicy(idSchema.parse(id)));
@@ -105,8 +183,8 @@ handle("submit", (id, input) => requireClient().submit(idSchema.parse(id), Submi
 handle("cancel", input => requireClient().cancel(idSchema.parse(input)));
 handle("watch", input => {
   const id = idSchema.parse(input);
-  requireClient();
-  void watch(id).catch(() => state({ state: "disconnected", message: "无法订阅任务状态，请重新连接。" }));
+  const current = requireClient();
+  void watch(id).catch(() => disconnect(current, "无法订阅任务状态，请重新连接。"));
 });
 
 async function createWindow() {
@@ -131,11 +209,26 @@ async function createWindow() {
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", event => event.preventDefault());
   window.webContents.session.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
-  window.on("closed", () => { stopWatching(); window = undefined; });
+  window.on("closed", () => {
+    connectionGeneration++;
+    stopWatching(); window = undefined;
+    const previous = client; client = undefined;
+    if (previous) void release(previous);
+    void cancelPending();
+  });
   await window.loadFile(join(__dirname, "index.html"));
 }
 
 void app.whenReady().then(createWindow);
 app.on("activate", () => { if (!window) void createWindow(); });
 app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
-app.on("before-quit", () => { stopWatching(); client = undefined; });
+app.on("before-quit", event => {
+  if (quitting) return;
+  event.preventDefault(); quitting = true;
+  connectionGeneration++;
+  stopWatching();
+  const previous = client; client = undefined;
+  if (previous) void release(previous);
+  void cancelPending();
+  void Promise.allSettled([...releases]).then(() => app.quit());
+});

@@ -1,5 +1,5 @@
-import type { DesktopBridge, BridgeResult } from "./bridge.ts";
-import type { Conversation, ConversationDetail, RunSnapshot, ServerInfo } from "../api/contracts.ts";
+import type { DesktopBridge, BridgeResult, ConnectResult } from "./bridge.ts";
+import type { DeveloperSettings, Conversation, ConversationDetail, RunSnapshot, ServerInfo } from "../api/contracts.ts";
 import { ModelSettings } from "./model-settings.ts";
 
 declare global { interface Window { alice: DesktopBridge } }
@@ -10,6 +10,12 @@ function element<T extends HTMLElement>(id: string): T {
   return found as T;
 }
 const ui = {
+  developerForm: element<HTMLFormElement>("developer-form"), developerFeedback: element<HTMLElement>("developer-feedback"),
+  timeout: element<HTMLInputElement>("client-session-timeout"), saveDeveloper: element<HTMLButtonElement>("save-developer-settings"),
+  occupied: element<HTMLDialogElement>("occupied-dialog"), disconnected: element<HTMLDialogElement>("disconnected-dialog"),
+  occupiedError: element<HTMLElement>("occupied-error"), disconnectedMessage: element<HTMLElement>("disconnected-message"),
+  takeover: element<HTMLButtonElement>("takeover"), cancelConnect: element<HTMLButtonElement>("cancel-connect"),
+  closeSetup: element<HTMLButtonElement>("close-setup"),
   connectionForm: element<HTMLFormElement>("connection-form"),
   dialog: element<HTMLDialogElement>("connection-dialog"),
   settingsDialog: element<HTMLDialogElement>("settings-dialog"),
@@ -43,6 +49,10 @@ let savedUrl = "";
 let selectionGeneration = 0;
 let backendGeneration = 0;
 let pendingSubmit: { requestId: string; text: string; conversationId: string } | undefined;
+let occupancyId: string | undefined;
+let candidateUrl = "";
+let developerBusy = false;
+let developerSettings: DeveloperSettings | undefined;
 const modelSettings = new ModelSettings(window.alice, async () => {
   try {
     info = await unwrap(window.alice.info());
@@ -82,11 +92,15 @@ function updateControls() {
   ui.cancel.disabled = !connected;
   ui.input.disabled = !connected;
   ui.newConversation.disabled = !connected || sending;
-  ui.connect.disabled = connecting || modelSettings.busy;
+  ui.connect.disabled = connecting || modelSettings.busy || developerBusy || ui.occupied.open;
+  ui.takeover.disabled = connecting; ui.cancelConnect.disabled = connecting;
+  ui.closeSetup.hidden = entered;
   ui.url.disabled = connecting; ui.token.disabled = connecting;
-  ui.closeSettings.disabled = connecting || modelSettings.busy;
+  ui.closeSettings.disabled = connecting || modelSettings.busy || developerBusy;
+  ui.timeout.disabled = developerBusy || !developerSettings;
+  ui.saveDeveloper.disabled = developerBusy || !developerSettings;
   ui.connect.textContent = connecting ? "连接中…" : entered ? "保存并连接" : "连接并进入";
-  for (const button of ui.settingsNav.querySelectorAll<HTMLButtonElement>("button")) button.disabled = connecting;
+  for (const button of ui.settingsNav.querySelectorAll<HTMLButtonElement>("button")) button.disabled = connecting || developerBusy;
   for (const button of ui.list.querySelectorAll<HTMLButtonElement>("button")) button.disabled = sending;
 }
 
@@ -208,9 +222,54 @@ async function loadConversation(id: string) {
 }
 
 function showConnectionError(error?: unknown) {
+  if (error instanceof StaleBackendResponse) return;
   ui.connectionError.textContent = error instanceof Error ? error.message : typeof error === "string" ? error : "";
   ui.connectionError.hidden = !ui.connectionError.textContent;
 }
+function connectionFailed(error: unknown) {
+  if (error instanceof StaleBackendResponse || ui.disconnected.open) return;
+  openSettings(); showConnectionError(error);
+}
+
+function developerFeedback(message = "", failed = false) {
+  ui.developerFeedback.textContent = message;
+  ui.developerFeedback.hidden = !message;
+  ui.developerFeedback.dataset.error = String(failed);
+}
+function resetDeveloperDraft() {
+  ui.timeout.value = developerSettings ? String(developerSettings.clientSessionTimeoutSeconds) : "";
+  developerFeedback();
+}
+async function loadDeveloperSettings() {
+  if (developerBusy) return;
+  const generation = backendGeneration;
+  developerBusy = true; developerFeedback(); updateControls();
+  try {
+    developerSettings = await unwrap(window.alice.developerSettings(), generation);
+    resetDeveloperDraft();
+  } catch (error) {
+    if (generation === backendGeneration) developerFeedback(error instanceof Error ? error.message : "无法读取开发者选项。", true);
+  } finally {
+    if (generation === backendGeneration) { developerBusy = false; updateControls(); }
+  }
+}
+ui.developerForm.addEventListener("submit", event => {
+  event.preventDefault();
+  if (developerBusy || !developerSettings || !ui.developerForm.reportValidity()) return;
+  const generation = backendGeneration;
+  developerBusy = true; developerFeedback(); updateControls();
+  void (async () => {
+    try {
+      developerSettings = await unwrap(window.alice.saveDeveloperSettings({ clientSessionTimeoutSeconds: ui.timeout.valueAsNumber }), generation);
+      resetDeveloperDraft();
+      developerFeedback("已保存，连接超时立即生效。");
+    } catch (error) {
+      if (generation === backendGeneration) developerFeedback(error instanceof Error ? error.message : "无法保存开发者选项。", true);
+    } finally {
+      if (generation === backendGeneration) { developerBusy = false; updateControls(); }
+    }
+  })();
+});
 function selectSettingsSection(id: string, focus = false) {
   for (const button of ui.settingsNav.querySelectorAll<HTMLButtonElement>("button[data-section]")) {
     const active = button.dataset.section === id;
@@ -238,11 +297,13 @@ function openSettings(resetDraft = false) {
 function closeSettings() {
   ui.token.value = ""; ui.url.value = savedUrl; showConnectionError();
   modelSettings.discardDraft();
+  resetDeveloperDraft();
   ui.settingsDialog.close();
 }
 async function enterWorkspace(nextInfo: ServerInfo) {
   info = nextInfo; connected = true; configured = true;
   modelSettings.reset();
+  developerBusy = false; developerSettings = undefined; resetDeveloperDraft();
   // A backend switch must not carry the previous backend's transient business state.
   selectionGeneration++;
   selected = undefined; detail = undefined; currentRun = undefined; conversations = []; pendingSubmit = undefined; ui.input.value = "";
@@ -259,18 +320,78 @@ async function enterWorkspace(nextInfo: ServerInfo) {
 }
 async function connect(event?: SubmitEvent) {
   event?.preventDefault();
-  if (connecting || modelSettings.busy) return;
+  if (connecting || modelSettings.busy || developerBusy) return;
   connecting = true; updateControls(); showError();
-  backendGeneration++;
+  const generation = ++backendGeneration;
   showConnectionError();
   try {
     const baseUrl = ui.url.value.trim().replace(/\/+$/, "");
-    const nextInfo = await unwrap(window.alice.connect({ baseUrl, token: ui.token.value }));
-    savedUrl = baseUrl;
-    await enterWorkspace(nextInfo);
-  } catch (error) { openSettings(); showConnectionError(error); }
-  finally { connecting = false; updateControls(); }
+    candidateUrl = baseUrl;
+    await acceptConnection(await unwrap(window.alice.connect({ baseUrl, token: ui.token.value })));
+  } catch (error) { connectionFailed(error); }
+  finally { if (generation === backendGeneration) connecting = false; updateControls(); }
 }
+
+async function acceptConnection(result: ConnectResult) {
+  if (result.status === "occupied") {
+    const changed = occupancyId !== undefined && occupancyId !== result.occupancyId;
+    occupancyId = result.occupancyId;
+    ui.occupiedError.textContent = changed ? "占用此后端的客户端已变化，请重新确认是否踢掉。" : "";
+    ui.occupiedError.hidden = !changed;
+    if (!ui.dialog.open && !ui.settingsDialog.open) openSettings();
+    if (!ui.occupied.open) ui.occupied.showModal();
+    return;
+  }
+  occupancyId = undefined; ui.occupied.close();
+  savedUrl = candidateUrl;
+  await enterWorkspace(result.info);
+}
+
+function clearWorkspace() {
+  backendGeneration++; selectionGeneration++;
+  connected = false; entered = false; sending = false; connecting = false;
+  selected = undefined; detail = undefined; currentRun = undefined; info = undefined;
+  conversations = []; pendingSubmit = undefined; occupancyId = undefined;
+  ui.input.value = ""; ui.token.value = "";
+  modelSettings.reset();
+  developerBusy = false; developerSettings = undefined; resetDeveloperDraft();
+  ui.occupied.close(); ui.settingsDialog.close(); ui.dialog.close();
+  ui.workspace.hidden = true; ui.setup.hidden = false;
+  ui.setupConnectionSlot.append(ui.connectionForm);
+  showError(); showConnectionError(); renderConversations(); renderMessages();
+}
+
+async function cancelConnection() {
+  if (connecting) return;
+  const generation = backendGeneration;
+  connecting = true; updateControls();
+  try { await unwrap(window.alice.cancelConnect()); }
+  catch (error) { showConnectionError(error); }
+  finally {
+    if (generation === backendGeneration) { occupancyId = undefined; ui.occupied.close(); connecting = false; }
+    updateControls();
+  }
+}
+
+ui.takeover.addEventListener("click", () => {
+  if (connecting || !occupancyId) return;
+  const generation = backendGeneration;
+  const target = occupancyId;
+  connecting = true; updateControls();
+  void (async () => {
+    try { await acceptConnection(await unwrap(window.alice.takeover(target))); }
+    catch (error) {
+      if (generation !== backendGeneration) return;
+      ui.occupied.close(); occupancyId = undefined; connectionFailed(error);
+    }
+    finally { if (generation === backendGeneration) connecting = false; updateControls(); }
+  })();
+});
+ui.cancelConnect.addEventListener("click", () => { void cancelConnection(); });
+ui.occupied.addEventListener("cancel", event => { event.preventDefault(); void cancelConnection(); });
+ui.disconnected.addEventListener("cancel", event => { event.preventDefault(); });
+element<HTMLButtonElement>("reconnect").addEventListener("click", () => { ui.disconnected.close(); void initialize(); });
+for (const id of ["close-client", "close-setup"]) element<HTMLButtonElement>(id).addEventListener("click", () => { void window.alice.close(); });
 
 async function createConversation() {
   const created = await unwrap(window.alice.createConversation());
@@ -303,13 +424,14 @@ async function send(event: SubmitEvent) {
 
 ui.connectionForm.addEventListener("submit", event => { void connect(event); });
 ui.openSettings.addEventListener("click", () => { openSettings(true); });
-ui.closeSettings.addEventListener("click", () => { if (!connecting && !modelSettings.busy) closeSettings(); });
+ui.closeSettings.addEventListener("click", () => { if (!connecting && !modelSettings.busy && !developerBusy) closeSettings(); });
 ui.dialog.addEventListener("cancel", event => { event.preventDefault(); });
-ui.settingsDialog.addEventListener("cancel", event => { event.preventDefault(); if (!connecting && !modelSettings.busy) closeSettings(); });
+ui.settingsDialog.addEventListener("cancel", event => { event.preventDefault(); if (!connecting && !modelSettings.busy && !developerBusy) closeSettings(); });
 for (const button of ui.settingsNav.querySelectorAll<HTMLButtonElement>("button[data-section]")) {
   button.addEventListener("click", () => {
     selectSettingsSection(button.dataset.section ?? "backend", true);
     if (button.dataset.section === "models") void modelSettings.load();
+    if (button.dataset.section === "developer") void loadDeveloperSettings();
   });
 }
 ui.newConversation.addEventListener("click", () => { void createConversation().catch(showError); });
@@ -325,6 +447,11 @@ ui.cancel.addEventListener("click", () => {
   }).catch(showError);
 });
 window.alice.onConnection(connection => {
+  if (connection.state === "disconnected") {
+    clearWorkspace();
+    ui.disconnectedMessage.textContent = connection.message ?? "无法连接后端，请重新连接。";
+    if (!ui.disconnected.open) ui.disconnected.showModal();
+  }
   connected = connection.state !== "disconnected";
   ui.connectionStatus.textContent = connection.state === "connected" ? "已连接" : connection.state === "reconnecting" ? "重连中" : "未连接";
   ui.connectionStatus.dataset.state = connection.state;
@@ -332,7 +459,6 @@ window.alice.onConnection(connection => {
   ui.settingsConnectionStatus.dataset.state = connection.state;
   ui.connectionDescription.textContent = connection.message ?? (connection.state === "connected" ? "执行与数据保留在后端" : "连接你自己的 Agent 后端");
   updateControls();
-  if (connection.state === "disconnected") { openSettings(); if (connection.message) showConnectionError(connection.message); }
 });
 window.alice.onRun(run => {
   if (run.conversationId !== selected) return;
@@ -348,18 +474,20 @@ window.alice.onRun(run => {
 });
 
 async function initialize() {
+  let generation = backendGeneration;
   try {
     const settings = await unwrap(window.alice.settings());
     savedUrl = settings.baseUrl; ui.url.value = savedUrl; configured = settings.configured;
     if (settings.configured) {
-      backendGeneration++;
+      generation = ++backendGeneration;
       connecting = true; updateControls();
       const restored = await unwrap(window.alice.restore());
-      if (restored) { await enterWorkspace(restored); return; }
+      candidateUrl = savedUrl;
+      if (restored) { await acceptConnection(restored); return; }
     }
     openSettings(); if (settings.error) showConnectionError(settings.error);
-  } catch (error) { openSettings(); showConnectionError(error); }
-  finally { connecting = false; updateControls(); }
+  } catch (error) { connectionFailed(error); }
+  finally { if (generation === backendGeneration) connecting = false; updateControls(); }
 }
 void initialize();
 renderConversations(); renderMessages(); updateControls();
