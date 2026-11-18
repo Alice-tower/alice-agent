@@ -27,7 +27,7 @@ async function cancelPending() {
 }
 function disconnect(current: BackendClient, message: string) {
   if (client !== current) return;
-  // A different URL can point at our current backend. Its old event stream may
+  // A different URL can point at our current backend. Its old task watcher may
   // report revocation before the successful takeover response reaches us.
   if (pendingConnection?.takingOver) {
     client = undefined;
@@ -184,7 +184,7 @@ handle("cancel", input => requireClient().cancel(idSchema.parse(input)));
 handle("watch", input => {
   const id = idSchema.parse(input);
   const current = requireClient();
-  void watch(id).catch(() => disconnect(current, "无法订阅任务状态，请重新连接。"));
+  void watch(id).catch(() => disconnect(current, "无法获取任务状态，请重新连接。"));
 });
 
 async function createWindow() {

@@ -34,7 +34,7 @@ export interface RuntimeResult {
 export type RuntimeEvent =
   | { type: "message-start"; turn: number; createdAt: number }
   | { type: "text-delta" | "reasoning-delta"; text: string; index: number; turn: number }
-  | { type: "assistant-message"; message: AssistantMessage; turn: number }
+  | { type: "assistant-message"; message: AssistantMessage; turn: number; incomplete?: true }
   | { type: "tool-start"; toolCallId: string; name: string; arguments: JsonObject }
   | { type: "tool-end"; toolCallId: string; name: string; content: string; isError: boolean }
   | { type: "done"; result: RuntimeResult };

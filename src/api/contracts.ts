@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const API_VERSION = 1;
+export const API_VERSION = 2;
 export const CLIENT_HEARTBEAT_INTERVAL_MS = 10_000;
 export const DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS = 30;
 export const DeveloperSettingsSchema = z.strictObject({ clientSessionTimeoutSeconds: z.number().int().min(20).max(300) });
@@ -61,8 +61,8 @@ export const ConversationSchema = z.object({ id: z.string(), title: z.string(), 
 export const ConversationsSchema = z.array(ConversationSchema);
 export const RunStatusSchema = z.enum(["running", "completed", "failed", "cancelled", "limited", "interrupted"]);
 export const RunContentSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("text"), turn: z.number().int().positive(), index: z.number().int().nonnegative(), text: z.string() }),
-  z.object({ type: z.literal("reasoning"), turn: z.number().int().positive(), index: z.number().int().nonnegative(), text: z.string() }),
+  z.object({ type: z.literal("text"), turn: z.number().int().positive(), index: z.number().int().nonnegative(), text: z.string(), incomplete: z.literal(true).optional() }),
+  z.object({ type: z.literal("reasoning"), turn: z.number().int().positive(), index: z.number().int().nonnegative(), text: z.string(), incomplete: z.literal(true).optional() }),
   z.object({
     type: z.literal("tool"), callId: z.string(), name: z.string(), arguments: z.string(),
     status: z.enum(["running", "completed", "failed"]), output: z.string().optional(),
@@ -73,6 +73,10 @@ export const RunSchema = z.object({
   id: z.string(), conversationId: z.string(), requestId: z.string(), providerId: z.string(), model: z.string(),
   policy: PolicySnapshotSchema.optional(),
   status: RunStatusSchema, turns: z.number(),
+  activity: z.discriminatedUnion("type", [
+    z.object({ type: z.literal("thinking"), turn: z.number().int().positive() }),
+    z.object({ type: z.literal("tool"), callId: z.string(), name: z.string() }),
+  ]).optional(),
   content: z.array(RunContentSchema),
   error: z.object({ code: z.string(), message: z.string() }).optional(),
   // updatedAt is a monotonic snapshot ordering marker; use the phase timestamps for elapsed time.

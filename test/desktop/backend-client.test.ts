@@ -43,11 +43,11 @@ test("authenticates requests and validates the backend protocol before exposing 
     requested = String(url);
     assert.equal(new Headers(init?.headers).get("authorization"), "Bearer private-token");
     assert.equal(init?.redirect, "error");
-    return Response.json({ version: 1, chatPolicy: { id: "00000000-0000-4000-8000-000000000004", name: "Custom policy" }, tools: [] });
+    return Response.json({ version: 2, chatPolicy: { id: "00000000-0000-4000-8000-000000000004", name: "Custom policy" }, tools: [] });
   };
   const client = await connectedClient(t);
   assert.equal((await client.info()).chatPolicy?.name, "Custom policy");
-  assert.equal(requested, "http://127.0.0.1:4317/api/v1/info");
+  assert.equal(requested, "http://127.0.0.1:4317/api/v2/info");
   assert.doesNotMatch(JSON.stringify(client), /private-token/);
   globalThis.fetch = async () => Response.json({ version: 99, chatPolicy: null, tools: [] });
   await assert.rejects(() => client.info(), error => error instanceof ClientError && error.kind === "protocol");
@@ -69,35 +69,49 @@ test("does not forward provider error bodies or credentials to the renderer", as
   await assert.rejects(() => next.info(), error => error instanceof ClientError && error.message === "供应商拒绝了访问，请检查 API 密钥。");
 });
 
-test("decodes SSE snapshots across UTF-8 and CRLF chunk boundaries", async t => {
+test("follows discrete JSON revisions, skips unchanged waits and stops at completion", async t => {
   const original = globalThis.fetch;
   t.after(() => { globalThis.fetch = original; });
-  const body = new TextEncoder().encode(`: heartbeat\r\n\r\nevent: run\r\ndata: ${JSON.stringify(run)}\r\n\r\n`);
-  let cancelled = false;
-  globalThis.fetch = async () => new Response(new ReadableStream<Uint8Array>({
-    start(controller) { for (const byte of body) controller.enqueue(Uint8Array.of(byte)); },
-    cancel() { cancelled = true; },
-  }), { headers: { "content-type": "text/event-stream" } });
+  const urls: string[] = [];
   const snapshots: RunSnapshot[] = [];
+  const running = { ...run, status: "running", content: [], updatedAt: 1 };
+  globalThis.fetch = async (url, init) => {
+    urls.push(String(url));
+    assert.equal(new Headers(init?.headers).get("x-alice-session"), "a".repeat(64));
+    return Response.json(urls.length < 3 ? running : run);
+  };
   await (await connectedClient(t)).follow(run.id, new AbortController().signal, snapshot => snapshots.push(snapshot));
-  assert.deepEqual(snapshots, [run]);
-  assert.equal(cancelled, true);
+  assert.deepEqual(snapshots, [running, run]);
+  assert.deepEqual(urls.map(url => new URL(url).search), ["", "?after=1", "?after=1"]);
 });
 
 test("rejects an unrelated task snapshot rather than mixing conversations", async t => {
   const original = globalThis.fetch;
   t.after(() => { globalThis.fetch = original; });
-  globalThis.fetch = async () => new Response(`event: run\ndata: ${JSON.stringify({ ...run, id: "other" })}\n\n`, { headers: { "content-type": "text/event-stream" } });
+  globalThis.fetch = async () => Response.json({ ...run, id: "other" });
   const client = await connectedClient(t);
   await assert.rejects(() => client.follow(run.id, new AbortController().signal, () => assert.fail("No invalid snapshot should be delivered")), error => error instanceof ClientError && error.kind === "protocol");
 });
 
-test("treats a stream ending before task completion as reconnectable", async t => {
+test("failed task queries are reconnectable and stopping a watcher aborts its pending request", async t => {
   const original = globalThis.fetch;
   t.after(() => { globalThis.fetch = original; });
-  globalThis.fetch = async () => new Response(`event: run\ndata: ${JSON.stringify({ ...run, status: "running" })}\n\n`, { headers: { "content-type": "text/event-stream" } });
   const client = await connectedClient(t);
+  globalThis.fetch = async () => { throw new TypeError("network lost"); };
   await assert.rejects(() => client.follow(run.id, new AbortController().signal, () => undefined), error => error instanceof ClientError && error.kind === "connection");
+  const controller = new AbortController();
+  let requestSignal: AbortSignal | null | undefined;
+  const started = Promise.withResolvers<void>();
+  globalThis.fetch = async (_url, init) => {
+    requestSignal = init?.signal;
+    started.resolve();
+    return new Promise((_resolve, reject) => requestSignal?.addEventListener("abort", () => reject(requestSignal?.reason), { once: true }));
+  };
+  const pending = client.follow(run.id, controller.signal, () => assert.fail("Stopped watcher must not deliver snapshots"));
+  await started.promise;
+  controller.abort();
+  await pending;
+  assert.equal(requestSignal?.aborted, true);
 });
 
 test("lost connection responses retry the same attempt, and every business request carries the session credential", async t => {
@@ -113,7 +127,7 @@ test("lost connection responses retry the same attempt, and every business reque
     }
     if (init?.method === "DELETE") return Response.json({});
     assert.equal(new Headers(init?.headers).get("x-alice-session"), "b".repeat(64)); businessCalls++;
-    return Response.json({ version: 1, chatPolicy: null, tools: [] });
+    return Response.json({ version: 2, chatPolicy: null, tools: [] });
   };
   const client = new BackendClient(connection); t.after(() => client.close());
   assert.equal((await client.connect()).status, "connected"); await client.info();

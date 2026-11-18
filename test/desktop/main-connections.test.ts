@@ -54,10 +54,10 @@ async function fixture(t: TestContext) {
   const fetch: typeof globalThis.fetch = async (url, init) => {
     const parsed = new URL(String(url));
     if (init?.method === "DELETE") return Response.json({});
-    if (parsed.pathname === "/api/v1/client-session") return Response.json({ status: "connected", credential: "a".repeat(64), timeoutSeconds: 30 });
-    if (parsed.pathname === "/api/v1/info") return invalidPorts.has(parsed.port)
+    if (parsed.pathname === "/api/v2/client-session") return Response.json({ status: "connected", credential: "a".repeat(64), timeoutSeconds: 30 });
+    if (parsed.pathname === "/api/v2/info") return invalidPorts.has(parsed.port)
       ? Response.json({ error: { code: "client-session-invalid", message: "Invalid session" } }, { status: 410 })
-      : Response.json({ version: 1, chatPolicy: null, tools: [] });
+      : Response.json({ version: 2, chatPolicy: null, tools: [] });
     throw new Error(`Unexpected test request: ${parsed.pathname}`);
   };
   const bundle = await build({ entryPoints: ["src/desktop/main.ts"], bundle: true, platform: "node", format: "cjs", target: "node22", external: ["electron"], write: false });
@@ -86,7 +86,7 @@ async function fixture(t: TestContext) {
 
 test("invalidation during connection preparation preserves the last saved backend and removes temporary settings", async t => {
   const api = await fixture(t);
-  assert.deepEqual(await api.invoke("connect", backendA), { ok: true, value: { status: "connected", info: { version: 1, chatPolicy: null, tools: [] } } });
+  assert.deepEqual(await api.invoke("connect", backendA), { ok: true, value: { status: "connected", info: { version: 2, chatPolicy: null, tools: [] } } });
   const pause = api.pauseEncryption(); const switching = api.invoke("connect", backendB); await pause.started;
   api.invalidPorts.add("4001"); await api.invoke("info");
   pause.release();
@@ -102,12 +102,12 @@ test("a cancelled slow save cannot overwrite a newer successfully connected back
   const pause = api.pauseEncryption(); const obsolete = api.invoke("connect", backendB); await pause.started;
   await api.invoke("cancelConnect");
   const connected = await api.invoke("connect", backendC);
-  assert.deepEqual(connected, { ok: true, value: { status: "connected", info: { version: 1, chatPolicy: null, tools: [] } } });
+  assert.deepEqual(connected, { ok: true, value: { status: "connected", info: { version: 2, chatPolicy: null, tools: [] } } });
   pause.release();
   assert.deepEqual(await obsolete, { ok: false, error: "连接尝试已结束，请重新连接。" });
   assert.deepEqual(await api.settings.read(), backendC);
   assert.deepEqual(await api.invoke("settings"), { ok: true, value: { baseUrl: backendC.baseUrl, configured: true } });
-  assert.deepEqual(await api.invoke("info"), { ok: true, value: { version: 1, chatPolicy: null, tools: [] } });
+  assert.deepEqual(await api.invoke("info"), { ok: true, value: { version: 2, chatPolicy: null, tools: [] } });
   assert.deepEqual(await readdir(api.directory), ["connection.json"]);
 });
 

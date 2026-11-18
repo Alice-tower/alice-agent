@@ -22,6 +22,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   let calls = 0;
   const toolGate = Promise.withResolvers<void>();
   const answerGate = Promise.withResolvers<void>();
+  const answerStarted = Promise.withResolvers<void>();
+  const slowStarted = Promise.withResolvers<void>();
   let toolPaused = false;
   let answerPaused = false;
   t.after(() => { toolGate.resolve(); answerGate.resolve(); });
@@ -42,6 +44,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
           await delay(30);
           if (options?.signal?.aborted) throw new ProviderError("cancelled", this.id, "Cancelled");
           yield { type: "text-delta", index: 0, text: "正在回答…" };
+          slowStarted.resolve();
         }
       }
       const lastUser = request.messages.findLastIndex(message => message.role === "user");
@@ -52,7 +55,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
       const content: CompletionResult["message"]["content"] = [{ type: "reasoning", text: reasoning }];
       if (final) {
         yield { type: "text-delta", index: 1, text: "后端时间已读取，" };
-        if (!answerPaused) { answerPaused = true; await answerGate.promise; }
+        if (!answerPaused) { answerPaused = true; answerStarted.resolve(); await answerGate.promise; }
         yield { type: "text-delta", index: 1, text: "今天剩余时间已计算。" };
         content.push({ type: "text", text: "后端时间已读取，今天剩余时间已计算。" });
       } else {
@@ -124,14 +127,17 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
       : child.classList.contains("tool-section") ? ["tool"] : child.classList.contains("message-body") ? ["text"] : []));
   await page.locator(".tool-card.running").waitFor({ state: "visible" });
   assert.deepEqual(await contentOrder(), ["reasoning", "text", "tool"]);
+  assert.match(await page.getByTestId("run-status").innerText(), /正在使用工具：读取后端时间/);
   assert.ok(!await page.getByTestId("messages").getByText("正在准备回答…", { exact: true }).isVisible());
   await page.locator(".message.assistant .reasoning summary").first().click();
   await page.locator(".message.assistant .tool-section summary").first().click();
   await page.locator(".message.assistant .tool-section summary").first().click();
   toolGate.resolve();
-  await page.getByTestId("messages").getByText("后端时间已读取，", { exact: true }).waitFor();
+  await answerStarted.promise;
+  await page.getByTestId("run-status").filter({ hasText: "思考中" }).waitFor();
+  assert.equal(await page.getByTestId("messages").getByText("后端时间已读取，", { exact: true }).count(), 0);
+  assert.deepEqual(await contentOrder(), ["reasoning", "text", "tool", "reasoning", "tool"]);
   const expectedOrder = ["reasoning", "text", "tool", "reasoning", "tool", "reasoning", "text"];
-  assert.deepEqual(await contentOrder(), expectedOrder);
   assert.ok(await page.locator(".message.assistant .reasoning").first().evaluate(details => (details as HTMLDetailsElement).open));
   assert.ok(await page.locator(".message.assistant .tool-section").first().evaluate(details => (details as HTMLDetailsElement).open));
   await page.locator(".message.assistant .tool-section summary").first().click();
@@ -207,10 +213,14 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.getByTestId("message-input").fill("请慢慢回答");
   await page.getByTestId("send").click();
   await page.getByTestId("cancel").waitFor({ state: "visible" });
-  await page.locator(".message.assistant").last().getByText(/^正在回答…/).waitFor();
+  await slowStarted.promise;
+  await page.getByTestId("run-status").filter({ hasText: "思考中" }).waitFor();
+  assert.equal(await page.locator(".message.assistant").last().locator(".message-body").count(), 0);
   await page.getByTestId("cancel").click();
   await page.getByTestId("run-status").filter({ hasText: "已停止" }).waitFor();
   assert.deepEqual(await contentOrder(), ["text"]);
+  assert.match(await page.locator(".message.assistant").last().innerText(), /以下内容未完成/);
+  assert.match(await page.locator(".message.assistant").last().innerText(), /正在回答…/);
   await page.getByTestId("message-input").fill("再次读取时间");
   assert.ok(await page.getByTestId("send").isEnabled());
   const detail = service.conversation(service.listConversations()[0]!.id);

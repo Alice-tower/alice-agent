@@ -20,7 +20,7 @@ const token = "test-backend-token-0123456789";
 const input = () => ({ requestId: randomUUID(), text: "你好" });
 const runText = (run: RunSnapshot) => run.content.filter(part => part.type === "text").map(part => part.text).join("");
 
-test("stream message creation time stays fixed across bursts and consecutive requests", async t => {
+test("model message creation time stays fixed across bursts and consecutive requests", async t => {
   let round = 0;
   const startTimes: number[] = [];
   const runtime: AgentRuntime = { run: async function* (request) {
@@ -92,7 +92,7 @@ async function fixture(t: TestContext, runtime: AgentRuntime, store = new Sqlite
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing address");
-  const base = `http://127.0.0.1:${address.port}/api/v1`;
+  const base = `http://127.0.0.1:${address.port}/api/v2`;
   t.after(async () => {
     await service.stop();
     server.closeAllConnections();
@@ -128,7 +128,11 @@ test("API requires bearer authentication, reports version and validates requests
   const api = await fixture(t, controlled.runtime);
   assert.equal((await api.request("/info", undefined, "wrong-token")).status, 401);
   const info = await (await api.request("/info")).json();
-  assert.equal(info.version, 1);
+  assert.equal(info.version, 2);
+  const old = await fetch(api.base.replace("/api/v2", "/api/v1") + "/info", {
+    headers: { Authorization: `Bearer ${token}`, [CLIENT_SESSION_HEADER]: api.credential },
+  });
+  assert.equal(old.status, 404);
   assert.deepEqual(info.chatPolicy, { id: api.policy.id, name: "Test policy" });
   assert.doesNotMatch(JSON.stringify(info), /test-backend-token|baseUrl|apiKey/);
   assert.equal((await api.request("/conversations", { extra: true })).status, 400);
@@ -212,42 +216,54 @@ test("failed policy and usage persistence leaves the entire reference graph unch
   assert.equal(models.resolve("chat").policy.id, policy.id);
 });
 
-test("disconnecting SSE does not cancel a run, and reconnect after completion returns the final snapshot", async t => {
+test("JSON updates wait for a published step, and disconnecting a wait does not cancel the run", async t => {
   const controlled = controlledRuntime();
   const api = await fixture(t, controlled.runtime);
   const conversation = await api.create();
   const run = await api.submit(conversation.id);
-  const response = await api.request(`/runs/${run.id}/events`);
-  assert.match(response.headers.get("content-type") ?? "", /text\/event-stream/);
-  const reader = response.body!.getReader();
-  const first = await reader.read();
-  assert.match(new TextDecoder().decode(first.value), /event: run/);
-  await reader.cancel();
+  const current = RunSchema.parse(await (await api.request(`/runs/${run.id}`)).json());
+  assert.deepEqual(current.content, []);
+  const subscribed = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+  const original = api.service.subscribe.bind(api.service);
+  api.service.subscribe = (id, listener) => {
+    const unsubscribe = original(id, listener);
+    subscribed.resolve();
+    return () => { unsubscribe(); released.resolve(); };
+  };
+  const controller = new AbortController();
+  const pending = fetch(api.base + `/runs/${run.id}?after=${current.updatedAt}`, {
+    headers: { Authorization: `Bearer ${token}`, [CLIENT_SESSION_HEADER]: api.credential }, signal: controller.signal,
+  });
+  const aborted = assert.rejects(pending, error => error instanceof DOMException && error.name === "AbortError");
+  await subscribed.promise;
+  controller.abort();
+  await aborted;
+  await released.promise;
   assert.equal(controlled.cancellations(), 0);
   controlled.gate.resolve();
   const final = await api.wait(run.id, "completed");
   assert.equal(runText(final), "回复");
-  const reconnect = await api.request(`/runs/${run.id}/events`);
-  const snapshot = await reconnect.text();
-  assert.match(snapshot, /"status":"completed"/);
+  const reconnect = await api.request(`/runs/${run.id}?after=${final.updatedAt}`);
+  assert.match(reconnect.headers.get("content-type") ?? "", /application\/json/);
+  assert.equal(RunSchema.parse(await reconnect.json()).status, "completed");
   assert.equal(controlled.cancellations(), 0);
+  assert.equal((await api.request(`/runs/${run.id}/events`)).status, 404);
+  assert.equal((await api.request(`/runs/${run.id}?after=invalid`)).status, 400);
 });
 
-test("large SSE snapshots finish without losing the terminal result under backpressure", async t => {
+test("large complete messages are delivered as one JSON snapshot", async t => {
   const output = "长文本".repeat(90_000);
   const runtime: AgentRuntime = { async *run(request) {
-    yield { type: "text-delta", text: output, index: 0, turn: 1 };
-    yield { type: "done", result: { status: "completed", turns: 1, messages: request.messages } };
+    const message = { role: "assistant" as const, content: [{ type: "text" as const, text: output }] };
+    yield { type: "assistant-message", message, turn: 1 };
+    yield { type: "done", result: { status: "completed", turns: 1, messages: [...request.messages, message] } };
   } };
   const api = await fixture(t, runtime);
   const conversation = await api.create();
   const run = await api.submit(conversation.id);
   await api.wait(run.id, "completed");
-  const response = await api.request(`/runs/${run.id}/events`);
-  const raw = await response.text();
-  const data = raw.split("\n").find(line => line.startsWith("data: "));
-  assert.ok(data);
-  const received = RunSchema.parse(JSON.parse(data.slice(6)));
+  const received = RunSchema.parse(await (await api.request(`/runs/${run.id}`)).json());
   assert.equal(received.status, "completed");
   assert.equal(runText(received), output);
 });
@@ -360,7 +376,7 @@ test("all business endpoints require a live client session, and a second connect
   });
   for (const [path, method, body] of [
     ["/info", "GET"], ["/model-settings", "GET"], ["/providers", "POST", {}],
-    ["/conversations", "POST", {}], [`/runs/${randomUUID()}/events`, "GET"], [`/runs/${randomUUID()}/cancel`, "POST", {}],
+    ["/conversations", "POST", {}], [`/runs/${randomUUID()}`, "GET"], [`/runs/${randomUUID()}/cancel`, "POST", {}],
   ] as const) assert.equal((await request(path, method, body)).status, 410);
   const attemptId = randomUUID();
   const occupied = ClientSessionResultSchema.parse(await (await request("/client-session", "POST", { attemptId })).json());
@@ -377,11 +393,15 @@ test("all business endpoints require a live client session, and a second connect
   assert.equal((await request("/info", "GET", undefined, winner.credential)).status, 200);
 });
 
-test("takeover closes the old event stream without cancelling its task, and the new owner can read the result", async t => {
+test("takeover rejects the old pending JSON request without cancelling its task, and the new owner can read the result", async t => {
   const controlled = controlledRuntime(); const api = await fixture(t, controlled.runtime);
   const conversation = await api.create(); const run = await api.submit(conversation.id);
-  const stream = await api.request(`/runs/${run.id}/events`); const reader = stream.body!.getReader();
-  assert.match(new TextDecoder().decode((await reader.read()).value), /"status":"running"/);
+  const current = api.service.run(run.id);
+  const subscribed = Promise.withResolvers<void>();
+  const original = api.service.subscribe.bind(api.service);
+  api.service.subscribe = (id, listener) => { const release = original(id, listener); subscribed.resolve(); return release; };
+  const pending = api.request(`/runs/${run.id}?after=${current.updatedAt}`);
+  await subscribed.promise;
   const acquire = async (replaceOccupancyId?: string) => ClientSessionResultSchema.parse(await (await fetch(api.base + "/client-session", {
     method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: JSON.stringify({ attemptId, ...(replaceOccupancyId ? { replaceOccupancyId } : {}) }),
@@ -390,9 +410,7 @@ test("takeover closes the old event stream without cancelling its task, and the 
   if (occupied.status !== "occupied") return;
   const connected = await acquire(occupied.occupancyId); assert.equal(connected.status, "connected");
   if (connected.status !== "connected") return;
-  let remaining = "";
-  while (true) { const chunk = await reader.read(); if (chunk.done) break; remaining += new TextDecoder().decode(chunk.value); }
-  assert.match(remaining, /event: session-invalid/);
+  assert.equal((await pending).status, 410);
   assert.equal(controlled.cancellations(), 0);
   assert.equal((await api.request(`/runs/${run.id}/cancel`, {})).status, 410);
   controlled.gate.resolve();
@@ -432,4 +450,51 @@ test("an old request still uploading its body is rejected after takeover before 
   assert.equal(await result.promise, 410);
   assert.equal(controlled.requests.length, 0);
   assert.equal(api.service.conversation(conversation.id).messages.length, 0);
+});
+
+test("all JSON reads hide drafts and a waiting request publishes a complete model message before the task ends", async t => {
+  const draftReady = Promise.withResolvers<void>();
+  const releaseMessage = Promise.withResolvers<void>();
+  const releaseTask = Promise.withResolvers<void>();
+  t.after(() => { releaseMessage.resolve(); releaseTask.resolve(); });
+  const runtime: AgentRuntime = { async *run(request) {
+    yield { type: "message-start", turn: 1, createdAt: Date.now() };
+    yield { type: "text-delta", turn: 1, index: 0, text: "draft-only-fragment" };
+    draftReady.resolve();
+    await releaseMessage.promise;
+    const message = { role: "assistant" as const, content: [{ type: "text" as const, text: "complete model message" }] };
+    yield { type: "assistant-message", turn: 1, message };
+    await releaseTask.promise;
+    yield { type: "done", result: { status: "completed", turns: 1, messages: [...request.messages, message] } };
+  } };
+  const api = await fixture(t, runtime);
+  const conversation = await api.create();
+  const body = input();
+  const run = await api.submit(conversation.id, body);
+  await draftReady.promise;
+  for (const [path, payload] of [
+    [`/runs/${run.id}`, undefined],
+    [`/conversations/${conversation.id}`, undefined],
+    [`/conversations/${conversation.id}/messages`, body],
+  ] as const) {
+    const response = await api.request(path, payload);
+    assert.equal(response.ok, true);
+    assert.doesNotMatch(await response.text(), /draft-only-fragment|pendingContent/);
+  }
+  const current = api.service.run(run.id);
+  const subscribed = Promise.withResolvers<void>();
+  const original = api.service.subscribe.bind(api.service);
+  api.service.subscribe = (id, listener) => { const release = original(id, listener); subscribed.resolve(); return release; };
+  const next = api.request(`/runs/${run.id}?after=${current.updatedAt}`);
+  await subscribed.promise;
+  releaseMessage.resolve();
+  const response = await next;
+  assert.match(response.headers.get("content-type") ?? "", /application\/json/);
+  const published = RunSchema.parse(await response.json());
+  assert.equal(published.status, "running");
+  assert.equal(runText(published), "complete model message");
+  assert.ok(published.updatedAt > current.updatedAt);
+  releaseTask.resolve();
+  const final = await api.wait(run.id, "completed");
+  assert.deepEqual(final.content, published.content);
 });

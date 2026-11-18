@@ -21,15 +21,17 @@ test("two desktops explicitly take over, clean disconnected views, reconnect thr
   }) }]);
   const { models } = await memoryModelConfiguration(registry); await configureChat(models);
   const runtime: AgentRuntime = { async *run(request, services) {
-    yield { type: "text-delta", turn: 1, index: 0, text: "仍在后端执行" };
+    const progress = { role: "assistant" as const, content: [{ type: "text" as const, text: "仍在后端执行" }] };
+    yield { type: "message-start", turn: 1, createdAt: Date.now() };
+    yield { type: "assistant-message", turn: 1, message: progress };
     await new Promise<void>(resolve => {
       const done = () => { services.signal?.removeEventListener("abort", aborted); resolve(); };
       const aborted = () => { cancellations++; done(); };
       services.signal?.addEventListener("abort", aborted, { once: true }); void gate.promise.then(done);
     });
     const message = { role: "assistant" as const, content: [{ type: "text" as const, text: "后台任务已完成" }] };
-    yield { type: "assistant-message", message, turn: 1 };
-    yield { type: "done", result: { status: "completed", turns: 1, messages: [...request.messages, message] } };
+    yield { type: "assistant-message", message, turn: 2 };
+    yield { type: "done", result: { status: "completed", turns: 2, messages: [...request.messages, progress, message] } };
   } };
   const store = new SqliteChatStore(":memory:"); const service = new RunService({ store, models, runtime, tools: [] });
   const token = randomUUID() + randomUUID(); const server = createBackendServer({ token, service, models, toolNames: [] });
@@ -50,7 +52,7 @@ test("two desktops explicitly take over, clean disconnected views, reconnect thr
   const first = await launch("first"); await first.page.getByTestId("workspace").waitFor({ state: "visible" });
   await first.page.getByTestId("message-input").fill("在后台完成工作"); await first.page.getByTestId("send").click();
   await first.page.getByTestId("messages").getByText("仍在后端执行", { exact: true }).waitFor();
-  // Replacing our own connection through a different URL can revoke its SSE
+  // Replacing our own connection through a different URL can invalidate its task queries
   // before the takeover HTTP response. This must complete the switch cleanly.
   await first.page.getByTestId("open-settings").click();
   await first.page.getByTestId("backend-url").fill(`http://localhost:${address.port}`);
@@ -91,15 +93,15 @@ test("an idle desktop uses its negotiated 20s timeout, clears its view, and reco
   const server = createServer((request, response) => {
     request.resume(); response.setHeader("content-type", "application/json");
     const path = request.url;
-    if (path === "/api/v1/client-session" && request.method === "POST") {
+    if (path === "/api/v2/client-session" && request.method === "POST") {
       acquisitions++; response.end(JSON.stringify({ status: "connected", credential: "f".repeat(64), timeoutSeconds: 20 }));
-    } else if (path === "/api/v1/client-session/heartbeat") {
+    } else if (path === "/api/v2/client-session/heartbeat") {
       heartbeats++; if (blockHeartbeat) response.statusCode = 503;
       response.end(JSON.stringify(blockHeartbeat ? { error: { code: "unavailable", message: "Temporary failure" } } : {}));
     } else if (request.method === "DELETE") response.end("{}");
-    else if (path === "/api/v1/info") response.end(JSON.stringify({ version: 1, chatPolicy: null, tools: [] }));
-    else if (path === "/api/v1/conversations") response.end(JSON.stringify([conversation]));
-    else if (path === `/api/v1/conversations/${id}`) response.end(JSON.stringify({ conversation, messages: [{ id: randomUUID(), role: "user", text: "断开后必须清理的消息", createdAt: 0, runId }], runs: [] }));
+    else if (path === "/api/v2/info") response.end(JSON.stringify({ version: 2, chatPolicy: null, tools: [] }));
+    else if (path === "/api/v2/conversations") response.end(JSON.stringify([conversation]));
+    else if (path === `/api/v2/conversations/${id}`) response.end(JSON.stringify({ conversation, messages: [{ id: randomUUID(), role: "user", text: "断开后必须清理的消息", createdAt: 0, runId }], runs: [] }));
     else { response.statusCode = 404; response.end("{}"); }
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));

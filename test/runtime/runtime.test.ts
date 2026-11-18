@@ -110,6 +110,19 @@ test("output length is a limit, not task success", async () => {
   const output = await collect(createPiRuntime().run(input, { provider: llm, tools: [], allowedTools: [] }));
   assert.equal(output.result.status, "limited");
   assert.deepEqual(output.result.messages, input.messages);
+  const partial = output.events.find(event => event.type === "assistant-message");
+  assert.ok(partial?.type === "assistant-message" && partial.incomplete);
+});
+
+test("length-limited messages without deltas still retain unfinished text and reasoning", async () => {
+  const content = [{ type: "reasoning" as const, text: "unfinished reasoning" }, { type: "text" as const, text: "unfinished answer" }];
+  const llm = provider(async function* () { yield { type: "done", result: result(content, "length") }; });
+  const output = await collect(createPiRuntime().run(input, { provider: llm, tools: [], allowedTools: [] }));
+  assert.equal(output.result.status, "limited");
+  const partial = output.events.find(event => event.type === "assistant-message");
+  assert.ok(partial?.type === "assistant-message" && partial.incomplete);
+  if (partial?.type === "assistant-message") assert.deepEqual(partial.message.content, content);
+  assert.deepEqual(output.result.messages, input.messages);
 });
 
 test("Provider failures retain stable safe error codes", async () => {
@@ -161,4 +174,29 @@ test("per-turn context hook receives project message contracts", async () => {
   }));
   assert.equal(prepared, 1);
   assert.equal(output.result.status, "completed");
+});
+
+test("thinking starts before the provider produces its first event", async t => {
+  const gate = Promise.withResolvers<void>();
+  t.after(() => gate.resolve());
+  let providerFinished = false;
+  const llm = provider(async function* (_request, signal) {
+    await gate.promise;
+    assert.equal(signal?.aborted, false);
+    providerFinished = true;
+    yield { type: "done", result: result([{ type: "text", text: "完整答案" }]) };
+  });
+  const iterator = createPiRuntime().run(input, { provider: llm, tools: [], allowedTools: [] })[Symbol.asyncIterator]();
+  const first = await iterator.next();
+  assert.equal(first.value?.type, "message-start");
+  assert.equal(providerFinished, false);
+  gate.resolve();
+  const remaining: RuntimeEvent[] = [];
+  while (true) {
+    const next = await iterator.next();
+    if (next.done) break;
+    remaining.push(next.value);
+  }
+  assert.equal(providerFinished, true);
+  assert.equal(remaining.at(-1)?.type, "done");
 });

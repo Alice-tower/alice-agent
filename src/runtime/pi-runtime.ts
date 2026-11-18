@@ -63,9 +63,9 @@ export function createPiRuntime(): AgentRuntime {
         },
       }));
       const emit = (event: AgentEvent): void => {
-        if (event.type === "turn_start") turns++;
-        if (event.type === "message_start" && event.message.role === "assistant") {
-          channel.push({ type: "message-start", turn: turns, createdAt: event.message.timestamp });
+        if (event.type === "turn_start") {
+          turns++;
+          channel.push({ type: "message-start", turn: turns, createdAt: Date.now() });
         }
         if (event.type === "message_update") {
           const update = event.assistantMessageEvent;
@@ -73,11 +73,12 @@ export function createPiRuntime(): AgentRuntime {
         }
         if (event.type === "message_end") {
           const message = event.message;
-          if (message.role === "assistant" && (message.stopReason === "stop" || message.stopReason === "toolUse")) {
+          if (message.role === "assistant") {
             const converted = fromPi(message);
             if (converted.role === "assistant") {
-              history.push(converted);
-              channel.push({ type: "assistant-message", message: converted, turn: turns });
+              const complete = message.stopReason === "stop" || message.stopReason === "toolUse";
+              if (complete) history.push(converted);
+              channel.push({ type: "assistant-message", message: converted, turn: turns, ...(!complete ? { incomplete: true as const } : {}) });
             }
           } else if (message.role === "toolResult") {
             const converted = fromPi(message);

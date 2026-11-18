@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { ConversationSchema, RunSchema, SubmitMessageSchema, ChatMessageSchema, type Conversation, type RunSnapshot, type SubmitMessage } from "../api/contracts.ts";
 import type { ProviderMessage } from "../provider/index.ts";
-import type { ChatStore } from "./contracts.ts";
+import { RunRecordSchema, type ChatStore, type RunRecord } from "./contracts.ts";
 
 export class SqliteChatStore implements ChatStore {
   readonly #db: DatabaseSync;
@@ -68,17 +68,17 @@ export class SqliteChatStore implements ChatStore {
     return row ? JSON.parse(String(row.history_json)) as ProviderMessage[] : [];
   }
 
-  run(id: string): RunSnapshot | undefined {
+  run(id: string): RunRecord | undefined {
     const row = this.#db.prepare("SELECT snapshot_json FROM runs WHERE id=?").get(id);
-    return row ? RunSchema.parse(JSON.parse(String(row.snapshot_json))) : undefined;
+    return row ? RunRecordSchema.parse(JSON.parse(String(row.snapshot_json))) : undefined;
   }
 
   findRequest(conversationId: string, requestId: string) {
     const row = this.#db.prepare("SELECT snapshot_json,input_json FROM runs WHERE conversation_id=? AND request_id=?").get(conversationId, requestId);
-    return row ? { run: RunSchema.parse(JSON.parse(String(row.snapshot_json))), input: SubmitMessageSchema.parse(JSON.parse(String(row.input_json))) } : undefined;
+    return row ? { run: RunRecordSchema.parse(JSON.parse(String(row.snapshot_json))), input: SubmitMessageSchema.parse(JSON.parse(String(row.input_json))) } : undefined;
   }
 
-  startRun(run: RunSnapshot, input: SubmitMessage): void {
+  startRun(run: RunRecord, input: SubmitMessage): void {
     this.#transaction(() => {
       this.#db.prepare("INSERT INTO runs(id,conversation_id,request_id,input_json,snapshot_json) VALUES(?,?,?,?,?)")
         .run(run.id, run.conversationId, run.requestId, JSON.stringify(input), JSON.stringify(run));
@@ -89,7 +89,7 @@ export class SqliteChatStore implements ChatStore {
     });
   }
 
-  updateRun(run: RunSnapshot): void {
+  updateRun(run: RunRecord): void {
     this.#db.prepare("UPDATE runs SET snapshot_json=? WHERE id=?").run(JSON.stringify(run), run.id);
   }
 
@@ -98,7 +98,7 @@ export class SqliteChatStore implements ChatStore {
       .run(randomUUID(), run.conversationId, run.id, "assistant", null, createdAt);
   }
 
-  finishRun(run: RunSnapshot, history?: ProviderMessage[]): void {
+  finishRun(run: RunRecord, history?: ProviderMessage[]): void {
     this.#transaction(() => {
       this.updateRun(run);
       this.startAssistantMessage(run, run.messageCreatedAt ?? run.finishedAt ?? Date.now());
@@ -109,9 +109,13 @@ export class SqliteChatStore implements ChatStore {
 
   interruptRunning(): void {
     for (const row of this.#db.prepare("SELECT snapshot_json FROM runs").all()) {
-      const run = RunSchema.parse(JSON.parse(String(row.snapshot_json)));
+      const run = RunRecordSchema.parse(JSON.parse(String(row.snapshot_json)));
       if (run.status !== "running") continue;
       run.status = "interrupted";
+      const pending = run.pendingContent;
+      if (pending) run.content.splice(pending.insertAt, 0, ...pending.parts.map(part => ({ ...part, incomplete: true as const })));
+      delete run.pendingContent;
+      delete run.activity;
       run.finishedAt = Date.now();
       run.updatedAt = Math.max(run.finishedAt, run.updatedAt + 1);
       run.error = { code: "interrupted", message: "后端上次停止时任务仍在执行，已标记中断；未自动重放工具。" };

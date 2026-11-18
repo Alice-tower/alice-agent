@@ -28,7 +28,7 @@ async function fixture(t: TestContext) {
   const client = new BackendClient({ baseUrl, token }); const connected = await client.connect();
   assert.equal(connected.status, "connected"); if (connected.status !== "connected") throw new Error("Expected connection");
   t.after(async () => { await client.close(); await service.stop(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); store.close(); });
-  const request = (method: string, body?: unknown, credential: string | undefined = connected.credential, key = token) => fetch(`${baseUrl}/api/v1/developer-settings`, {
+  const request = (method: string, body?: unknown, credential: string | undefined = connected.credential, key = token) => fetch(`${baseUrl}/api/v2/developer-settings`, {
     method, headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json", ...(credential ? { [CLIENT_SESSION_HEADER]: credential } : {}) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });

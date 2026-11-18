@@ -1,6 +1,6 @@
 import { z } from "zod";
 import {
-  CLIENT_HEARTBEAT_INTERVAL_MS, DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS, CLIENT_SESSION_HEADER, ClientSessionResultSchema, DeveloperSettingsSchema,
+  API_VERSION, CLIENT_HEARTBEAT_INTERVAL_MS, DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS, CLIENT_SESSION_HEADER, ClientSessionResultSchema, DeveloperSettingsSchema,
   ConversationDetailSchema, ConversationSchema, ConversationsSchema, ErrorResponseSchema,
   ModelsSchema, ModelSettingsSchema, ModelPolicyInputSchema, ModelPolicySchema, ModelUsageInputSchema, ProviderInputSchema, ProviderDetailsSchema, ProviderListSchema, RunSchema, ServerInfoSchema, SubmitMessageSchema,
 } from "../api/contracts.ts";
@@ -127,7 +127,7 @@ export class BackendClient {
     // Also cancel an attempt whose response was lost. A late acquisition cannot
     // resurrect it, and cancellation of an old attempt cannot release a new owner.
     try {
-      const response = await fetch(`${this.#connection.baseUrl}/api/v1/client-session/attempts/${this.#attemptId}`, {
+      const response = await fetch(`${this.#connection.baseUrl}/api/v${API_VERSION}/client-session/attempts/${this.#attemptId}`, {
         method: "DELETE", headers: { Authorization: `Bearer ${this.#connection.token}`, ...(credential ? { [CLIENT_SESSION_HEADER]: credential } : {}) },
         signal: AbortSignal.timeout(2_000), redirect: "error",
       });
@@ -138,15 +138,15 @@ export class BackendClient {
     }
   }
 
-  async #request<T>(path: string, schema: z.ZodType<T>, method = "GET", body?: unknown, sessionRequired = true): Promise<T> {
+  async #request<T>(path: string, schema: z.ZodType<T>, method = "GET", body?: unknown, sessionRequired = true, signal?: AbortSignal): Promise<T> {
     this.#assertLive();
     if (sessionRequired && !this.#credential) throw new ClientError("请先连接后端。", "session");
     try {
-      const response = await fetch(`${this.#connection.baseUrl}/api/v1${path}`, {
+      const response = await fetch(`${this.#connection.baseUrl}/api/v${API_VERSION}${path}`, {
         method,
         headers: { Authorization: `Bearer ${this.#connection.token}`, ...(this.#credential ? { [CLIENT_SESSION_HEADER]: this.#credential } : {}), ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-        signal: AbortSignal.any([this.#lifetime.signal, AbortSignal.timeout(sessionRequired ? 15_000 : 5_000), ...(path.endsWith("/heartbeat") ? [AbortSignal.timeout(5_000)] : [])]), redirect: "error",
+        signal: AbortSignal.any([this.#lifetime.signal, AbortSignal.timeout(sessionRequired ? 15_000 : 5_000), ...(path.endsWith("/heartbeat") ? [AbortSignal.timeout(5_000)] : []), ...(signal ? [signal] : [])]), redirect: "error",
       });
       if (!response.ok) await this.#rejectResponse(response);
       const parsed = schema.safeParse(await response.json());
@@ -232,68 +232,22 @@ export class BackendClient {
   cancel(id: string) { return this.#request(`/runs/${encodeURIComponent(id)}/cancel`, RunSchema, "POST", {}); }
 
   async follow(id: string, signal: AbortSignal, update: (run: RunSnapshot) => void): Promise<void> {
-    this.#assertLive();
-    if (!this.#credential) throw new ClientError("请先连接后端。", "session");
-    const connectionTimeout = new AbortController();
-    const timer = setTimeout(() => connectionTimeout.abort(), 15_000);
-    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-    let idleTimer: ReturnType<typeof setTimeout> | undefined;
-    let terminal = false;
+    let after: number | undefined;
     try {
-      const response = await fetch(`${this.#connection.baseUrl}/api/v1/runs/${encodeURIComponent(id)}/events`, {
-        headers: { Authorization: `Bearer ${this.#connection.token}`, [CLIENT_SESSION_HEADER]: this.#credential, Accept: "text/event-stream" },
-        signal: AbortSignal.any([signal, connectionTimeout.signal, this.#lifetime.signal]), redirect: "error",
-      });
-      clearTimeout(timer);
-      if (!response.ok) await this.#rejectResponse(response);
-      if (!response.headers.get("content-type")?.includes("text/event-stream") || !response.body) {
-        throw new ClientError("后端事件流格式不兼容。", "protocol");
-      }
-      reader = response.body.getReader();
-      const resetIdle = () => {
-        clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => connectionTimeout.abort(), 45_000);
-      };
-      resetIdle();
-      const decoder = new TextDecoder();
-      let pending = "";
       while (!signal.aborted) {
-        const next = await reader.read();
-        resetIdle();
-        pending = (pending + decoder.decode(next.value, { stream: !next.done })).replace(/\r\n/g, "\n");
-        if (pending.length > 4_000_000) throw new ClientError("后端事件过大，已暂停连接。", "protocol");
-        let boundary: number;
-        while ((boundary = pending.indexOf("\n\n")) !== -1) {
-          const frame = pending.slice(0, boundary);
-          pending = pending.slice(boundary + 2);
-          this.#assertLive();
-          if (frame.split("\n").some(line => line === "event: session-invalid")) {
-            throw new ClientError("连接已被释放或其他客户端接管，请重新连接。", "session");
-          }
-          if (!frame.split("\n").some(line => line === "event: run" || line === "event:run")) continue;
-          const data = frame.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
-          let raw: unknown;
-          try { raw = JSON.parse(data); } catch { throw new ClientError("后端事件格式无效。", "protocol"); }
-          const parsed = RunSchema.safeParse(raw);
-          if (!parsed.success || parsed.data.id !== id) throw new ClientError("后端任务数据不兼容。", "protocol");
-          update(parsed.data);
-          if (parsed.data.status !== "running") { terminal = true; return; }
+        const query = after === undefined ? "" : `?after=${after}`;
+        const run = await this.#request(`/runs/${encodeURIComponent(id)}${query}`, RunSchema, "GET", undefined, true, signal);
+        if (signal.aborted) return;
+        if (run.id !== id) throw new ClientError("后端任务数据不兼容。", "protocol");
+        if (after === undefined || run.updatedAt > after) {
+          update(run);
+          after = run.updatedAt;
         }
-        if (next.done) break;
+        if (run.status !== "running") return;
       }
-      if (!signal.aborted && !terminal) throw new ClientError("连接已中断，正在恢复任务状态。", "connection");
     } catch (error) {
       if (signal.aborted) return;
-      if (error instanceof ClientError) {
-        if (error.kind === "session" || error.kind === "authentication") this.#invalidate(error.message);
-        throw error;
-      }
-      this.#assertLive();
-      throw new ClientError("连接已中断，正在恢复任务状态。", "connection");
-    } finally {
-      clearTimeout(timer);
-      clearTimeout(idleTimer);
-      await reader?.cancel().catch(() => undefined);
+      throw error;
     }
   }
 }

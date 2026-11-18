@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
-import { API_VERSION, CLIENT_SESSION_HEADER, ClientSessionInputSchema, DeveloperSettingsSchema, ProviderInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema, type RunSnapshot } from "../api/contracts.ts";
+import { API_VERSION, CLIENT_SESSION_HEADER, ClientSessionInputSchema, DeveloperSettingsSchema, ProviderInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
 import { ClientSessions, ClientSessionError } from "./client-sessions.ts";
 import { ProviderError, ModelConfigurationError, type ModelConfiguration } from "../provider/index.ts";
 import { ApplicationError, type RunService } from "../runs/index.ts";
@@ -39,7 +39,7 @@ export function createBackendServer(options: { token: string; service: RunServic
       if (!authenticate(request, options.token)) throw new ApplicationError(401, "authentication", "访问凭据无效。");
       const url = new URL(request.url ?? "/", "http://backend.local");
       const parts = url.pathname.split("/").filter(Boolean).map(part => decodeURIComponent(part));
-      if (parts[0] !== "api" || parts[1] !== "v1") throw new ApplicationError(404, "not-found", "接口不存在或版本不受支持。");
+      if (parts[0] !== "api" || parts[1] !== `v${API_VERSION}`) throw new ApplicationError(404, "not-found", "接口不存在或版本不受支持。");
       const method = request.method;
       const header = request.headers[CLIENT_SESSION_HEADER];
       const credential = typeof header === "string" ? header : undefined;
@@ -105,40 +105,21 @@ export function createBackendServer(options: { token: string; service: RunServic
       }
       if (parts[2] === "runs" && parts[3]) {
         const id = parts[3];
-        if (parts.length === 4 && method === "GET") return json(200, service.run(id));
-        if (parts.length === 5 && parts[4] === "cancel" && method === "POST") { z.strictObject({}).parse(await readBody()); return json(200, service.cancel(id)); }
-        if (parts.length === 5 && parts[4] === "events" && method === "GET") {
-          service.run(id);
-          response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" });
-          response.flushHeaders();
-          let unsubscribe = () => {};
-          let heartbeat: ReturnType<typeof setInterval> | undefined;
-          let blocked = false;
-          let latest: RunSnapshot | undefined;
-          const invalidated = () => {
-            cleanup();
-            if (!response.destroyed && !response.writableEnded) response.end('event: session-invalid\ndata: {}\n\n');
-          };
-          const cleanup = () => { unsubscribe(); if (heartbeat) clearInterval(heartbeat); sessionSignal.removeEventListener("abort", invalidated); };
-          const send = (run: RunSnapshot) => {
-            if (response.destroyed || response.writableEnded) return;
-            if (blocked) { latest = run; return; }
-            blocked = !response.write(`id: ${run.updatedAt}\nevent: run\ndata: ${JSON.stringify(run)}\n\n`);
-            if (run.status !== "running") { cleanup(); response.end(); }
-          };
-          response.on("drain", () => {
-            blocked = false;
-            if (latest) { const run = latest; latest = undefined; send(run); }
-          });
-          unsubscribe = service.subscribe(id, send);
-          sessionSignal.addEventListener("abort", invalidated, { once: true });
-          response.once("close", cleanup);
-          response.once("error", cleanup);
-          heartbeat = setInterval(() => { if (!blocked) blocked = !response.write(": keepalive\n\n"); }, 15_000);
-          heartbeat.unref();
-          send(service.run(id));
-          return;
+        if (parts.length === 4 && method === "GET") {
+          const after = url.searchParams.get("after");
+          if (after === null) return json(200, service.run(id));
+          const revision = z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).parse(after);
+          const disconnected = new AbortController();
+          const cancel = () => disconnected.abort();
+          response.once("close", cancel);
+          try {
+            const run = await service.waitForUpdate(id, revision, AbortSignal.any([sessionSignal, disconnected.signal, AbortSignal.timeout(10_000)]));
+            if (response.destroyed) return;
+            sessions.require(credential);
+            return json(200, run);
+          } finally { response.off("close", cancel); }
         }
+        if (parts.length === 5 && parts[4] === "cancel" && method === "POST") { z.strictObject({}).parse(await readBody()); return json(200, service.cancel(id)); }
       }
       throw new ApplicationError(404, "not-found", "接口不存在。");
     })().catch(error => {

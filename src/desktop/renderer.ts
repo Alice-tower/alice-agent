@@ -62,7 +62,7 @@ const modelSettings = new ModelSettings(window.alice, async () => {
   catch (error) { showError(error); throw error; }
 }, updateControls);
 
-// REST responses and SSE can arrive in a different order. Terminal snapshots are final.
+// Requests can arrive in a different order. Terminal snapshots are final.
 function acceptRun(next: RunSnapshot | undefined) {
   if (!next) { currentRun = undefined; return; }
   if (currentRun?.id === next.id) {
@@ -135,6 +135,15 @@ const statusLabels: Record<RunSnapshot["status"], string> = {
   running: "正在处理", completed: "已完成", failed: "执行失败", cancelled: "已停止", limited: "已达到执行上限", interrupted: "后端重启，任务已中断",
 };
 
+function toolName(name: string) { return name === "get_backend_time" ? "读取后端时间" : name; }
+
+function runStatus(run: RunSnapshot) {
+  if (run.status !== "running") return statusLabels[run.status];
+  if (run.activity?.type === "thinking") return "思考中…";
+  if (run.activity?.type === "tool") return `正在使用工具：${toolName(run.activity.name)}…`;
+  return "正在处理…";
+}
+
 function disclosure(key: string, open = false) {
   const details = document.createElement("details");
   details.dataset.disclosureKey = key;
@@ -169,23 +178,29 @@ function runDetails(run: RunSnapshot) {
 function assistantMessage(run: RunSnapshot) {
   const article = message("assistant", "");
   article.querySelector(".message-body")?.remove();
-  for (const [index, part] of run.content.entries()) {
+  let toolIndex = 0;
+  for (const part of run.content) {
     if (part.type === "text") {
       if (!part.text) continue;
       const body = document.createElement("div"); body.className = "message-body"; body.textContent = part.text;
+      if (part.incomplete) {
+        body.dataset.incomplete = "true";
+        const label = document.createElement("div"); label.className = "run-notice"; label.textContent = "以下内容未完成";
+        body.prepend(label);
+      }
       article.append(body);
     } else if (part.type === "reasoning") {
       if (!part.text) continue;
       const thinking = disclosure(`${run.id}:reasoning:${part.turn}:${part.index}`); thinking.className = "reasoning run-activity";
-      const summary = document.createElement("summary"); summary.textContent = "思考过程";
+      const summary = document.createElement("summary"); summary.textContent = part.incomplete ? "思考过程（未完成）" : "思考过程";
       const body = document.createElement("div"); body.textContent = part.text;
       thinking.append(summary, body); article.append(thinking);
     } else {
       const tool = part;
-      const section = disclosure(`${run.id}:tool:${index}`, tool.status === "running"); section.className = "tool-section run-activity";
+      const section = disclosure(`${run.id}:tool:${toolIndex++}`, tool.status === "running"); section.className = "tool-section run-activity";
       const summary = document.createElement("summary"); summary.textContent = "工具活动 · 1"; section.append(summary);
       const card = document.createElement("div"); card.className = `tool-card ${tool.status}`;
-      const name = document.createElement("strong"); name.textContent = tool.name === "get_backend_time" ? "读取后端时间" : tool.name;
+      const name = document.createElement("strong"); name.textContent = toolName(tool.name);
       const state = document.createElement("span"); state.textContent = tool.status === "running" ? "进行中" : tool.status === "failed" ? "失败" : "完成";
       const row = document.createElement("div"); row.className = "tool-heading"; row.append(name, state); card.append(row);
       if (tool.output) { const output = document.createElement("pre"); output.textContent = tool.output; card.append(output); }
@@ -193,8 +208,8 @@ function assistantMessage(run: RunSnapshot) {
       article.append(section);
     }
   }
-  if (!article.querySelector(".message-body, .run-activity") && run.status === "running") {
-    const pending = document.createElement("div"); pending.className = "message-body"; pending.textContent = "正在准备回答…"; article.append(pending);
+  if (run.status === "running") {
+    const pending = document.createElement("div"); pending.className = "run-progress"; pending.textContent = runStatus(run); article.append(pending);
   }
   article.append(runDetails(run));
   return article;
@@ -232,7 +247,7 @@ function renderMessages() {
     const open = disclosureStates.get(details.dataset.disclosureKey ?? "");
     if (open !== undefined) { details.open = open; details.dataset.userOpen = String(open); }
   }
-  ui.runStatus.textContent = currentRun ? statusLabels[currentRun.status] : "";
+  ui.runStatus.textContent = currentRun ? runStatus(currentRun) : "";
   ui.runStatus.className = currentRun?.status === "running" ? "run-status active" : "run-status";
   if (nearBottom || currentRun?.status === "running") ui.messages.scrollTop = ui.messages.scrollHeight;
   updateControls();

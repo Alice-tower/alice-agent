@@ -49,9 +49,9 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   let failMutation = false;
   let infoRequests = 0;
   const proxy = createServer((request, response) => {
-    const settingsRead = request.method === "GET" && request.url === "/api/v1/model-settings";
-    const infoRead = request.method === "GET" && request.url === "/api/v1/info";
-    const mutation = request.method !== "GET" && /^\/api\/v1\/(providers|model-policies|model-usages|developer-settings)(?:\/|$)/.test(request.url ?? "");
+    const settingsRead = request.method === "GET" && request.url === "/api/v2/model-settings";
+    const infoRead = request.method === "GET" && request.url === "/api/v2/info";
+    const mutation = request.method !== "GET" && /^\/api\/v2\/(providers|model-policies|model-usages|developer-settings)(?:\/|$)/.test(request.url ?? "");
     if (infoRead) infoRequests++;
     if ((settingsRead && failSettingsRefresh) || (infoRead && failInfoRefresh) || (mutation && failMutation)) {
       if (settingsRead) failSettingsRefresh = false;

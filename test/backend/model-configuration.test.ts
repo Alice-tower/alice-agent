@@ -33,7 +33,7 @@ async function fixture(t: TestContext) {
   const connected = await client.connect();
   assert.equal(connected.status, "connected");
   if (connected.status !== "connected") throw new Error("Expected connection");
-  const request = (path: string, method = "GET", body?: unknown, key = token) => fetch(`${baseUrl}/api/v1${path}`, {
+  const request = (path: string, method = "GET", body?: unknown, key = token) => fetch(`${baseUrl}/api/v2${path}`, {
     method, headers: { Authorization: `Bearer ${key}`, [CLIENT_SESSION_HEADER]: connected.credential, "Content-Type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
