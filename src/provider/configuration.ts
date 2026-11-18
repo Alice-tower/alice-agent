@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { ProviderDetailsSchema, ProviderInputSchema, ModelPolicyInputSchema, ModelPolicySchema, ModelUsageSchema, ModelUsageDetailsSchema, ModelUsageInputSchema, type ModelSettings, type ModelPolicyInput, type ModelPolicy, type ModelUsage, type ModelUsageInput, type ProviderDetails, type ProviderInput } from "../api/contracts.ts";
+import { DeepSeekModelParametersSchema, ProviderDetailsSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelPolicySchema, ModelUsageSchema, ModelUsageDetailsSchema, ModelUsageInputSchema, type ModelSettings, type ModelPolicyInput, type ModelPolicy, type ModelUsage, type ModelUsageInput, type ProviderDetails, type ProviderInput, type ProviderTestInput } from "../api/contracts.ts";
 import type { ModelResolver, ResolvedModel } from "./contracts.ts";
 import type { ProviderRegistry } from "./registry.ts";
 
@@ -49,6 +49,8 @@ export class ModelConfiguration implements ModelResolver {
       || state.usages.some(usage => usage.primaryPolicyId && !state.policies.some(policy => policy.id === usage.primaryPolicyId))) {
       throw new Error("Invalid model configuration references.");
     }
+    if (state.policies.some(policy => state.providers.find(provider => provider.id === policy.providerId)?.protocol === "deepseek"
+      && !DeepSeekModelParametersSchema.safeParse(policy.parameters).success)) throw new Error("Invalid DeepSeek model parameters.");
     for (const record of state.providers) {
       const apiKey = await this.#key(record);
       this.#registry.add({ id: record.id, protocol: record.protocol, baseUrl: record.baseUrl,
@@ -78,19 +80,25 @@ export class ModelConfiguration implements ModelResolver {
     this.#pending = next.catch(() => undefined);
     return next;
   }
-  async #resolve(input: ProviderInput, id?: string) {
-    const parsed = ProviderInputSchema.parse(input);
+  async #resolve(parsed: ProviderTestInput, id?: string, maxTokensField: ProviderInput["maxTokensField"] = parsed.protocol === "deepseek" ? "max_tokens" : "both") {
     const previous = id ? this.#record(id) : undefined;
-    if (previous?.secretRef && parsed.apiKey === undefined && parsed.baseUrl !== previous.baseUrl) {
-      throw new ModelConfigurationError(400, "更换 API 地址时请更换或移除已保存的密钥。");
+    if (previous?.secretRef && parsed.apiKey === undefined && (parsed.baseUrl !== previous.baseUrl || parsed.protocol !== previous.protocol)) {
+      throw new ModelConfigurationError(400, "更换 API 地址或供应商类型时请更换或移除已保存的密钥。");
     }
     const apiKey = parsed.apiKey === undefined && previous ? await this.#key(previous) : parsed.apiKey || undefined;
-    const provider = this.#registry.create({ id: id ?? randomUUID(), protocol: parsed.protocol, baseUrl: parsed.baseUrl, settings: { maxTokensField: parsed.maxTokensField }, ...(apiKey ? { apiKey } : {}) });
-    return { parsed, previous, apiKey, provider };
+    if (parsed.protocol === "deepseek" && !apiKey) throw new ModelConfigurationError(400, "DeepSeek 需要 API 密钥，请填写后重试。");
+    const provider = this.#registry.create({ id: id ?? randomUUID(), protocol: parsed.protocol, baseUrl: parsed.baseUrl, settings: { maxTokensField }, ...(apiKey ? { apiKey } : {}) });
+    return { previous, apiKey, provider };
   }
   saveProvider(input: ProviderInput, id?: string): Promise<ProviderDetails> {
     return this.#serialize(async () => {
-      const { parsed, previous, apiKey, provider } = await this.#resolve(input, id);
+      const parsed = ProviderInputSchema.parse(input);
+      if (parsed.protocol === "deepseek" && parsed.maxTokensField !== "max_tokens") throw new ModelConfigurationError(400, "DeepSeek 输出上限固定使用 max_tokens。");
+      if (parsed.protocol === "deepseek" && this.#state.policies.some(policy => policy.providerId === id
+        && !DeepSeekModelParametersSchema.safeParse(policy.parameters).success)) {
+        throw new ModelConfigurationError(409, "供应商仍被不兼容 DeepSeek 参数的策略引用，请先修改相关策略，或新建供应商。");
+      }
+      const { previous, apiKey, provider } = await this.#resolve(parsed, id, parsed.maxTokensField);
       const { apiKey: _key, ...fields } = parsed;
       const secretRef = parsed.apiKey === undefined ? previous?.secretRef : apiKey ? `provider-${randomUUID()}` : undefined;
       const record: ProviderRecord = { ...fields, id: provider.id, ...(secretRef ? { secretRef } : {}) };
@@ -123,8 +131,8 @@ export class ModelConfiguration implements ModelResolver {
     try { await this.#credentials.remove(name); }
     catch { console.warn("Unused provider credential could not be removed; check secrets directory permissions."); }
   }
-  async testProvider(input: ProviderInput, id?: string) {
-    const { provider } = await this.#resolve(input, id);
+  async testProvider(input: ProviderTestInput, id?: string) {
+    const { provider } = await this.#resolve(ProviderTestInputSchema.parse(input), id);
     return provider.listModels({ timeoutMs: 10_000 });
   }
   async models(id: string, signal?: AbortSignal) {
@@ -135,6 +143,10 @@ export class ModelConfiguration implements ModelResolver {
     return this.#serialize(async () => {
       const parsed = ModelPolicyInputSchema.parse(input);
       if (id && !this.#state.policies.some(policy => policy.id === id)) throw new ModelConfigurationError(404, "模型策略不存在。");
+      if (this.#record(parsed.providerId).protocol === "deepseek") {
+        const parameters = DeepSeekModelParametersSchema.safeParse(parsed.parameters);
+        if (!parameters.success) throw new ModelConfigurationError(400, parameters.error.issues[0]?.message ?? "无效的 DeepSeek 参数。");
+      }
       const models = await this.models(parsed.providerId);
       if (!models.some(model => model.id === parsed.model)) throw new ModelConfigurationError(400, "所选模型已不在供应商列表中，请刷新后重新选择。");
       const policy = { ...parsed, id: id ?? randomUUID() };

@@ -15,26 +15,42 @@ export type ClientSessionInput = z.infer<typeof ClientSessionInputSchema>;
 export type ClientSessionResult = z.infer<typeof ClientSessionResultSchema>;
 export const ErrorResponseSchema = z.object({ error: z.object({ code: z.string(), message: z.string() }) });
 const providerUrl = z.url().refine(value => {
+  if (!URL.canParse(value)) return false;
   const url = new URL(value);
   return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash;
 }).transform(value => value.replace(/\/+$/, ""));
 export const ProviderInputSchema = z.strictObject({
-  name: z.string().trim().min(1).max(80), protocol: z.literal("openai-chat"), baseUrl: providerUrl,
+  name: z.string().trim().min(1).max(80), protocol: z.enum(["openai-chat", "deepseek"]), baseUrl: providerUrl,
   // Omitted on edit = retain; empty = remove; a value = replace. Never returned.
   apiKey: z.string().trim().max(8192).refine(value => !/[\r\n\0]/.test(value)).optional(),
-  maxTokensField: z.enum(["max_tokens", "max_completion_tokens"]),
+  maxTokensField: z.enum(["both", "max_tokens", "max_completion_tokens"]),
 });
 export const ProviderDetailsSchema = ProviderInputSchema.omit({ apiKey: true }).extend({ id: z.uuid(), hasApiKey: z.boolean() });
+export const ProviderTestInputSchema = ProviderInputSchema.omit({ name: true, maxTokensField: true });
 export const ProviderListSchema = z.array(ProviderDetailsSchema);
 export type ProviderInput = z.infer<typeof ProviderInputSchema>;
+export type ProviderTestInput = z.infer<typeof ProviderTestInputSchema>;
 export type ProviderDetails = z.infer<typeof ProviderDetailsSchema>;
 export const ModelParametersSchema = z.strictObject({
   temperature: z.number().min(0).max(2).optional(),
   topP: z.number().min(0).max(1).optional(),
   maxOutputTokens: z.number().int().min(1).max(2_147_483_647).optional(),
+  thinkingEnabled: z.boolean().optional(),
+  reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
+  thinkingBudgetTokens: z.number().int().min(1).max(2_147_483_647).optional(),
+  verbosity: z.enum(["low", "medium", "high"]).optional(),
+}).refine(value => value.thinkingEnabled !== false || (value.reasoningEffort === undefined && value.thinkingBudgetTokens === undefined), {
+  message: "关闭思考时，思考强度和思考预算必须留空。", path: ["thinkingEnabled"],
 });
 export const ModelPolicyInputSchema = z.strictObject({
   name: z.string().trim().min(1).max(80), providerId: z.uuid(), model: z.string().trim().min(1).max(256), parameters: ModelParametersSchema,
+});
+export const DeepSeekModelParametersSchema = ModelParametersSchema.refine(value => value.thinkingBudgetTokens === undefined && value.verbosity === undefined, {
+  message: "DeepSeek 不支持配置思考 Token 预算和回答详略，请将它们留空。",
+}).refine(value => value.reasoningEffort === undefined || ["low", "high", "max"].includes(value.reasoningEffort), {
+  message: "DeepSeek 思考强度请选择 low、high 或 max。", path: ["reasoningEffort"],
+}).refine(value => value.topP === undefined || value.topP > 0, {
+  message: "DeepSeek 的 top_p 必须大于 0。", path: ["topP"],
 });
 export const ModelPolicySchema = ModelPolicyInputSchema.extend({ id: z.uuid() });
 export const ModelUsageSchema = z.enum(["default", "chat", "title"]);
@@ -43,7 +59,7 @@ export const ModelUsageDetailsSchema = ModelUsageInputSchema.extend({ usage: Mod
 export const ModelSettingsSchema = z.object({
   providers: ProviderListSchema, policies: z.array(ModelPolicySchema), usages: z.array(ModelUsageDetailsSchema),
 });
-export const PolicySnapshotSchema = ModelPolicySchema.extend({ providerName: z.string(), maxTokensField: z.enum(["max_tokens", "max_completion_tokens"]) });
+export const PolicySnapshotSchema = ModelPolicySchema.extend({ providerName: z.string(), maxTokensField: z.enum(["both", "max_tokens", "max_completion_tokens"]) });
 export type ModelParameters = z.infer<typeof ModelParametersSchema>;
 export type ModelPolicyInput = z.infer<typeof ModelPolicyInputSchema>;
 export type ModelPolicy = z.infer<typeof ModelPolicySchema>;

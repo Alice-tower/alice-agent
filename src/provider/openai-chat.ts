@@ -6,9 +6,10 @@ import type { CompletionRequest, CompletionResult, LlmProvider, ModelInfo, Provi
 import { httpError, ProviderError } from "./errors.ts";
 import { fromPiResult, fromPiToolCall, toPiMessages } from "./pi-messages.ts";
 import { operation, parseConfig, parseRequest } from "./validation.ts";
+import { DeepSeekModelParametersSchema } from "../api/contracts.ts";
 
 const settingsSchema = z.strictObject({
-  maxTokensField: z.enum(["max_tokens", "max_completion_tokens"]).default("max_tokens"),
+  maxTokensField: z.enum(["both", "max_tokens", "max_completion_tokens"]).default("both"),
   streamUsage: z.boolean().default(true),
 });
 const modelsSchema = z.object({ data: z.array(z.object({ id: z.string().min(1) })) });
@@ -39,17 +40,19 @@ const chunkSchema = z.object({
 /** OpenAI-compatible Chat Completions adapter. Pi is an internal implementation detail. */
 class OpenAIChatProvider implements LlmProvider {
   readonly id: string;
-  readonly protocol = "openai-chat";
+  readonly protocol: "openai-chat" | "deepseek";
   readonly #config: ProviderConfig;
   readonly #settings: z.infer<typeof settingsSchema>;
 
-  constructor(input: ProviderConfig) {
+  constructor(input: ProviderConfig, protocol: "openai-chat" | "deepseek") {
     const config = parseConfig(input);
-    const settings = settingsSchema.safeParse(config.settings ?? {});
-    if (config.protocol !== this.protocol || !settings.success) {
+    const settings = settingsSchema.safeParse({ maxTokensField: protocol === "deepseek" ? "max_tokens" : "both", ...config.settings });
+    if (config.protocol !== protocol || !settings.success
+      || (protocol === "deepseek" && (!config.apiKey || settings.data.maxTokensField !== "max_tokens"))) {
       throw new ProviderError("configuration", config.id, "Invalid OpenAI Chat Completions settings.");
     }
     this.id = config.id;
+    this.protocol = protocol;
     this.#config = { ...config, baseUrl: config.baseUrl.replace(/\/+$/, "") };
     this.#settings = settings.data;
   }
@@ -89,6 +92,14 @@ class OpenAIChatProvider implements LlmProvider {
 
   async *stream(input: CompletionRequest, options?: RequestOptions): AsyncGenerator<ProviderEvent> {
     const request = parseRequest(input, this.id);
+    const deepSeek = this.protocol === "deepseek";
+    if (deepSeek) {
+      const { model: _model, messages: _messages, tools: _tools, toolChoice: _choice, ...parameters } = request;
+      if (!DeepSeekModelParametersSchema.safeParse(parameters).success
+        || (request.thinkingEnabled !== false && (request.toolChoice === "required" || typeof request.toolChoice === "object"))) {
+        throw new ProviderError("invalid-request", this.id, "Unsupported DeepSeek generation parameters or forced tool choice in thinking mode.");
+      }
+    }
     const life = operation(this.id, this.#config.timeoutMs ?? 120_000, options);
     let transportError: ProviderError | undefined;
     let receivedResponse = false;
@@ -99,15 +110,17 @@ class OpenAIChatProvider implements LlmProvider {
       life.check();
       const model: Model<"openai-completions"> = {
         id: request.model, name: request.model, api: "openai-completions", provider: this.id,
-        baseUrl: this.#config.baseUrl, input: ["text", "image"], reasoning: false,
+        baseUrl: this.#config.baseUrl, input: ["text", "image"], reasoning: deepSeek,
         // Required Pi metadata only; not advertised as actual model limits or prices.
         contextWindow: Number.MAX_SAFE_INTEGER, maxTokens: Number.MAX_SAFE_INTEGER,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         compat: {
-          maxTokensField: this.#settings.maxTokensField,
+          maxTokensField: this.#settings.maxTokensField === "both" ? "max_completion_tokens" : this.#settings.maxTokensField,
           supportsUsageInStreaming: this.#settings.streamUsage,
           supportsDeveloperRole: false,
           supportsStore: false, supportsReasoningEffort: false, supportsStrictMode: false,
+          // Product settings are applied below without Pi's inferred on/off defaults.
+          thinkingFormat: "openai", requiresReasoningContentOnAssistantMessages: deepSeek,
         },
       };
       const streamOptions: OpenAICompletionsOptions = {
@@ -155,9 +168,21 @@ class OpenAIChatProvider implements LlmProvider {
           }
         },
         onPayload: payload => {
-          if (request.topP === undefined) return;
+          const both = this.#settings.maxTokensField === "both" && request.maxOutputTokens !== undefined;
+          const effort = deepSeek ? request.reasoningEffort : request.thinkingEnabled === false ? "none" : request.reasoningEffort ?? (request.thinkingEnabled === true ? "medium" : undefined);
+          const thinking = deepSeek && request.thinkingEnabled !== undefined ? { type: request.thinkingEnabled ? "enabled" : "disabled" } : undefined;
+          if (request.topP === undefined && !both && effort === undefined && thinking === undefined && request.thinkingBudgetTokens === undefined && request.verbosity === undefined) return;
           if (typeof payload !== "object" || payload === null || Array.isArray(payload)) throw new ProviderError("protocol", this.id, "Invalid completion payload.");
-          return { ...payload, top_p: request.topP };
+          return { ...payload,
+            ...(request.topP !== undefined ? { top_p: request.topP } : {}),
+            ...(both ? { max_tokens: request.maxOutputTokens, max_completion_tokens: request.maxOutputTokens } : {}),
+            // Keep explicit settings exact: Pi's thinking presets infer budgets
+            // and toggle values, whereas unconfigured product fields must be omitted.
+            ...(effort !== undefined ? { reasoning_effort: effort } : {}),
+            ...(thinking !== undefined ? { thinking } : {}),
+            ...(request.thinkingBudgetTokens !== undefined ? { thinking_token_budget: request.thinkingBudgetTokens } : {}),
+            ...(request.verbosity !== undefined ? { verbosity: request.verbosity } : {}),
+          };
         },
       };
       const context = normalizeContext({
@@ -203,5 +228,11 @@ class OpenAIChatProvider implements LlmProvider {
 
 export const openAIChatAdapter: ProviderAdapter = {
   protocol: "openai-chat",
-  create: config => new OpenAIChatProvider(config),
+  create: config => new OpenAIChatProvider(config, "openai-chat"),
+};
+
+/** DeepSeek shares the Chat transport, with explicit provider-specific semantics. */
+export const deepSeekChatAdapter: ProviderAdapter = {
+  protocol: "deepseek",
+  create: config => new OpenAIChatProvider(config, "deepseek"),
 };

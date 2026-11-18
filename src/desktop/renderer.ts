@@ -1,6 +1,7 @@
 import type { DesktopBridge, BridgeResult, ConnectResult } from "./bridge.ts";
 import type { DeveloperSettings, Conversation, ConversationDetail, RunSnapshot, ServerInfo } from "../api/contracts.ts";
 import { ModelSettings } from "./model-settings.ts";
+import { modelParameterSummary } from "./model-parameters.ts";
 
 declare global { interface Window { alice: DesktopBridge } }
 
@@ -162,9 +163,7 @@ function runDetails(run: RunSnapshot) {
     const policy = disclosure(`${run.id}:policy`);
     const summary = document.createElement("summary"); summary.textContent = `模型策略 · ${run.policy.name}`;
     const body = document.createElement("p");
-    const parameters = run.policy.parameters;
-    const values = [parameters.temperature === undefined ? "" : `temperature ${parameters.temperature}`, parameters.topP === undefined ? "" : `top_p ${parameters.topP}`, parameters.maxOutputTokens === undefined ? "" : `输出上限 ${parameters.maxOutputTokens} Token`].filter(Boolean);
-    body.textContent = `${run.policy.providerName} · ${run.policy.model} · ${values.join(" · ") || "服务默认参数"}`;
+    body.textContent = `${run.policy.providerName} · ${run.policy.model} · ${modelParameterSummary(run.policy.parameters)}`;
     policy.append(summary, body); container.append(policy);
   }
   if (run.status !== "running" && run.status !== "completed") {

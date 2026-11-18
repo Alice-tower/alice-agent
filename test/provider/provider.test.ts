@@ -36,6 +36,7 @@ test("streams text and reasoning with fragmented UTF-8, reports actual usage and
   assert.deepEqual(last.result.usage, { inputTokens: 12, outputTokens: 4, totalTokens: 16, cachedInputTokens: 5, reasoningTokens: 2 });
   assert.equal(last.result.finishReason, "stop");
   assert.equal(server.requests[0]?.body.max_tokens, 80);
+  assert.equal(server.requests[0]?.body.max_completion_tokens, 80);
   assert.equal(server.requests[0]?.body.temperature, 0.2);
   assert.equal(server.requests[0]?.headers.authorization, undefined);
   assert.deepEqual(server.requests[0]?.body.stream_options, { include_usage: true });
@@ -48,7 +49,44 @@ test("complete consumes the same stream and does not invent missing usage", asyn
   assert.equal(result.usage, undefined);
   assert.deepEqual(result.message.content, [{ type: "text", text: "OK" }]);
   assert.equal(server.requests[0]?.body.max_completion_tokens, 20);
+  assert.equal(server.requests[0]?.body.max_tokens, undefined);
   assert.equal(server.requests[0]?.body.stream_options, undefined);
+});
+
+for (const field of ["both", "max_tokens", "max_completion_tokens"] as const) {
+  test(`output limit mode ${field} sends only the selected fields and omits limits when unset`, async t => {
+    const server = await fixture(t, (_, response) => sse(response, [chunk({ content: "OK" }, "stop")]));
+    const provider = new ProviderRegistry().add({ id: "local", protocol: "openai-chat", baseUrl: server.baseUrl, settings: { maxTokensField: field } });
+    await provider.complete({ ...request, maxOutputTokens: 23, topP: 0.7 });
+    const body = server.requests[0]?.body;
+    assert.equal(body?.max_tokens, field === "max_completion_tokens" ? undefined : 23);
+    assert.equal(body?.max_completion_tokens, field === "max_tokens" ? undefined : 23);
+    assert.equal(body?.top_p, 0.7);
+    await provider.complete(request);
+    await provider.complete({ ...request, topP: 0.8 });
+    for (const call of server.requests.slice(1)) {
+      assert.equal(call.body.max_tokens, undefined);
+      assert.equal(call.body.max_completion_tokens, undefined);
+    }
+    assert.equal(server.requests[2]?.body.top_p, 0.8);
+  });
+}
+
+test("a rejected combined output limit reports the error without retrying or switching fields", async t => {
+  const server = await fixture(t, (_, response) => {
+    response.writeHead(400, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: { message: "max_tokens and max_completion_tokens cannot be set together; private-prompt" } }));
+  });
+  const provider = new ProviderRegistry().add({ id: "local", protocol: "openai-chat", baseUrl: server.baseUrl });
+  await assert.rejects(() => provider.complete({ ...request, maxOutputTokens: 23 }), error => {
+    assert.ok(error instanceof ProviderError);
+    assert.equal(error.status, 400);
+    assert.doesNotMatch(error.message, /private-prompt/);
+    return true;
+  });
+  assert.equal(server.requests.length, 1);
+  assert.equal(server.requests[0]?.body.max_tokens, 23);
+  assert.equal(server.requests[0]?.body.max_completion_tokens, 23);
 });
 
 test("does not invent cache or reasoning counts when a server only reports basic token usage", async t => {
@@ -58,6 +96,42 @@ test("does not invent cache or reasoning counts when a server only reports basic
   ]));
   const provider = new ProviderRegistry().add({ id: "local", protocol: "openai-chat", baseUrl: server.baseUrl });
   assert.deepEqual((await provider.complete(request)).usage, { inputTokens: 8, outputTokens: 2, totalTokens: 10 });
+});
+
+const thinkingCases: { name: string; parameters: Partial<CompletionRequest>; expected: Record<string, unknown> }[] = [
+  { name: "service defaults", parameters: {}, expected: {} },
+  { name: "enable with medium effort", parameters: { thinkingEnabled: true }, expected: { reasoning_effort: "medium" } },
+  { name: "disable thinking", parameters: { thinkingEnabled: false }, expected: { reasoning_effort: "none" } },
+  { name: "effort without a toggle", parameters: { reasoningEffort: "minimal" }, expected: { reasoning_effort: "minimal" } },
+  { name: "exact budget without inferred effort", parameters: { thinkingBudgetTokens: 4096, maxOutputTokens: 64 }, expected: { thinking_token_budget: 4096 } },
+  { name: "verbosity only", parameters: { verbosity: "low" }, expected: { verbosity: "low" } },
+  { name: "all options", parameters: { thinkingEnabled: true, reasoningEffort: "max", thinkingBudgetTokens: 8192, verbosity: "high" },
+    expected: { reasoning_effort: "max", thinking_token_budget: 8192, verbosity: "high" } },
+];
+for (const { name, parameters, expected } of thinkingCases) {
+  test(`thinking and verbosity: ${name}`, async t => {
+    const server = await fixture(t, (_, response) => sse(response, [chunk({ content: "OK" }, "stop")]));
+    const provider = new ProviderRegistry().add({ id: "local", protocol: "openai-chat", baseUrl: server.baseUrl });
+    await provider.complete({ ...request, ...parameters });
+    const body = server.requests[0]?.body;
+    for (const field of ["reasoning_effort", "thinking_token_budget", "verbosity"]) assert.equal(body?.[field], expected[field]);
+    for (const field of ["thinkingEnabled", "reasoningEffort", "thinkingBudgetTokens", "thinking", "enable_thinking"]) assert.equal(body?.[field], undefined);
+  });
+}
+
+test("unsupported thinking extensions report the original failure without retrying with altered settings", async t => {
+  const server = await fixture(t, (_, response) => {
+    response.writeHead(400, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: { message: "Unknown parameter thinking_token_budget; private-prompt" } }));
+  });
+  const provider = new ProviderRegistry().add({ id: "local", protocol: "openai-chat", baseUrl: server.baseUrl });
+  await assert.rejects(() => provider.complete({ ...request, thinkingBudgetTokens: 4096 }), error => {
+    assert.ok(error instanceof ProviderError);
+    assert.equal(error.status, 400);
+    assert.doesNotMatch(error.message, /private-prompt/);
+    return true;
+  });
+  assert.equal(server.requests.length, 1);
 });
 
 test("assembles interleaved tool calls and replays assistant/tool history without executing tools", async t => {
@@ -186,6 +260,9 @@ test("checks invalid input and tool history before making network requests", asy
   const server = await fixture(t, (_, response) => sse(response, [chunk({ content: "OK" }, "stop")]));
   const provider = new ProviderRegistry().add({ id: "local", protocol: "openai-chat", baseUrl: server.baseUrl });
   for (const input of [
+    { ...request, thinkingEnabled: false, reasoningEffort: "high" as const },
+    { ...request, thinkingEnabled: false, thinkingBudgetTokens: 100 },
+    { ...request, thinkingBudgetTokens: 0 }, { ...request, thinkingBudgetTokens: 1.5 },
     { ...request, model: "" }, { ...request, temperature: NaN }, { ...request, maxOutputTokens: 0 },
     { ...request, toolChoice: "required" as const },
     { ...request, tools: [tool, tool] },

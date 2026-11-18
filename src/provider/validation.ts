@@ -39,7 +39,11 @@ const requestSchema = z.strictObject({
   maxOutputTokens: z.number().int().positive().optional(),
   temperature: z.number().min(0).max(2).optional(),
   topP: z.number().min(0).max(1).optional(),
-});
+  thinkingEnabled: z.boolean().optional(),
+  reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
+  thinkingBudgetTokens: z.number().int().min(1).max(2_147_483_647).optional(),
+  verbosity: z.enum(["low", "medium", "high"]).optional(),
+}).refine(value => value.thinkingEnabled !== false || (value.reasoningEffort === undefined && value.thinkingBudgetTokens === undefined));
 
 export function parseConfig(input: ProviderConfig): ProviderConfig {
   const parsed = configSchema.safeParse(input);

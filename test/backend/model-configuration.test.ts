@@ -8,15 +8,17 @@ import { emptyModelConfiguration, ModelConfiguration, ModelConfigurationError, P
 import { FileModelConfigurationStore, SqliteChatStore } from "../../src/storage/index.ts";
 import { LocalSecretStore } from "../../src/secrets/index.ts";
 import { RunService } from "../../src/runs/index.ts";
-import { createPiRuntime } from "../../src/runtime/index.ts";
+import { createPiRuntime, type RuntimeTool } from "../../src/runtime/index.ts";
+import { createBackendTimeTool } from "../../src/tools/index.ts";
 import { createBackendServer } from "../../src/backend/index.ts";
 import { BackendClient } from "../../src/desktop/backend-client.ts";
-import { CLIENT_SESSION_HEADER, ProviderDetailsSchema, type ProviderInput } from "../../src/api/contracts.ts";
-import { fixture as modelServer, chunk } from "../provider/fixture.ts";
+import { CLIENT_SESSION_HEADER, ProviderDetailsSchema, type ProviderInput, type ProviderTestInput } from "../../src/api/contracts.ts";
+import { fixture as modelServer, chunk, sse } from "../provider/fixture.ts";
 
 const token = "provider-settings-test-access-token";
 const input = (baseUrl = "https://example.test/v1"): ProviderInput => ({ name: "My provider", protocol: "openai-chat", baseUrl, maxTokensField: "max_completion_tokens" });
-async function fixture(t: TestContext) {
+const testInput = (baseUrl: string): ProviderTestInput => ({ protocol: "openai-chat", baseUrl });
+async function fixture(t: TestContext, tools: RuntimeTool[] = []) {
   const directory = resolve("tmp/provider-settings", randomUUID());
   await mkdir(directory, { recursive: true });
   const credentials = new LocalSecretStore(resolve(directory, "secrets")); await credentials.initialize();
@@ -24,8 +26,8 @@ async function fixture(t: TestContext) {
   const registry = new ProviderRegistry();
   const configuration = new ModelConfiguration(registry, metadata, credentials); await configuration.initialize();
   const store = new SqliteChatStore(":memory:");
-  const service = new RunService({ store, models: configuration, runtime: createPiRuntime(), tools: [] });
-  const server = createBackendServer({ token, service, models: configuration, toolNames: [] });
+  const service = new RunService({ store, models: configuration, runtime: createPiRuntime(), tools });
+  const server = createBackendServer({ token, service, models: configuration, toolNames: tools.map(tool => tool.name) });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address === "object");
   const baseUrl = `http://127.0.0.1:${address.port}`;
@@ -57,17 +59,21 @@ test("provider CRUD persists metadata and write-only credentials; restored provi
   const api = await fixture(t);
   assert.deepEqual(await api.client.providers(), []);
   assert.deepEqual((await api.client.info()).chatPolicy, null);
-  const provider = await api.client.saveProvider({ ...input(remote.baseUrl), apiKey: "remote-key" });
+  const provider = await api.client.saveProvider({ ...input(remote.baseUrl), maxTokensField: "both", apiKey: "remote-key" });
   assert.equal(provider.hasApiKey, true);
   assert.doesNotMatch(JSON.stringify(provider), /remote-key|secretRef/);
   assert.doesNotMatch(await readFile(api.metadata.path, "utf8"), /remote-key/);
-  const policy = await api.client.savePolicy({ name: "Chat policy", providerId: provider.id, model: "test-model", parameters: { temperature: 0.2, topP: 0.8, maxOutputTokens: 37 } });
+  const parameters = { temperature: 0.2, topP: 0.8, maxOutputTokens: 37, thinkingEnabled: true,
+    reasoningEffort: "high" as const, thinkingBudgetTokens: 12, verbosity: "low" as const };
+  const policy = await api.client.savePolicy({ name: "Chat policy", providerId: provider.id, model: "test-model", parameters });
   await api.client.setUsage("chat", { primaryPolicyId: policy.id });
   assert.deepEqual((await api.client.info()).chatPolicy, { id: policy.id, name: policy.name });
   assert.deepEqual(await api.client.models(provider.id), [{ id: "test-model", name: "test-model" }]);
   const registry = new ProviderRegistry();
   const restored = new ModelConfiguration(registry, api.metadata, api.credentials); await restored.initialize();
   assert.deepEqual(restored.list(), [provider]);
+  assert.equal(restored.list()[0]?.maxTokensField, "both");
+  assert.deepEqual(restored.settings().policies[0]?.parameters, parameters);
   const heldConnection = registry.get(provider.id);
   assert.equal((await heldConnection.listModels())[0]?.id, "test-model");
   const conversation = await api.client.createConversation();
@@ -85,10 +91,15 @@ test("provider CRUD persists metadata and write-only credentials; restored provi
   for (let attempt = 0; attempt < 100 && api.service.run(run.id).status === "running"; attempt++) await delay(10);
   assert.equal(api.service.run(run.id).status, "completed");
   assert.deepEqual(api.service.run(run.id).content.filter(part => part.type === "text").map(part => part.text), ["custom provider response"]);
-  assert.deepEqual(api.service.run(run.id).policy?.parameters, { temperature: 0.2, topP: 0.8, maxOutputTokens: 37 });
+  assert.deepEqual(api.service.run(run.id).policy?.parameters, parameters);
   assert.equal(api.service.run(run.id).policy?.name, "Chat policy");
+  assert.equal(api.service.run(run.id).policy?.maxTokensField, "both");
   const completion = remote.requests.find(request => request.path.endsWith("/chat/completions"));
   assert.equal(completion?.body.temperature, 0.2); assert.equal(completion?.body.top_p, 0.8); assert.equal(completion?.body.max_completion_tokens, 37);
+  assert.equal(completion?.body.max_tokens, 37);
+  assert.equal(completion?.body.reasoning_effort, "high");
+  assert.equal(completion?.body.thinking_token_budget, 12);
+  assert.equal(completion?.body.verbosity, "low");
   assert.deepEqual(await api.client.providers(), []);
   assert.deepEqual(await readdir(resolve(api.directory, "secrets")), []);
   assert.equal((await api.client.conversation(conversation.id)).messages.length, 2);
@@ -98,6 +109,74 @@ test("provider CRUD persists metadata and write-only credentials; restored provi
   assert.equal((await heldConnection.complete({ model: "test-model", messages: [{ role: "user", content: "hello" }] })).finishReason, "stop");
 });
 
+test("DeepSeek settings survive reload and reasoning survives a real runtime tool round trip", async t => {
+  let rounds = 0;
+  const remote = await modelServer(t, (request, response) => {
+    assert.equal(request.headers.authorization, "Bearer deepseek-test-key");
+    if (request.path.endsWith("/models")) { response.end(JSON.stringify({ data: [{ id: "deepseek-flash" }] })); return; }
+    if (rounds++ === 0) {
+      sse(response, [chunk({ reasoning_content: "Read the clock first." }), chunk({ tool_calls: [
+        { index: 0, id: "clock-1", type: "function", function: { name: "get_backend_time", arguments: "{}" } },
+      ] }, "tool_calls")]);
+    } else {
+      const messages = request.body.messages as Record<string, unknown>[];
+      assert.equal(messages.find(message => message.role === "assistant")?.reasoning_content, "Read the clock first.");
+      assert.equal(messages.at(-1)?.role, "tool");
+      sse(response, [chunk({ content: "DeepSeek completed." }, "stop")]);
+    }
+  });
+  const api = await fixture(t, [createBackendTimeTool()]);
+  const provider = await api.client.saveProvider({ ...input(remote.baseUrl), name: "DeepSeek", protocol: "deepseek", maxTokensField: "max_tokens", apiKey: "deepseek-test-key" });
+  assert.deepEqual((await api.client.testProvider({ protocol: "deepseek", baseUrl: remote.baseUrl }, provider.id)).map(model => model.id), ["deepseek-flash"]);
+  const parameters = { thinkingEnabled: true, reasoningEffort: "high" as const, maxOutputTokens: 128 };
+  const policy = await api.client.savePolicy({ name: "DeepSeek reasoning", providerId: provider.id, model: "deepseek-flash", parameters });
+  await api.client.setUsage("chat", { primaryPolicyId: policy.id });
+  const restored = new ModelConfiguration(new ProviderRegistry(), api.metadata, api.credentials); await restored.initialize();
+  assert.equal(restored.resolve("chat").provider.protocol, "deepseek");
+  assert.deepEqual(restored.resolve("chat").policy.parameters, parameters);
+  assert.doesNotMatch(await readFile(api.metadata.path, "utf8"), /deepseek-test-key/);
+  const conversation = await api.client.createConversation();
+  const run = await api.client.submit(conversation.id, { requestId: randomUUID(), text: "Read the backend time." });
+  for (let attempt = 0; attempt < 100 && api.service.run(run.id).status === "running"; attempt++) await delay(10);
+  const completed = api.service.run(run.id);
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.turns, 2);
+  assert.ok(completed.content.some(part => part.type === "tool" && part.status === "completed"));
+  assert.ok(completed.content.some(part => part.type === "text" && part.text === "DeepSeek completed."));
+  const calls = remote.requests.filter(call => call.path.endsWith("/chat/completions"));
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.deepEqual(call.body.thinking, { type: "enabled" });
+    assert.equal(call.body.reasoning_effort, "high");
+    assert.equal(call.body.max_tokens, 128);
+    for (const field of ["max_completion_tokens", "thinking_token_budget", "verbosity"]) assert.equal(call.body[field], undefined);
+  }
+});
+
+test("DeepSeek rejects missing credentials and incompatible policies without writing or calling upstream", async t => {
+  const remote = await modelServer(t, (_, response) => { response.end(JSON.stringify({ data: [{ id: "test-model" }] })); });
+  const api = await fixture(t);
+  const settings: ProviderInput = { ...input(remote.baseUrl), protocol: "deepseek", maxTokensField: "max_tokens" };
+  await assert.rejects(() => api.client.saveProvider(settings), /需要 API 密钥/);
+  await assert.rejects(() => api.client.testProvider({ protocol: "deepseek", baseUrl: remote.baseUrl }), /需要 API 密钥/);
+  assert.equal((await api.metadata.load()).providers.length, 0);
+  assert.deepEqual(await readdir(resolve(api.directory, "secrets")), []);
+  await assert.rejects(() => api.client.saveProvider({ ...settings, maxTokensField: "both", apiKey: "test-key" }), /max_tokens/);
+  const provider = await api.client.saveProvider({ ...settings, apiKey: "test-key" });
+  for (const parameters of [{ verbosity: "high" as const }, { thinkingBudgetTokens: 1024 }, { reasoningEffort: "medium" as const }, { topP: 0 }]) {
+    await assert.rejects(() => api.client.savePolicy({ name: "Invalid", providerId: provider.id, model: "test-model", parameters }), /DeepSeek/);
+  }
+  assert.equal(remote.requests.length, 0);
+  assert.equal((await api.metadata.load()).policies.length, 0);
+
+  const generic = await api.client.saveProvider({ ...input(remote.baseUrl), apiKey: "old-key" });
+  await assert.rejects(() => api.client.testProvider({ protocol: "deepseek", baseUrl: remote.baseUrl }, generic.id), /供应商类型/);
+  assert.equal(remote.requests.length, 0, "changing type cannot silently reuse an existing credential");
+  await api.client.savePolicy({ name: "Generic only", providerId: generic.id, model: "test-model", parameters: { verbosity: "low" } });
+  await assert.rejects(() => api.client.saveProvider({ ...settings, apiKey: "replacement" }, generic.id), /不兼容 DeepSeek/);
+  assert.equal(api.configuration.list().find(provider => provider.id === generic.id)?.protocol, "openai-chat");
+});
+
 test("test-and-discover never saves drafts; key edits retain, replace and clear without forwarding to a new address", async t => {
   const remote = await modelServer(t, (request, response) => {
     response.end(JSON.stringify({ data: [{ id: "one" }, { id: "two" }] }));
@@ -105,23 +184,23 @@ test("test-and-discover never saves drafts; key edits retain, replace and clear 
   const other = await modelServer(t, (_request, response) => { response.end(JSON.stringify({ data: [] })); });
   const api = await fixture(t);
   const draft = { ...input(remote.baseUrl), apiKey: "first-key" };
-  assert.deepEqual((await api.client.testProvider(draft)).map(model => model.id), ["one", "two"]);
+  assert.deepEqual((await api.client.testProvider({ ...testInput(remote.baseUrl), apiKey: "first-key" })).map(model => model.id), ["one", "two"]);
   assert.deepEqual(await api.client.providers(), []);
   assert.deepEqual(await readdir(resolve(api.directory, "secrets")), []);
   const saved = await api.client.saveProvider(draft);
   const kept = await api.client.saveProvider({ ...input(remote.baseUrl), name: "Renamed" }, saved.id);
   assert.equal(kept.hasApiKey, true);
-  await api.client.testProvider({ ...input(remote.baseUrl) }, saved.id);
+  await api.client.testProvider(testInput(remote.baseUrl), saved.id);
   assert.equal(remote.requests.at(-1)?.headers.authorization, "Bearer first-key");
-  await assert.rejects(() => api.client.testProvider(input(other.baseUrl), saved.id), /更换 API 地址/);
+  await assert.rejects(() => api.client.testProvider(testInput(other.baseUrl), saved.id), /更换 API 地址/);
   await assert.rejects(() => api.client.saveProvider(input(other.baseUrl), saved.id), /更换 API 地址/);
   assert.equal(other.requests.length, 0);
   await api.client.saveProvider({ ...input(remote.baseUrl), apiKey: "second-key" }, saved.id);
   assert.equal((await readdir(resolve(api.directory, "secrets"))).length, 1);
-  await api.client.testProvider(input(remote.baseUrl), saved.id);
+  await api.client.testProvider(testInput(remote.baseUrl), saved.id);
   assert.equal(remote.requests.at(-1)?.headers.authorization, "Bearer second-key");
   await api.client.saveProvider({ ...input(other.baseUrl), apiKey: "" }, saved.id);
-  await api.client.testProvider(input(other.baseUrl), saved.id);
+  await api.client.testProvider(testInput(other.baseUrl), saved.id);
   assert.equal(other.requests.at(-1)?.headers.authorization, undefined);
   assert.deepEqual(await readdir(resolve(api.directory, "secrets")), []);
 });
@@ -133,10 +212,18 @@ test("management endpoints authenticate and validate before writing or making up
   }
   const badInputs = [
     { ...input(), protocol: "anthropic" }, { ...input(), name: " " }, { ...input(), apiKey: "private\nsecret" },
+    { ...input(), baseUrl: "invalid-url" },
     { ...input(), baseUrl: "file:///etc/passwd" }, { ...input(), baseUrl: "https://user:key@example.test/v1" },
     { ...input(), baseUrl: "https://example.test/v1?key=secret" }, { ...input(), surprise: true },
   ];
   for (const invalid of badInputs) assert.equal((await api.request("/providers", "POST", invalid)).status, 400);
+  const badTestInputs = [
+    testInput("invalid-url"),
+    { ...testInput("file:///etc/passwd") }, { ...testInput("https://user:key@example.test/v1") },
+    { ...testInput("https://example.test/v1?key=secret") }, { ...testInput("https://example.test/v1"), apiKey: "private\nsecret" },
+    { ...testInput("https://example.test/v1"), protocol: "other" },
+  ];
+  for (const invalid of badTestInputs) assert.equal((await api.request("/providers/test", "POST", invalid)).status, 400);
   assert.equal((await api.request(`/providers/${randomUUID()}`, "PUT", input())).status, 404);
   assert.equal((await api.request(`/providers/${randomUUID()}`, "DELETE")).status, 404);
   const results = await Promise.all([api.client.saveProvider(input()), api.client.saveProvider({ ...input(), name: "Second" })]);
@@ -202,6 +289,13 @@ test("three layers are independent, validate references, and reject unavailable 
     { ...policyInput, providerId: randomUUID() }, { ...policyInput, model: "missing" },
     { ...policyInput, parameters: { temperature: 3 } }, { ...policyInput, parameters: { topP: -1 } },
     { ...policyInput, parameters: { maxOutputTokens: 1.2 } }, { ...policyInput, parameters: { unsupported: true } },
+    { ...policyInput, parameters: { thinkingEnabled: "true" } },
+    { ...policyInput, parameters: { reasoningEffort: "invalid" } },
+    { ...policyInput, parameters: { thinkingBudgetTokens: 0 } },
+    { ...policyInput, parameters: { thinkingBudgetTokens: 1.2 } },
+    { ...policyInput, parameters: { verbosity: "invalid" } },
+    { ...policyInput, parameters: { thinkingEnabled: false, reasoningEffort: "high" } },
+    { ...policyInput, parameters: { thinkingEnabled: false, thinkingBudgetTokens: 100 } },
   ];
   for (const body of invalid) assert.ok((await api.request("/model-policies", "POST", body)).status >= 400);
   assert.equal((await api.request("/model-usages/chat", "PUT", { primaryPolicyId: chat.id, fallbackPolicyIds: [title.id] })).status, 400);
@@ -233,7 +327,7 @@ test("service defaults are omitted on the wire and provider failures never invok
   const run = await api.client.submit(conversation.id, { requestId: randomUUID(), text: "hello" });
   for (let attempt = 0; attempt < 100 && api.service.run(run.id).status === "running"; attempt++) await delay(10);
   const request = remote.requests.find(request => request.path.endsWith("/chat/completions"));
-  for (const field of ["temperature", "top_p", "max_tokens", "max_completion_tokens"]) assert.equal(request?.body[field], undefined);
+  for (const field of ["temperature", "top_p", "max_tokens", "max_completion_tokens", "reasoning_effort", "thinking_token_budget", "verbosity"]) assert.equal(request?.body[field], undefined);
   fail = true;
   const failed = await api.client.submit(conversation.id, { requestId: randomUUID(), text: "again" });
   for (let attempt = 0; attempt < 100 && api.service.run(failed.id).status === "running"; attempt++) await delay(10);

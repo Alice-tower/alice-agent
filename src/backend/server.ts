@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
-import { API_VERSION, CLIENT_SESSION_HEADER, ClientSessionInputSchema, DeveloperSettingsSchema, ProviderInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
+import { API_VERSION, CLIENT_SESSION_HEADER, ClientSessionInputSchema, DeveloperSettingsSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
 import { ClientSessions, ClientSessionError } from "./client-sessions.ts";
 import { ProviderError, ModelConfigurationError, type ModelConfiguration } from "../provider/index.ts";
 import { ApplicationError, type RunService } from "../runs/index.ts";
@@ -71,12 +71,12 @@ export function createBackendServer(options: { token: string; service: RunServic
       if (parts[2] === "providers") {
         if (parts.length === 3 && method === "GET") return json(200, models.list());
         if (parts.length === 3 && method === "POST") return json(201, await models.saveProvider(ProviderInputSchema.parse(await readBody())));
-        if (parts.length === 4 && parts[3] === "test" && method === "POST") return json(200, await models.testProvider(ProviderInputSchema.parse(await readBody())));
+        if (parts.length === 4 && parts[3] === "test" && method === "POST") return json(200, await models.testProvider(ProviderTestInputSchema.parse(await readBody())));
         if (parts[3] && parts.length >= 4) {
           const id = z.uuid().parse(parts[3]);
           if (parts.length === 4 && method === "PUT") return json(200, await models.saveProvider(ProviderInputSchema.parse(await readBody()), id));
           if (parts.length === 4 && method === "DELETE") { await models.removeProvider(id); return json(200, {}); }
-          if (parts.length === 5 && parts[4] === "test" && method === "POST") return json(200, await models.testProvider(ProviderInputSchema.parse(await readBody()), id));
+          if (parts.length === 5 && parts[4] === "test" && method === "POST") return json(200, await models.testProvider(ProviderTestInputSchema.parse(await readBody()), id));
           if (parts.length === 5 && parts[4] === "models" && method === "GET") {
             const controller = new AbortController();
             const cancel = () => controller.abort(); response.once("close", cancel);

@@ -54,6 +54,11 @@ export interface CompletionRequest {
   maxOutputTokens?: number;
   temperature?: number;
   topP?: number;
+  thinkingEnabled?: boolean;
+  reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+  /** Optional OpenAI-compatible extension; not a standard Chat Completions field. */
+  thinkingBudgetTokens?: number;
+  verbosity?: "low" | "medium" | "high";
 }
 
 export interface RequestOptions {

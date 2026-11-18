@@ -1,4 +1,4 @@
-import type { DeveloperSettings, ModelSettings, ModelPolicyInput, ModelPolicy, ModelUsage, ModelUsageInput, Conversation, ConversationDetail, ProviderDetails, ProviderInput, RunSnapshot, ServerInfo, SubmitMessage } from "../api/contracts.ts";
+import type { DeveloperSettings, ModelSettings, ModelPolicyInput, ModelPolicy, ModelUsage, ModelUsageInput, Conversation, ConversationDetail, ProviderDetails, ProviderInput, ProviderTestInput, RunSnapshot, ServerInfo, SubmitMessage } from "../api/contracts.ts";
 
 export interface ConnectionInput { baseUrl: string; token: string }
 export interface ConnectionState { state: "connected" | "disconnected" | "reconnecting"; message?: string }
@@ -24,7 +24,7 @@ export interface DesktopBridge {
   providers(): Promise<BridgeResult<ProviderDetails[]>>;
   saveProvider(input: ProviderInput, id?: string): Promise<BridgeResult<ProviderDetails>>;
   deleteProvider(id: string): Promise<BridgeResult<Record<string, never>>>;
-  testProvider(input: ProviderInput, id?: string): Promise<BridgeResult<{ id: string; name: string }[]>>;
+  testProvider(input: ProviderTestInput, id?: string): Promise<BridgeResult<{ id: string; name: string }[]>>;
   conversations(): Promise<BridgeResult<Conversation[]>>;
   createConversation(): Promise<BridgeResult<Conversation>>;
   conversation(id: string): Promise<BridgeResult<ConversationDetail>>;

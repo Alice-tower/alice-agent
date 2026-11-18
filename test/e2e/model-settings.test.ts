@@ -12,13 +12,25 @@ import { fixture, sse, chunk } from "../provider/fixture.ts";
 test("desktop manages backend developer options, suppliers, reusable model policies and feature assignments independently", { timeout: 90_000 }, async t => {
   const directory = resolve("tmp/model-settings-e2e", randomUUID()); await mkdir(directory, { recursive: true });
   const token = randomUUID() + randomUUID();
-  const remote = await fixture(t, (request, response) => {
-    if (request.path.endsWith("/models")) response.end(JSON.stringify({ data: [{ id: "chat-model" }, { id: "analysis-model" }] }));
+  let modelsMode: "success" | "empty" | "unauthorized" | "timeout" = "success";
+  let modelsGate: Promise<void> | undefined;
+  const remote = await fixture(t, async (request, response) => {
+    if (request.path.endsWith("/models")) {
+      await modelsGate;
+      if (modelsMode === "timeout") return;
+      if (modelsMode === "unauthorized") { response.writeHead(401); response.end(); return; }
+      response.end(JSON.stringify({ data: modelsMode === "empty" ? [] : [{ id: "chat-model" }, { id: "analysis-model" }] }));
+    }
     else sse(response, [chunk({ content: "首选策略已生效。" }), chunk({}, "stop")]);
   });
   const cheap = await fixture(t, (request, response) => {
     if (request.path.endsWith("/models")) response.end(JSON.stringify({ data: [{ id: "cheap-model" }] }));
     else sse(response, [chunk({ content: "轻量策略已生效。" }), chunk({}, "stop")]);
+  });
+  const deepSeek = await fixture(t, (request, response) => {
+    assert.equal(request.headers.authorization, "Bearer deepseek-e2e-key");
+    if (request.path.endsWith("/models")) response.end(JSON.stringify({ data: [{ id: "deepseek-flash" }, { id: "deepseek-v4-pro" }] }));
+    else sse(response, [chunk({ reasoning_content: "先分析。" }), chunk({ content: "DeepSeek 策略已生效。" }, "stop")]);
   });
   const startBackend = async () => {
     const processHandle = spawn(process.execPath, [resolve("dist/backend/main.js")], {
@@ -140,6 +152,63 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await page.getByTestId("close-settings").click();
   await openModels(); await tab("供应商");
   await page.getByTestId("add-provider").click();
+  assert.equal(await page.getByTestId("provider-token-field").inputValue(), "both");
+  // Connection tests work without a name, keep feedback beside the clicked
+  // control in a scrolled compact window, and never save or generate text.
+  await application.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0]!.setContentSize(840, 620); });
+  await page.getByTestId("provider-url").fill(remote.baseUrl);
+  await page.getByTestId("provider-key").fill("model-secret-e2e");
+  const testButton = page.getByTestId("test-provider");
+  const testFeedback = page.getByTestId("provider-test-feedback");
+  const inView = () => testFeedback.evaluate(element => {
+    const box = element.getBoundingClientRect();
+    const viewport = element.closest(".settings-content")!.getBoundingClientRect();
+    return box.top >= viewport.top && box.bottom <= viewport.bottom;
+  });
+  const gate = Promise.withResolvers<void>(); t.after(() => gate.resolve()); modelsGate = gate.promise;
+  await testButton.click();
+  await testFeedback.filter({ hasText: "最多等待 10 秒" }).waitFor();
+  assert.equal(await testButton.innerText(), "测试中…");
+  assert.equal(await testButton.getAttribute("aria-busy"), "true");
+  assert.ok(await testButton.isDisabled());
+  assert.equal(await page.getByTestId("save-provider").innerText(), "保存供应商");
+  assert.ok(await inView());
+  modelsGate = undefined; gate.resolve(); await idle();
+  assert.match(await testFeedback.innerText(), /连接成功，获取到 2 个模型/);
+  assert.equal(await testButton.innerText(), "测试连接");
+  assert.equal(await testButton.getAttribute("aria-busy"), "false");
+  assert.ok(await inView());
+  assert.ok(!await page.getByTestId("model-feedback").isVisible());
+  await page.screenshot({ path: resolve(directory, "provider-test-success-compact.png") });
+  assert.equal((await state()).providers.length, 0);
+  assert.equal(await page.getByTestId("provider-name").inputValue(), "");
+  assert.ok(!await page.getByTestId("provider-name").evaluate(input => (input as HTMLInputElement).checkValidity()));
+  assert.match(await page.locator("#provider-test-scope").innerText(), /不验证生成及输出长度参数/);
+
+  await page.getByTestId("provider-key").fill("wrong-key");
+  assert.ok(!await testFeedback.isVisible(), "editing configuration invalidates the old result");
+  modelsMode = "unauthorized";
+  await testButton.click(); await idle();
+  assert.match(await testFeedback.innerText(), /连接测试失败.*检查 API 密钥/);
+  assert.equal(await testFeedback.getAttribute("data-error"), "true");
+  assert.ok(await inView());
+  modelsMode = "timeout";
+  await testButton.click();
+  await testFeedback.filter({ hasText: "响应超时" }).waitFor({ timeout: 15_000 }); await idle();
+  assert.ok(!await testButton.isDisabled());
+  assert.ok(await inView());
+  modelsMode = "empty";
+  await testButton.click(); await idle();
+  assert.match(await testFeedback.innerText(), /连接成功，但未返回可用模型/);
+  modelsMode = "success";
+  const beforeInvalid = remote.requests.length;
+  await page.getByTestId("provider-url").fill("invalid-url");
+  await testButton.click(); await idle();
+  assert.match(await testFeedback.innerText(), /连接测试失败.*请检查 API 地址和密钥/);
+  assert.equal(remote.requests.length, beforeInvalid);
+  assert.equal(remote.requests.filter(request => request.path.endsWith("/chat/completions")).length, 0);
+  assert.equal((await state()).providers.length, 0);
+  await application.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0]!.setContentSize(1180, 820); });
   await page.getByTestId("provider-name").fill("主要服务");
   await page.getByTestId("provider-url").fill(remote.baseUrl);
   await page.getByTestId("provider-key").fill("model-secret-e2e");
@@ -157,6 +226,7 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   assert.equal(await page.locator("#provider-models,#provider-default-model,#provider-no-key").count(), 0);
   assert.equal((await state()).policies.length, 0);
   await page.getByTestId("provider-list").getByRole("button", { name: "编辑 主要服务", exact: true }).click();
+  assert.equal(await page.getByTestId("provider-token-field").inputValue(), "both");
   assert.equal(await page.getByTestId("provider-key-state").innerText(), "已配置密钥");
   assert.ok(!await page.getByTestId("provider-key").isVisible());
   await page.getByTestId("replace-provider-key").click(); await page.getByTestId("provider-key").fill("replacement-secret");
@@ -171,11 +241,60 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await page.screenshot({ path: resolve("tmp/screenshots/alice-model-providers.png") });
 
   await tab("模型策略"); await page.getByTestId("add-policy").click();
-  await page.getByTestId("policy-name").fill("日常助手");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "policy-provider");
+  assert.ok(!await page.getByTestId("policy-model-section").isVisible());
+  assert.ok(!await page.getByTestId("policy-configuration").isVisible());
+  assert.ok(!await page.getByTestId("policy-name").isVisible());
+  assert.ok(await page.getByTestId("policy-name").isDisabled());
+  assert.ok(!await page.getByTestId("save-policy").isVisible());
+  await page.screenshot({ path: resolve(directory, "policy-step-provider.png") });
+  modelsMode = "empty";
   await page.getByTestId("policy-provider").selectOption(primaryProvider.id); await idle();
+  assert.ok(await page.getByTestId("policy-model-section").isVisible());
+  assert.ok(await page.getByTestId("policy-model").isDisabled());
+  assert.ok(!await page.getByTestId("policy-configuration").isVisible());
+  assert.match(await page.locator("#policy-model-hint").innerText(), /未返回可用模型/);
+  modelsMode = "unauthorized";
+  await page.getByTestId("refresh-policy-models").click(); await idle();
+  assert.match(await page.locator("#policy-model-hint").innerText(), /获取失败.*刷新列表/);
+  assert.ok(!await page.getByTestId("save-policy").isVisible());
+  modelsMode = "success";
+  const policyGate = Promise.withResolvers<void>(); t.after(() => policyGate.resolve()); modelsGate = policyGate.promise;
+  await page.getByTestId("refresh-policy-models").click();
+  await page.locator("#policy-model-hint").filter({ hasText: "正在获取模型列表" }).waitFor();
+  assert.ok(await page.getByTestId("policy-model").isDisabled());
+  assert.ok(!await page.getByTestId("policy-configuration").isVisible());
+  modelsGate = undefined; policyGate.resolve(); await idle();
   assert.equal(await page.getByTestId("policy-model").evaluate(element => element.tagName), "SELECT");
+  assert.ok(!await page.getByTestId("policy-name").isVisible());
+  await page.screenshot({ path: resolve(directory, "policy-step-model.png") });
   await page.getByTestId("policy-model").selectOption("chat-model");
+  assert.ok(await page.getByTestId("policy-configuration").isVisible());
+  assert.ok(await page.getByTestId("policy-name").isVisible());
+  assert.ok(await page.getByTestId("save-policy").isVisible());
+  for (const field of ["policy-thinking-enabled", "policy-reasoning-effort", "policy-thinking-budget", "policy-verbosity"]) {
+    assert.equal(await page.getByTestId(field).inputValue(), "");
+  }
   await page.getByTestId("policy-temperature").fill("0"); await page.getByTestId("policy-top-p").fill("0.8"); await page.getByTestId("policy-max-tokens").fill("64");
+  await page.getByTestId("policy-thinking-enabled").selectOption("false");
+  await page.getByTestId("policy-reasoning-effort").selectOption("high");
+  await page.getByTestId("policy-thinking-budget").fill("16");
+  await page.getByTestId("policy-verbosity").selectOption("low");
+  await page.getByTestId("policy-name").fill("日常助手");
+  await page.getByTestId("save-policy").click(); await idle();
+  assert.match(await page.getByTestId("model-feedback").innerText(), /关闭思考时.*必须留空/);
+  assert.equal((await state()).policies.length, 0);
+  await page.getByTestId("policy-thinking-enabled").selectOption("true");
+  await page.getByTestId("policy-model").selectOption("analysis-model");
+  assert.equal(await page.getByTestId("policy-temperature").inputValue(), "0");
+  assert.equal(await page.getByTestId("policy-reasoning-effort").inputValue(), "high");
+  assert.equal(await page.getByTestId("policy-thinking-budget").inputValue(), "16");
+  await page.getByTestId("policy-model").selectOption("");
+  assert.ok(!await page.getByTestId("policy-configuration").isVisible());
+  assert.ok(await page.getByTestId("policy-name").isDisabled());
+  await page.getByTestId("policy-model").selectOption("chat-model");
+  assert.equal(await page.getByTestId("policy-name").inputValue(), "日常助手");
+  await page.getByTestId("policy-verbosity").scrollIntoViewIfNeeded();
   await page.screenshot({ path: resolve("tmp/screenshots/alice-model-policy-editor.png") });
   await application.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0]!.setContentSize(840, 620); });
   await page.getByTestId("save-policy").scrollIntoViewIfNeeded();
@@ -191,9 +310,24 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   assert.ok(!await page.getByTestId("policy-form").isVisible());
   await page.getByTestId("policy-list").getByRole("button", { name: "编辑策略 日常助手", exact: true }).waitFor();
   assert.equal((await state()).policies.length, 1);
-  await page.getByTestId("add-policy").click(); await page.getByTestId("policy-name").fill("轻量标题");
+  await page.getByTestId("policy-list").getByRole("button", { name: "编辑策略 日常助手", exact: true }).click();
+  await idle();
+  assert.equal(await page.getByTestId("policy-thinking-enabled").inputValue(), "true");
+  assert.equal(await page.getByTestId("policy-reasoning-effort").inputValue(), "high");
+  assert.equal(await page.getByTestId("policy-thinking-budget").inputValue(), "16");
+  assert.equal(await page.getByTestId("policy-verbosity").inputValue(), "low");
+  await page.getByTestId("policy-provider").selectOption(cheapProvider.id); await idle();
+  assert.equal(await page.getByTestId("policy-model").inputValue(), "");
+  assert.ok(!await page.getByTestId("policy-configuration").isVisible());
+  assert.ok(!await page.getByTestId("save-policy").isVisible());
+  for (const field of ["policy-thinking-enabled", "policy-reasoning-effort", "policy-thinking-budget", "policy-verbosity"]) {
+    assert.equal(await page.getByTestId(field).inputValue(), "", "changing provider must clear model-specific settings");
+  }
+  await page.locator("#cancel-policy").click();
+  await page.getByTestId("add-policy").click();
   await page.getByTestId("policy-provider").selectOption(cheapProvider.id); await idle();
   await page.getByTestId("policy-model").selectOption("cheap-model");
+  await page.getByTestId("policy-name").fill("轻量标题");
   await page.getByTestId("save-policy").click(); await page.getByTestId("policy-form").waitFor({ state: "hidden" }); await idle();
   const policies = (await state()).policies;
   const daily = policies.find((item: { name: string }) => item.name === "日常助手");
@@ -238,8 +372,14 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   const call = remote.requests.find(request => request.path.endsWith("/chat/completions"));
   assert.equal(call?.headers.authorization, "Bearer model-secret-e2e");
   assert.equal(call?.body.model, "chat-model"); assert.equal(call?.body.temperature, 0); assert.equal(call?.body.top_p, 0.8); assert.equal(call?.body.max_completion_tokens, 64);
+  assert.equal(call?.body.max_tokens, 64);
+  assert.equal(call?.body.reasoning_effort, "high");
+  assert.equal(call?.body.thinking_token_budget, 16);
+  assert.equal(call?.body.verbosity, "low");
   assert.equal(cheap.requests.filter(request => request.path.endsWith("/chat/completions")).length, 0, "saving a title assignment must not claim title generation is implemented");
   assert.match(await page.getByTestId("messages").innerText(), /模型策略 · 日常助手/);
+  await page.getByTestId("messages").getByText("模型策略 · 日常助手", { exact: true }).click();
+  assert.match(await page.getByTestId("messages").innerText(), /思考强度 high.*思考预算 16 Token.*回答详略 简洁/);
 
   await openModels(); await tab("供应商");
   await page.getByTestId("provider-list").getByRole("button", { name: "删除 主要服务", exact: true }).click();
@@ -258,7 +398,7 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await page.getByTestId("messages").getByText("轻量策略已生效。", { exact: true }).waitFor();
   await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
   assert.equal(cheap.requests.at(-1)?.headers.authorization, undefined);
-  for (const field of ["temperature", "top_p", "max_tokens", "max_completion_tokens"]) assert.equal(cheap.requests.at(-1)?.body[field], undefined);
+  for (const field of ["temperature", "top_p", "max_tokens", "max_completion_tokens", "reasoning_effort", "thinking_token_budget", "verbosity"]) assert.equal(cheap.requests.at(-1)?.body[field], undefined);
   assert.match(await page.getByTestId("messages").innerText(), /模型策略 · 日常助手/);
   await openModels(); await tab("模型策略");
   await page.getByTestId("policy-list").getByRole("button", { name: "删除策略 日常助手", exact: true }).click();
@@ -270,6 +410,72 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   assert.equal(await page.getByRole("button", { name: "编辑 主要服务", exact: true }).count(), 0);
   await page.getByTestId("provider-list").getByRole("button", { name: "编辑 轻量服务", exact: true }).waitFor();
   assert.doesNotMatch(await readFile(resolve(directory, "model-settings.json"), "utf8"), /model-secret-e2e/);
+
+  // A named provider type supplies its own connection defaults and parameter UI.
+  await page.getByTestId("add-provider").click();
+  await page.getByTestId("provider-protocol").selectOption("deepseek");
+  assert.equal(await page.getByTestId("provider-name").inputValue(), "DeepSeek");
+  assert.equal(await page.getByTestId("provider-url").inputValue(), "https://api.deepseek.com");
+  assert.equal(await page.getByTestId("provider-token-field").inputValue(), "max_tokens");
+  assert.ok(!await page.locator("#provider-compatibility").isVisible());
+  await page.getByTestId("test-provider").click(); await idle();
+  assert.match(await page.getByTestId("provider-test-feedback").innerText(), /需要 API 密钥/);
+  assert.equal(deepSeek.requests.length, 0);
+  await page.getByTestId("provider-url").fill(deepSeek.baseUrl);
+  await page.getByTestId("provider-key").fill("deepseek-e2e-key");
+  await page.getByTestId("test-provider").click(); await idle();
+  assert.match(await page.getByTestId("provider-test-feedback").innerText(), /连接成功.*2 个模型/);
+  await page.getByTestId("save-provider").click(); await idle();
+  const deepProvider = (await state()).providers.find((provider: { protocol: string }) => provider.protocol === "deepseek");
+  assert.ok(deepProvider);
+  await page.getByTestId("provider-list").getByRole("button", { name: "编辑 DeepSeek", exact: true }).click();
+  assert.equal(await page.getByTestId("provider-protocol").inputValue(), "deepseek");
+  assert.ok(!await page.getByTestId("remove-provider-key").isVisible());
+  await page.getByTestId("test-provider").click(); await idle();
+  assert.match(await page.getByTestId("provider-test-feedback").innerText(), /连接成功/);
+  await page.locator("#cancel-provider").click();
+  await tab("模型策略"); await page.getByTestId("add-policy").click();
+  await page.getByTestId("policy-provider").selectOption(deepProvider.id); await idle();
+  await page.getByTestId("policy-model").selectOption("deepseek-flash");
+  assert.ok(!await page.getByTestId("policy-thinking-budget").isVisible());
+  assert.ok(await page.getByTestId("policy-thinking-budget").isDisabled());
+  assert.ok(!await page.getByTestId("policy-verbosity").isVisible());
+  assert.deepEqual(await page.getByTestId("policy-reasoning-effort").evaluate(select => [...(select as HTMLSelectElement).options]
+    .filter(option => !option.hidden && !option.disabled).map(option => option.value)), ["", "low", "high", "max"]);
+  await page.getByTestId("policy-provider").selectOption(cheapProvider.id); await idle();
+  await page.getByTestId("policy-model").selectOption("cheap-model");
+  assert.ok(await page.getByTestId("policy-thinking-budget").isVisible());
+  assert.ok(await page.getByTestId("policy-verbosity").isVisible());
+  await page.getByTestId("policy-provider").selectOption(deepProvider.id); await idle();
+  await page.getByTestId("policy-model").selectOption("deepseek-flash");
+  await page.getByTestId("policy-thinking-enabled").selectOption("true");
+  await page.getByTestId("policy-reasoning-effort").selectOption("max");
+  await page.getByTestId("policy-max-tokens").fill("128");
+  await page.getByTestId("policy-top-p").fill("0");
+  await page.getByTestId("policy-name").fill("DeepSeek 推理");
+  await page.getByTestId("save-policy").click(); await idle();
+  assert.match(await page.getByTestId("model-feedback").innerText(), /top_p 必须大于 0/);
+  await page.getByTestId("policy-top-p").fill("0.98");
+  await page.screenshot({ path: resolve(directory, "deepseek-policy.png") });
+  await page.getByTestId("save-policy").click(); await idle();
+  const deepPolicy = (await state()).policies.find((policy: { name: string }) => policy.name === "DeepSeek 推理");
+  assert.ok(deepPolicy);
+  await tab("功能使用");
+  await page.getByTestId("usage-chat").selectOption(deepPolicy.id);
+  await page.getByTestId("save-usage-chat").click(); await idle();
+  await page.getByTestId("close-settings").click();
+  await page.getByTestId("message-input").fill("使用 DeepSeek"); await page.getByTestId("send").click();
+  await page.getByTestId("messages").getByText("DeepSeek 策略已生效。", { exact: true }).waitFor();
+  await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
+  const deepCall = deepSeek.requests.find(request => request.path.endsWith("/chat/completions"));
+  assert.deepEqual(deepCall?.body.thinking, { type: "enabled" });
+  assert.equal(deepCall?.body.reasoning_effort, "max");
+  assert.equal(deepCall?.body.max_tokens, 128);
+  for (const field of ["max_completion_tokens", "thinking_token_budget", "verbosity"]) assert.equal(deepCall?.body[field], undefined);
+  await openModels(); await tab("功能使用");
+  await page.getByTestId("usage-chat").selectOption("");
+  await page.getByTestId("save-usage-chat").click(); await idle();
+  assert.doesNotMatch(await readFile(resolve(directory, "model-settings.json"), "utf8"), /deepseek-e2e-key/);
   await application.close(); await backend.stop();
   const restarted = await startBackend();
   const restoredClient = new BackendClient({ baseUrl: restarted.baseUrl, token });
@@ -277,7 +483,9 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   assert.equal((await restoredClient.connect()).status, "connected");
   assert.deepEqual(await restoredClient.developerSettings(), { clientSessionTimeoutSeconds: 45 });
   const restored = await restoredClient.modelSettings();
-  assert.equal(restored.providers.length, 1); assert.equal(restored.policies.length, 1);
+  assert.equal(restored.providers.length, 2); assert.equal(restored.policies.length, 2);
+  assert.equal(restored.providers.find(provider => provider.id === deepProvider.id)?.protocol, "deepseek");
+  assert.equal(restored.policies.find(policy => policy.id === deepPolicy.id)?.parameters.reasoningEffort, "max");
   assert.equal(restored.usages.find((usage: { usage: string }) => usage.usage === "chat")?.primaryPolicyId, null);
   assert.equal(restored.usages.find((usage: { usage: string }) => usage.usage === "default")?.primaryPolicyId, title.id);
   assert.equal((await restoredClient.info()).chatPolicy?.id, title.id);

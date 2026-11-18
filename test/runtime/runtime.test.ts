@@ -33,7 +33,8 @@ test("Pi Agent uses Provider, executes a read-only tool, and continues with comp
       yield { type: "done", result: result([{ type: "reasoning", text: "reasoning", signature: "reasoning_content" }, { type: "text", text: "It is now." }]) };
     }
   });
-  const output = await collect(createPiRuntime().run(input, { provider: llm, tools: [createBackendTimeTool()], allowedTools: [call.name] }));
+  const parameters = { thinkingEnabled: true, reasoningEffort: "high" as const, thinkingBudgetTokens: 4096, verbosity: "low" as const };
+  const output = await collect(createPiRuntime().run({ ...input, ...parameters }, { provider: llm, tools: [createBackendTimeTool()], allowedTools: [call.name] }));
   assert.equal(output.result.status, "completed");
   assert.equal(output.result.turns, 2);
   assert.ok(output.events.some(event => event.type === "text-delta" && event.text === "It is now."));
@@ -44,9 +45,29 @@ test("Pi Agent uses Provider, executes a read-only tool, and continues with comp
   if (toolResult?.role !== "tool") throw new Error("Missing tool result");
   assert.equal(JSON.parse(toolResult.content).timezone, Intl.DateTimeFormat().resolvedOptions().timeZone);
   assert.equal(requests[0]?.tools?.[0]?.name, call.name);
+  for (const request of requests) {
+    assert.deepEqual({ thinkingEnabled: request.thinkingEnabled, reasoningEffort: request.reasoningEffort,
+      thinkingBudgetTokens: request.thinkingBudgetTokens, verbosity: request.verbosity }, parameters);
+  }
   const last = output.result.messages.at(-1);
   assert.equal(last?.role, "assistant");
   if (last?.role === "assistant") assert.equal(last.content[0]?.type === "reasoning" && last.content[0].signature, "reasoning_content");
+});
+
+test("invalid or contradictory thinking controls fail before any model request", async () => {
+  let calls = 0;
+  const llm = provider(async function* () { calls++; yield { type: "done", result: result([]) }; });
+  for (const parameters of [
+    { thinkingEnabled: false, reasoningEffort: "high" as const },
+    { thinkingEnabled: false, thinkingBudgetTokens: 100 },
+    { thinkingBudgetTokens: 0 }, { thinkingBudgetTokens: 1.5 },
+  ]) {
+    const output = await collect(createPiRuntime().run({ ...input, ...parameters }, { provider: llm, tools: [], allowedTools: [] }));
+    assert.equal(output.result.status, "failed");
+    assert.equal(output.result.turns, 0);
+    assert.equal(output.result.error?.code, "invalid-request");
+  }
+  assert.equal(calls, 0);
 });
 
 test("execution allowlist is enforced independently of model-visible tools", async () => {

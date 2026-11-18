@@ -8,7 +8,13 @@ import { abortable, Channel } from "./channel.ts";
 import { fromPi, toPi } from "./messages.ts";
 import { providerBridge } from "./provider-bridge.ts";
 
-const limits = z.object({ model: z.string().min(1), messages: z.array(z.unknown()).min(1), maxTurns: z.number().int().min(1).max(100).default(8), maxOutputTokens: z.number().int().positive().optional(), temperature: z.number().min(0).max(2).optional(), topP: z.number().min(0).max(1).optional(), timeoutMs: z.number().int().min(1).max(2_147_483_647).default(120_000) });
+const limits = z.object({
+  model: z.string().min(1), messages: z.array(z.unknown()).min(1), maxTurns: z.number().int().min(1).max(100).default(8),
+  maxOutputTokens: z.number().int().positive().optional(), temperature: z.number().min(0).max(2).optional(), topP: z.number().min(0).max(1).optional(),
+  thinkingEnabled: z.boolean().optional(), reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
+  thinkingBudgetTokens: z.number().int().min(1).max(2_147_483_647).optional(), verbosity: z.enum(["low", "medium", "high"]).optional(),
+  timeoutMs: z.number().int().min(1).max(2_147_483_647).default(120_000),
+}).refine(value => value.thinkingEnabled !== false || (value.reasoningEffort === undefined && value.thinkingBudgetTokens === undefined));
 const toolNames = z.array(z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/));
 const jsonObject = z.record(z.string(), z.json());
 

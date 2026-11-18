@@ -69,8 +69,12 @@
 
 
 
+.provider-test{margin-top:24px;padding-top:18px;border-top:1px solid #e3e9dd}
+.provider-test-action{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.provider-test-action button{flex-shrink:0}
+.provider-test-action .provider-feedback{flex:1 1 220px;margin:0}
 .provider-form-actions{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:24px}
-.provider-form-actions>div{display:flex;gap:8px}
+.provider-form-actions>div{display:flex;gap:8px;margin-left:auto}
 .provider-feedback{font-size:12px;line-height:1.8;color:#5f7d4e;background:#edf3e6;padding:12px;border-radius:8px;overflow-wrap:anywhere}
 .provider-feedback[data-error=true]{color:#a6644b;background:#f8eee6}
 .provider-delete-confirmation p{font-size:12px;line-height:1.9;color:#8e987f}

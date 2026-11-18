@@ -11,6 +11,10 @@ export interface RuntimeRequest {
   maxOutputTokens?: number;
   temperature?: number;
   topP?: number;
+  thinkingEnabled?: boolean;
+  reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+  thinkingBudgetTokens?: number;
+  verbosity?: "low" | "medium" | "high";
   timeoutMs?: number;
 }
 

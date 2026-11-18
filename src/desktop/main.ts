@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { BackendClient, ClientError, validateConnection } from "./backend-client.ts";
 import type { BridgeResult, ConnectionInput, ConnectionState, ConnectResult } from "./bridge.ts";
-import { DeveloperSettingsSchema, ProviderInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
+import { DeveloperSettingsSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
 import { ConnectionSettings, type PreparedConnectionSettings } from "./settings.ts";
 
 let window: BrowserWindow | undefined;
@@ -175,7 +175,7 @@ handle("setUsage", (usage, input) => requireClient().setUsage(ModelUsageSchema.p
 handle("providers", () => requireClient().providers());
 handle("saveProvider", (input, id) => requireClient().saveProvider(ProviderInputSchema.parse(input), idSchema.optional().parse(id)));
 handle("deleteProvider", id => requireClient().deleteProvider(idSchema.parse(id)));
-handle("testProvider", (input, id) => requireClient().testProvider(ProviderInputSchema.parse(input), idSchema.optional().parse(id)));
+handle("testProvider", (input, id) => requireClient().testProvider(ProviderTestInputSchema.parse(input), idSchema.optional().parse(id)));
 handle("conversations", () => requireClient().conversations());
 handle("createConversation", () => requireClient().createConversation());
 handle("conversation", input => requireClient().conversation(idSchema.parse(input)));

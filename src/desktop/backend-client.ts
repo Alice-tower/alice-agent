@@ -2,9 +2,9 @@ import { z } from "zod";
 import {
   API_VERSION, CLIENT_HEARTBEAT_INTERVAL_MS, DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS, CLIENT_SESSION_HEADER, ClientSessionResultSchema, DeveloperSettingsSchema,
   ConversationDetailSchema, ConversationSchema, ConversationsSchema, ErrorResponseSchema,
-  ModelsSchema, ModelSettingsSchema, ModelPolicyInputSchema, ModelPolicySchema, ModelUsageInputSchema, ProviderInputSchema, ProviderDetailsSchema, ProviderListSchema, RunSchema, ServerInfoSchema, SubmitMessageSchema,
+  ModelsSchema, ModelSettingsSchema, ModelPolicyInputSchema, ModelPolicySchema, ModelUsageInputSchema, ProviderInputSchema, ProviderTestInputSchema, ProviderDetailsSchema, ProviderListSchema, RunSchema, ServerInfoSchema, SubmitMessageSchema,
 } from "../api/contracts.ts";
-import type { ClientSessionResult, DeveloperSettings, ModelPolicyInput, ModelUsage, ModelUsageInput, ProviderInput, RunSnapshot, SubmitMessage } from "../api/contracts.ts";
+import type { ClientSessionResult, DeveloperSettings, ModelPolicyInput, ModelUsage, ModelUsageInput, ProviderInput, ProviderTestInput, RunSnapshot, SubmitMessage } from "../api/contracts.ts";
 import type { ConnectionInput } from "./bridge.ts";
 
 const connectionSchema = z.strictObject({
@@ -217,8 +217,8 @@ export class BackendClient {
     return this.#request(id ? `/providers/${encodeURIComponent(id)}` : "/providers", ProviderDetailsSchema, id ? "PUT" : "POST", ProviderInputSchema.parse(input));
   }
   deleteProvider(id: string) { return this.#request(`/providers/${encodeURIComponent(id)}`, z.strictObject({}), "DELETE"); }
-  testProvider(input: ProviderInput, id?: string) {
-    return this.#request(id ? `/providers/${encodeURIComponent(id)}/test` : "/providers/test", ModelsSchema, "POST", ProviderInputSchema.parse(input));
+  testProvider(input: ProviderTestInput, id?: string) {
+    return this.#request(id ? `/providers/${encodeURIComponent(id)}/test` : "/providers/test", ModelsSchema, "POST", ProviderTestInputSchema.parse(input));
   }
   models(providerId: string) { return this.#request(`/providers/${encodeURIComponent(providerId)}/models`, ModelsSchema); }
   conversations() { return this.#request("/conversations", ConversationsSchema); }
