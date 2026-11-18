@@ -53,7 +53,7 @@ export class RunService {
     const now = Date.now();
     const run: RunSnapshot = {
       id: randomUUID(), conversationId, requestId: input.requestId, providerId: provider.id, model: policy.model, policy,
-      status: "running", text: "", reasoning: "", turns: 0, tools: [], createdAt: now, updatedAt: now,
+      status: "running", turns: 0, content: [], createdAt: now, updatedAt: now,
     };
     const history = this.#store.history(conversationId);
     const messages: ProviderMessage[] = [
@@ -63,50 +63,52 @@ export class RunService {
     this.#store.startRun(run, input);
     const controller = new AbortController();
     const settled = Promise.resolve().then(async () => {
-      const textByTurn = new Map<number, string>();
-      const reasoningByTurn = new Map<number, string>();
       const startMessage = (createdAt: number) => {
         if (run.messageCreatedAt !== undefined) return;
         run.messageCreatedAt = createdAt;
         this.#store.startAssistantMessage(run, createdAt);
-      };
-      const refreshText = () => {
-        run.text = [...textByTurn].sort(([a], [b]) => a - b).map(([, value]) => value).filter(Boolean).join("\n\n");
-        run.reasoning = [...reasoningByTurn].sort(([a], [b]) => a - b).map(([, value]) => value).filter(Boolean).join("\n\n");
       };
       try {
         for await (const event of this.#runtime.run({ messages, model: policy.model, maxTurns: this.#limits.maxTurns, timeoutMs: this.#limits.timeoutMs, ...parameters }, {
           provider, tools: this.#tools, allowedTools: this.#tools.map(tool => tool.name), signal: controller.signal,
         })) {
           if (event.type === "message-start") startMessage(event.createdAt);
-          else if (event.type === "text-delta") {
+          else if (event.type === "text-delta" || event.type === "reasoning-delta") {
             startMessage(Date.now());
             run.firstOutputAt ??= Date.now();
-            textByTurn.set(event.turn, (textByTurn.get(event.turn) ?? "") + event.text);
-            refreshText();
-          } else if (event.type === "reasoning-delta") {
-            startMessage(Date.now());
-            run.firstOutputAt ??= Date.now();
-            reasoningByTurn.set(event.turn, (reasoningByTurn.get(event.turn) ?? "") + event.text);
-            refreshText();
+            const type = event.type === "text-delta" ? "text" : "reasoning";
+            const existing = run.content.find(part => part.type === type && part.turn === event.turn && part.index === event.index);
+            if (existing && existing.type !== "tool") existing.text += event.text;
+            else {
+              const part: RunSnapshot["content"][number] = { type, turn: event.turn, index: event.index, text: event.text };
+              const nextIndex = run.content.findIndex(part => part.type !== "tool" && part.turn === event.turn && part.index > event.index);
+              if (nextIndex < 0) run.content.push(part);
+              else run.content.splice(nextIndex, 0, part);
+            }
           } else if (event.type === "assistant-message") {
             startMessage(Date.now());
             if (event.message.content.some(part => (part.type === "text" || part.type === "reasoning") && part.text.length > 0)) run.firstOutputAt ??= Date.now();
-            textByTurn.set(event.turn, event.message.content.filter(part => part.type === "text").map(part => part.text).join(""));
-            reasoningByTurn.set(event.turn, event.message.content.filter(part => part.type === "reasoning").map(part => part.text).join(""));
-            refreshText();
+            // The completed message is authoritative, including blocks that had no deltas.
+            // Tools execute after this event; earlier turns and tool positions stay intact.
+            run.content = run.content.filter(part => part.type === "tool" || part.turn !== event.turn);
+            event.message.content.forEach((part, index) => {
+              if (part.type !== "tool-call") run.content.push({ type: part.type, turn: event.turn, index, text: part.text });
+            });
             run.turns = event.turn;
           }
-          else if (event.type === "tool-start") run.tools.push({ callId: event.toolCallId, name: event.name, arguments: JSON.stringify(event.arguments), status: "running", startedAt: Date.now() });
+          else if (event.type === "tool-start") {
+            startMessage(Date.now());
+            run.content.push({ type: "tool", callId: event.toolCallId, name: event.name, arguments: JSON.stringify(event.arguments), status: "running", startedAt: Date.now() });
+          }
           else if (event.type === "tool-end") {
-            const tool = run.tools.find(tool => tool.callId === event.toolCallId);
-            if (tool) { tool.status = event.isError ? "failed" : "completed"; tool.output = event.content; tool.finishedAt = Date.now(); }
+            const tool = run.content.findLast(part => part.type === "tool" && part.callId === event.toolCallId && part.status === "running");
+            if (tool?.type === "tool") { tool.status = event.isError ? "failed" : "completed"; tool.output = event.content; tool.finishedAt = Date.now(); }
           } else if (event.type === "done") {
             run.status = event.result.status;
             run.finishedAt = Date.now();
             run.turns = event.result.turns;
             if (event.result.error) run.error = event.result.error;
-            for (const tool of run.tools) if (tool.status === "running") { tool.status = "failed"; tool.finishedAt = run.finishedAt; }
+            for (const part of run.content) if (part.type === "tool" && part.status === "running") { part.status = "failed"; part.finishedAt = run.finishedAt; }
             run.updatedAt = Math.max(Date.now(), run.updatedAt + 1);
             this.#store.finishRun(run, run.status === "completed" ? event.result.messages : undefined);
             this.#publish(run);
@@ -121,7 +123,7 @@ export class RunService {
         run.status = controller.signal.aborted ? "cancelled" : "failed";
         run.finishedAt = Date.now();
         run.error = { code: error instanceof ProviderError ? error.code : "execution", message: "执行未能完成，请检查模型连接或重新发送。" };
-        for (const tool of run.tools) if (tool.status === "running") { tool.status = "failed"; tool.finishedAt = run.finishedAt; }
+        for (const part of run.content) if (part.type === "tool" && part.status === "running") { part.status = "failed"; part.finishedAt = run.finishedAt; }
         run.updatedAt = Math.max(Date.now(), run.updatedAt + 1);
         this.#store.finishRun(run);
         this.#publish(run);

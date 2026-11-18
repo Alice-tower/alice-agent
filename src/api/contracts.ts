@@ -60,23 +60,30 @@ export const ModelsSchema = z.array(z.object({ id: z.string(), name: z.string() 
 export const ConversationSchema = z.object({ id: z.string(), title: z.string(), createdAt: z.number(), updatedAt: z.number() });
 export const ConversationsSchema = z.array(ConversationSchema);
 export const RunStatusSchema = z.enum(["running", "completed", "failed", "cancelled", "limited", "interrupted"]);
+export const RunContentSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("text"), turn: z.number().int().positive(), index: z.number().int().nonnegative(), text: z.string() }),
+  z.object({ type: z.literal("reasoning"), turn: z.number().int().positive(), index: z.number().int().nonnegative(), text: z.string() }),
+  z.object({
+    type: z.literal("tool"), callId: z.string(), name: z.string(), arguments: z.string(),
+    status: z.enum(["running", "completed", "failed"]), output: z.string().optional(),
+    startedAt: z.number(), finishedAt: z.number().optional(),
+  }),
+]);
 export const RunSchema = z.object({
   id: z.string(), conversationId: z.string(), requestId: z.string(), providerId: z.string(), model: z.string(),
   policy: PolicySnapshotSchema.optional(),
-  status: RunStatusSchema, text: z.string(), reasoning: z.string(), turns: z.number(),
-  tools: z.array(z.object({
-    callId: z.string(), name: z.string(), arguments: z.string(),
-    status: z.enum(["running", "completed", "failed"]), output: z.string().optional(),
-    startedAt: z.number().optional(), finishedAt: z.number().optional(),
-  })),
+  status: RunStatusSchema, turns: z.number(),
+  content: z.array(RunContentSchema),
   error: z.object({ code: z.string(), message: z.string() }).optional(),
   // updatedAt is a monotonic snapshot ordering marker; use the phase timestamps for elapsed time.
   createdAt: z.number(), updatedAt: z.number(),
   messageCreatedAt: z.number().optional(), firstOutputAt: z.number().optional(), finishedAt: z.number().optional(),
 });
-export const ChatMessageSchema = z.object({
-  id: z.string(), role: z.enum(["user", "assistant"]), text: z.string(), createdAt: z.number(), runId: z.string(),
-});
+const messageFields = { id: z.string(), createdAt: z.number(), runId: z.string() };
+export const ChatMessageSchema = z.discriminatedUnion("role", [
+  z.object({ ...messageFields, role: z.literal("user"), text: z.string() }),
+  z.object({ ...messageFields, role: z.literal("assistant") }),
+]);
 export const ConversationDetailSchema = z.object({
   conversation: ConversationSchema, messages: z.array(ChatMessageSchema), runs: z.array(RunSchema),
 });

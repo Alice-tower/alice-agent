@@ -18,6 +18,7 @@ import { memoryModelConfiguration, configureChat } from "./model-fixture.ts";
 
 const token = "test-backend-token-0123456789";
 const input = () => ({ requestId: randomUUID(), text: "你好" });
+const runText = (run: RunSnapshot) => run.content.filter(part => part.type === "text").map(part => part.text).join("");
 
 test("stream message creation time stays fixed across bursts and consecutive requests", async t => {
   let round = 0;
@@ -38,7 +39,9 @@ test("stream message creation time stays fixed across bursts and consecutive req
   const second = await api.submit(conversation.id, { ...input(), text: "question-2" });
   await api.wait(second.id, "completed");
   const detail = api.service.conversation(conversation.id);
-  assert.deepEqual(detail.messages.map(message => message.text), ["question-1", "answer-1", "question-2", "answer-2"]);
+  assert.deepEqual(detail.messages.map(message => message.role), ["user", "assistant", "user", "assistant"]);
+  assert.deepEqual(detail.messages.filter(message => message.role === "user").map(message => message.text), ["question-1", "question-2"]);
+  assert.deepEqual(detail.runs.map(runText), ["answer-1", "answer-2"]);
   assert.equal(detail.messages[1]?.createdAt, startTimes[0]);
   assert.equal(detail.messages[3]?.createdAt, startTimes[1]);
   const run = api.service.run(first.id);
@@ -223,7 +226,7 @@ test("disconnecting SSE does not cancel a run, and reconnect after completion re
   assert.equal(controlled.cancellations(), 0);
   controlled.gate.resolve();
   const final = await api.wait(run.id, "completed");
-  assert.equal(final.text, "回复");
+  assert.equal(runText(final), "回复");
   const reconnect = await api.request(`/runs/${run.id}/events`);
   const snapshot = await reconnect.text();
   assert.match(snapshot, /"status":"completed"/);
@@ -246,7 +249,7 @@ test("large SSE snapshots finish without losing the terminal result under backpr
   assert.ok(data);
   const received = RunSchema.parse(JSON.parse(data.slice(6)));
   assert.equal(received.status, "completed");
-  assert.equal(received.text, output);
+  assert.equal(runText(received), output);
 });
 
 test("observer failures cannot turn a successful task into a failed one", async t => {
@@ -280,7 +283,7 @@ test("runtime failure is persisted with a safe error and never saved as continua
   const conversation = await api.create();
   const run = await api.submit(conversation.id);
   const failed = await api.wait(run.id, "failed");
-  assert.equal(failed.text, "partial");
+  assert.equal(runText(failed), "partial");
   assert.doesNotMatch(JSON.stringify(failed), /secret-token-and-private-prompt/);
   assert.deepEqual(api.store.history(conversation.id), []);
   assert.equal(api.service.conversation(conversation.id).messages.length, 2);
@@ -296,8 +299,8 @@ test("final assistant messages reconcile the displayed result even when no delta
   const conversation = await api.create();
   const run = await api.submit(conversation.id);
   const final = await api.wait(run.id, "completed");
-  assert.equal(final.text, "Final answer");
-  assert.equal(api.service.conversation(conversation.id).messages.at(-1)?.text, "Final answer");
+  assert.equal(runText(final), "Final answer");
+  assert.deepEqual(api.service.conversation(conversation.id).runs.at(-1)?.content, final.content);
 });
 
 test("SQLite restart preserves conversations and marks abandoned runs interrupted without replaying tools", async t => {
@@ -310,8 +313,11 @@ test("SQLite restart preserves conversations and marks abandoned runs interrupte
   const submitted = input();
   const run: RunSnapshot = {
     id: randomUUID(), conversationId: conversation.id, requestId: submitted.requestId, providerId: "mock", model: "test-model",
-    status: "running", text: "before crash", reasoning: "", turns: 1,
-    tools: [{ callId: "call-a", name: "read_clock", arguments: "{}", status: "running" }], createdAt: Date.now(), updatedAt: Date.now(),
+    status: "running", turns: 1,
+    content: [
+      { type: "text", turn: 1, index: 0, text: "before crash" },
+      { type: "tool", callId: "call-a", name: "read_clock", arguments: "{}", status: "running", startedAt: Date.now() },
+    ], createdAt: Date.now(), updatedAt: Date.now(),
   };
   store.startRun(run, submitted);
   store.close();
@@ -319,7 +325,9 @@ test("SQLite restart preserves conversations and marks abandoned runs interrupte
   const api = await fixture(t, controlled.runtime, new SqliteChatStore(path));
   const recovered = api.service.run(run.id);
   assert.equal(recovered.status, "interrupted");
-  assert.equal(recovered.tools[0]?.status, "failed");
+  const recoveredTool = recovered.content.find(part => part.type === "tool");
+  assert.equal(recoveredTool?.status, "failed");
+  assert.deepEqual(recovered.content, [run.content[0], { ...run.content[1], status: "failed", finishedAt: recovered.finishedAt }]);
   assert.equal(controlled.requests.length, 0);
   assert.equal(api.service.conversation(conversation.id).messages.length, 2);
   assert.deepEqual(api.store.history(conversation.id), []);

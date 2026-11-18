@@ -72,7 +72,7 @@ test("provider CRUD persists metadata and write-only credentials; restored provi
   assert.equal((await heldConnection.listModels())[0]?.id, "test-model");
   const conversation = await api.client.createConversation();
   const run = await api.client.submit(conversation.id, { requestId: randomUUID(), text: "hello" });
-  for (let attempt = 0; attempt < 100 && !api.service.run(run.id).text; attempt++) await delay(10);
+  for (let attempt = 0; attempt < 100 && !api.service.run(run.id).content.some(part => part.type === "text" && part.text); attempt++) await delay(10);
   assert.equal(api.service.run(run.id).status, "running");
   await api.client.savePolicy({ name: "Edited policy", providerId: provider.id, model: "test-model", parameters: { temperature: 0.9 } }, policy.id);
   await api.client.saveProvider({ ...input(remote.baseUrl), apiKey: "replacement-key" }, provider.id);
@@ -84,7 +84,7 @@ test("provider CRUD persists metadata and write-only credentials; restored provi
   gate.resolve();
   for (let attempt = 0; attempt < 100 && api.service.run(run.id).status === "running"; attempt++) await delay(10);
   assert.equal(api.service.run(run.id).status, "completed");
-  assert.equal(api.service.run(run.id).text, "custom provider response");
+  assert.deepEqual(api.service.run(run.id).content.filter(part => part.type === "text").map(part => part.text), ["custom provider response"]);
   assert.deepEqual(api.service.run(run.id).policy?.parameters, { temperature: 0.2, topP: 0.8, maxOutputTokens: 37 });
   assert.equal(api.service.run(run.id).policy?.name, "Chat policy");
   const completion = remote.requests.find(request => request.path.endsWith("/chat/completions"));

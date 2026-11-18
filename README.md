@@ -84,6 +84,8 @@ ALICE_TEST_OLLAMA=1 node --test test/e2e/desktop-ollama.test.ts
 
 应用运行数据统一放在 `data/`，应用运行日志放在 `logs/`，凭据统一存放在 `secrets/`；这些目录均不进入 Git。后端访问令牌使用 `secrets/access-token`，可由 `ALICE_ACCESS_TOKEN` 覆盖。开发者选项保存在 `data/developer-settings.json`；三层模型配置保存在 `data/model-settings.json`，API 密钥分别保存在 `secrets/provider-*`，每个凭据文件只存一项值。`.env` 保存地址、端口和目录等启动配置；示例文件不含真实凭据。凭据访问逻辑见 `src/secrets/`。
 
+会话数据库为 `data/alice.sqlite`，不兼容或自动迁移旧格式；格式不受支持时会拒绝启动。经授权重置时，先停止后端，再清理该数据库及其 `-wal`、`-shm` 文件，由后端重新建表。重置会清空会话、消息和任务，模型配置、开发者选项与凭据单独保存。
+
 开发期间没有长期价值的临时文件、一次性脚本、截图、调试输出和中间产物统一存放在根目录 `tmp/`，可按用途分子目录。该目录及各级 `AGENTS.md` 不进入 Git，也不应强制添加；新检出环境使用前按需创建 `tmp/`。具有长期维护价值的内容再移入正式目录。
 
 Pi 源码及第三方材料按其各自许可证使用，见 [Pi LICENSE](vendor/pi/LICENSE) 和包内声明。

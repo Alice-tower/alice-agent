@@ -20,6 +20,11 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await mkdir(temp, { recursive: true });
   const registry = new ProviderRegistry([]);
   let calls = 0;
+  const toolGate = Promise.withResolvers<void>();
+  const answerGate = Promise.withResolvers<void>();
+  let toolPaused = false;
+  let answerPaused = false;
+  t.after(() => { toolGate.resolve(); answerGate.resolve(); });
   const provider: LlmProvider = {
     id: "default", protocol: "openai-chat",
     listModels: async () => [{ id: "test-model", name: "Test model" }],
@@ -39,11 +44,25 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
           yield { type: "text-delta", index: 0, text: "正在回答…" };
         }
       }
+      const lastUser = request.messages.findLastIndex(message => message.role === "user");
+      const toolCount = request.messages.slice(lastUser + 1).filter(message => message.role === "tool").length;
+      const final = toolCount >= 2;
+      const reasoning = toolCount === 0 ? "先查询后端时间。" : toolCount === 1 ? "已取得时间，再次确认。" : "根据结果计算剩余时间。";
+      yield { type: "reasoning-delta", index: 0, text: reasoning };
+      const content: CompletionResult["message"]["content"] = [{ type: "reasoning", text: reasoning }];
+      if (final) {
+        yield { type: "text-delta", index: 1, text: "后端时间已读取，" };
+        if (!answerPaused) { answerPaused = true; await answerGate.promise; }
+        yield { type: "text-delta", index: 1, text: "今天剩余时间已计算。" };
+        content.push({ type: "text", text: "后端时间已读取，今天剩余时间已计算。" });
+      } else {
+        if (toolCount === 0) content.push({ type: "text", text: "正在读取后端时间。" });
+        content.push({ type: "tool-call", id: `time-${calls}`, name: "get_backend_time", arguments: {} });
+      }
       const result: CompletionResult = {
-        providerId: this.id, model: request.model, finishReason: last?.role === "tool" ? "stop" : "tool-calls",
-        message: { role: "assistant", content: last?.role === "tool" ? [{ type: "text", text: "后端时间已读取，今天剩余时间已计算。" }] : [{ type: "tool-call", id: `time-${calls}`, name: "get_backend_time", arguments: {} }] },
+        providerId: this.id, model: request.model, finishReason: final ? "stop" : "tool-calls",
+        message: { role: "assistant", content },
       };
-      if (last?.role === "tool") yield { type: "text-delta", index: 0, text: "后端时间已读取，今天剩余时间已计算。" };
       yield { type: "done", result };
     },
   };
@@ -51,7 +70,11 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   const { models } = await memoryModelConfiguration(registry);
   await configureChat(models);
   const store = new SqliteChatStore(resolve(temp, "test.sqlite"));
-  const tools = [createBackendTimeTool()];
+  const clock = createBackendTimeTool();
+  const tools = [{ ...clock, execute: async (args: Parameters<typeof clock.execute>[0], signal: AbortSignal) => {
+    if (!toolPaused) { toolPaused = true; await toolGate.promise; }
+    return clock.execute(args, signal);
+  } }];
   const service = new RunService({ store, models, runtime: createPiRuntime(), tools });
   const token = randomUUID() + randomUUID();
   const server = createBackendServer({ token, service, models, toolNames: tools.map(tool => tool.name) });
@@ -96,7 +119,26 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.equal(await page.getByTestId("access-token").inputValue(), "");
   await page.getByTestId("message-input").fill("读取后端当前时间，计算今天还剩多久");
   await page.getByTestId("send").click();
+  const contentOrder = () => page.locator(".message.assistant").last().evaluate(article =>
+    Array.from(article.children).flatMap(child => child.classList.contains("reasoning") ? ["reasoning"]
+      : child.classList.contains("tool-section") ? ["tool"] : child.classList.contains("message-body") ? ["text"] : []));
+  await page.locator(".tool-card.running").waitFor({ state: "visible" });
+  assert.deepEqual(await contentOrder(), ["reasoning", "text", "tool"]);
+  assert.ok(!await page.getByTestId("messages").getByText("正在准备回答…", { exact: true }).isVisible());
+  await page.locator(".message.assistant .reasoning summary").first().click();
+  await page.locator(".message.assistant .tool-section summary").first().click();
+  await page.locator(".message.assistant .tool-section summary").first().click();
+  toolGate.resolve();
+  await page.getByTestId("messages").getByText("后端时间已读取，", { exact: true }).waitFor();
+  const expectedOrder = ["reasoning", "text", "tool", "reasoning", "tool", "reasoning", "text"];
+  assert.deepEqual(await contentOrder(), expectedOrder);
+  assert.ok(await page.locator(".message.assistant .reasoning").first().evaluate(details => (details as HTMLDetailsElement).open));
+  assert.ok(await page.locator(".message.assistant .tool-section").first().evaluate(details => (details as HTMLDetailsElement).open));
+  await page.locator(".message.assistant .tool-section summary").first().click();
+  answerGate.resolve();
   await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
+  assert.deepEqual(await contentOrder(), expectedOrder);
+  assert.ok(!await page.locator(".message.assistant .tool-section").first().evaluate(details => (details as HTMLDetailsElement).open));
   assert.match(await page.getByTestId("messages").innerText(), /后端时间已读取/);
   assert.match(await page.getByTestId("messages").innerText(), /工具活动/);
   // Settings are separate from first-run setup; navigating and dismissing drafts
@@ -161,15 +203,18 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.ok(!await page.getByTestId("connection-dialog").isVisible());
   assert.equal(await page.evaluate(() => localStorage.getItem("temporary-probe")), null);
   await page.getByTestId("messages").getByText("后端时间已读取，今天剩余时间已计算。", { exact: true }).waitFor();
+  assert.deepEqual(await contentOrder(), expectedOrder);
   await page.getByTestId("message-input").fill("请慢慢回答");
   await page.getByTestId("send").click();
   await page.getByTestId("cancel").waitFor({ state: "visible" });
+  await page.locator(".message.assistant").last().getByText(/^正在回答…/).waitFor();
   await page.getByTestId("cancel").click();
   await page.getByTestId("run-status").filter({ hasText: "已停止" }).waitFor();
+  assert.deepEqual(await contentOrder(), ["text"]);
   await page.getByTestId("message-input").fill("再次读取时间");
   assert.ok(await page.getByTestId("send").isEnabled());
   const detail = service.conversation(service.listConversations()[0]!.id);
-  assert.ok(detail.runs.some(run => run.status === "completed" && run.tools.length === 1));
+  assert.ok(detail.runs.some(run => run.status === "completed" && run.content.filter(part => part.type === "tool").length === 2));
   assert.ok(detail.runs.some(run => run.status === "cancelled"));
   assert.deepEqual(errors, []);
   const isolation = await page.evaluate(() => ({ node: typeof (globalThis as Record<string, unknown>).require, bridge: typeof window.alice }));

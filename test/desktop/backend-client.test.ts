@@ -22,7 +22,7 @@ const connection = { baseUrl: "http://127.0.0.1:4317", token: "private-token" };
 const run: RunSnapshot = {
   id: "00000000-0000-4000-8000-000000000001", conversationId: "00000000-0000-4000-8000-000000000002",
   requestId: "00000000-0000-4000-8000-000000000003", providerId: "ollama", model: "model",
-  status: "completed", text: "你好", reasoning: "", turns: 1, tools: [], createdAt: 1, updatedAt: 2,
+  status: "completed", turns: 1, content: [{ type: "text", turn: 1, index: 0, text: "你好" }], createdAt: 1, updatedAt: 2,
 };
 
 test("accepts local HTTP and remote HTTPS while rejecting ambiguous or insecure connection URLs", () => {

@@ -123,10 +123,10 @@ function renderConversations() {
   }
 }
 
-function message(role: "user" | "assistant", text: string, streaming = false) {
+function message(role: "user" | "assistant", text: string) {
   const article = document.createElement("article"); article.className = `message ${role}`; article.dataset.role = role;
   const label = document.createElement("div"); label.className = "message-label"; label.textContent = role === "user" ? "你" : "Alice";
-  const body = document.createElement("div"); body.className = "message-body"; body.textContent = text || (streaming ? "正在准备回答…" : "");
+  const body = document.createElement("div"); body.className = "message-body"; body.textContent = text;
   article.append(label, body);
   return article;
 }
@@ -135,35 +135,28 @@ const statusLabels: Record<RunSnapshot["status"], string> = {
   running: "正在处理", completed: "已完成", failed: "执行失败", cancelled: "已停止", limited: "已达到执行上限", interrupted: "后端重启，任务已中断",
 };
 
+function disclosure(key: string, open = false) {
+  const details = document.createElement("details");
+  details.dataset.disclosureKey = key;
+  details.open = open;
+  details.addEventListener("click", event => {
+    if (event.target instanceof Element && event.target.closest("summary")?.parentElement === details) {
+      details.dataset.userOpen = String(!details.open);
+    }
+  });
+  return details;
+}
+
 function runDetails(run: RunSnapshot) {
   const container = document.createElement("div"); container.className = "run-details";
   if (run.policy) {
-    const policy = document.createElement("details");
+    const policy = disclosure(`${run.id}:policy`);
     const summary = document.createElement("summary"); summary.textContent = `模型策略 · ${run.policy.name}`;
     const body = document.createElement("p");
     const parameters = run.policy.parameters;
     const values = [parameters.temperature === undefined ? "" : `temperature ${parameters.temperature}`, parameters.topP === undefined ? "" : `top_p ${parameters.topP}`, parameters.maxOutputTokens === undefined ? "" : `输出上限 ${parameters.maxOutputTokens} Token`].filter(Boolean);
     body.textContent = `${run.policy.providerName} · ${run.policy.model} · ${values.join(" · ") || "服务默认参数"}`;
     policy.append(summary, body); container.append(policy);
-  }
-  if (run.tools.length) {
-    const section = document.createElement("details"); section.open = run.status === "running"; section.className = "tool-section";
-    const summary = document.createElement("summary"); summary.textContent = `工具活动 · ${run.tools.length}`; section.append(summary);
-    for (const tool of run.tools) {
-      const card = document.createElement("div"); card.className = `tool-card ${tool.status}`;
-      const name = document.createElement("strong"); name.textContent = tool.name === "get_backend_time" ? "读取后端时间" : tool.name;
-      const state = document.createElement("span"); state.textContent = tool.status === "running" ? "进行中" : tool.status === "failed" ? "失败" : "完成";
-      const row = document.createElement("div"); row.className = "tool-heading"; row.append(name, state); card.append(row);
-      if (tool.output) { const output = document.createElement("pre"); output.textContent = tool.output; card.append(output); }
-      section.append(card);
-    }
-    container.append(section);
-  }
-  if (run.reasoning) {
-    const thinking = document.createElement("details"); thinking.className = "reasoning";
-    const summary = document.createElement("summary"); summary.textContent = "思考过程";
-    const body = document.createElement("div"); body.textContent = run.reasoning;
-    thinking.append(summary, body); container.append(thinking);
   }
   if (run.status !== "running" && run.status !== "completed") {
     const notice = document.createElement("p"); notice.className = "run-notice";
@@ -173,8 +166,47 @@ function runDetails(run: RunSnapshot) {
   return container;
 }
 
+function assistantMessage(run: RunSnapshot) {
+  const article = message("assistant", "");
+  article.querySelector(".message-body")?.remove();
+  for (const [index, part] of run.content.entries()) {
+    if (part.type === "text") {
+      if (!part.text) continue;
+      const body = document.createElement("div"); body.className = "message-body"; body.textContent = part.text;
+      article.append(body);
+    } else if (part.type === "reasoning") {
+      if (!part.text) continue;
+      const thinking = disclosure(`${run.id}:reasoning:${part.turn}:${part.index}`); thinking.className = "reasoning run-activity";
+      const summary = document.createElement("summary"); summary.textContent = "思考过程";
+      const body = document.createElement("div"); body.textContent = part.text;
+      thinking.append(summary, body); article.append(thinking);
+    } else {
+      const tool = part;
+      const section = disclosure(`${run.id}:tool:${index}`, tool.status === "running"); section.className = "tool-section run-activity";
+      const summary = document.createElement("summary"); summary.textContent = "工具活动 · 1"; section.append(summary);
+      const card = document.createElement("div"); card.className = `tool-card ${tool.status}`;
+      const name = document.createElement("strong"); name.textContent = tool.name === "get_backend_time" ? "读取后端时间" : tool.name;
+      const state = document.createElement("span"); state.textContent = tool.status === "running" ? "进行中" : tool.status === "failed" ? "失败" : "完成";
+      const row = document.createElement("div"); row.className = "tool-heading"; row.append(name, state); card.append(row);
+      if (tool.output) { const output = document.createElement("pre"); output.textContent = tool.output; card.append(output); }
+      section.append(card);
+      article.append(section);
+    }
+  }
+  if (!article.querySelector(".message-body, .run-activity") && run.status === "running") {
+    const pending = document.createElement("div"); pending.className = "message-body"; pending.textContent = "正在准备回答…"; article.append(pending);
+  }
+  article.append(runDetails(run));
+  return article;
+}
+
 function renderMessages() {
   const nearBottom = ui.messages.scrollHeight - ui.messages.scrollTop - ui.messages.clientHeight < 100;
+  const disclosureStates = new Map<string, boolean>();
+  for (const details of ui.messages.querySelectorAll<HTMLDetailsElement>("details[data-disclosure-key]")) {
+    const key = details.dataset.disclosureKey;
+    if (key !== undefined && details.dataset.userOpen !== undefined) disclosureStates.set(key, details.dataset.userOpen === "true");
+  }
   ui.messages.replaceChildren();
   ui.title.textContent = detail?.conversation.title ?? "新的灵感，从这里开始";
   if (!detail?.messages.length && !currentRun) {
@@ -190,12 +222,15 @@ function renderMessages() {
   const renderedRuns = new Set<string>();
   for (const item of detail?.messages ?? []) {
     const run = currentRun?.id === item.runId ? currentRun : detail?.runs.find(run => run.id === item.runId);
-    ui.messages.append(message(item.role, item.role === "assistant" && run ? run.text : item.text));
-    if (item.role === "assistant" && run) { ui.messages.append(runDetails(run)); renderedRuns.add(run.id); }
+    if (item.role === "assistant" && run) { ui.messages.append(assistantMessage(run)); renderedRuns.add(run.id); }
+    else if (item.role === "user") ui.messages.append(message("user", item.text));
   }
   if (currentRun && !renderedRuns.has(currentRun.id)) {
-    ui.messages.append(message("assistant", currentRun.text, currentRun.status === "running"));
-    ui.messages.append(runDetails(currentRun));
+    ui.messages.append(assistantMessage(currentRun));
+  }
+  for (const details of ui.messages.querySelectorAll<HTMLDetailsElement>("details[data-disclosure-key]")) {
+    const open = disclosureStates.get(details.dataset.disclosureKey ?? "");
+    if (open !== undefined) { details.open = open; details.dataset.userOpen = String(open); }
   }
   ui.runStatus.textContent = currentRun ? statusLabels[currentRun.status] : "";
   ui.runStatus.className = currentRun?.status === "running" ? "run-status active" : "run-status";
