@@ -13,6 +13,8 @@ export interface DesktopBridge {
   takeover(occupancyId: string): Promise<BridgeResult<ConnectResult>>;
   cancelConnect(): Promise<BridgeResult<void>>;
   close(): Promise<BridgeResult<void>>;
+  copyText(text: string): Promise<BridgeResult<void>>;
+  openExternal(url: string): Promise<BridgeResult<void>>;
   models(providerId: string): Promise<BridgeResult<{ id: string; name: string }[]>>;
   info(): Promise<BridgeResult<ServerInfo>>;
   developerSettings(): Promise<BridgeResult<DeveloperSettings>>;

@@ -24,6 +24,7 @@ async function fixture(t: TestContext) {
   type Handler = (event: { sender: unknown; senderFrame: { url: string } }, ...args: unknown[]) => Promise<unknown>;
   const handlers = new Map<string, Handler>();
   const events: { channel: string; value: unknown }[] = [];
+  const desktopActions = { opened: [] as string[], copied: [] as string[], failOpen: false, failCopy: false, copyGate: undefined as Promise<void> | undefined };
   const ready = Promise.withResolvers<TestWindow>();
   class TestWindow extends EventEmitter {
     readonly webContents = Object.assign(new EventEmitter(), {
@@ -50,6 +51,15 @@ async function fixture(t: TestContext) {
       decryptStringAsync: cipher.decrypt,
     },
     session: { fromPartition: () => ({}) },
+    shell: { openExternal: async (url: string) => {
+      if (desktopActions.failOpen) throw new Error("Browser unavailable");
+      desktopActions.opened.push(url);
+    } },
+    clipboard: { writeText: async (text: string) => {
+      await desktopActions.copyGate;
+      if (desktopActions.failCopy) throw new Error("Clipboard unavailable");
+      desktopActions.copied.push(text);
+    } },
   };
   const fetch: typeof globalThis.fetch = async (url, init) => {
     const parsed = new URL(String(url));
@@ -75,14 +85,56 @@ async function fixture(t: TestContext) {
     const action = handlers.get(`desktop:${name}`); assert.ok(action);
     return structuredClone(await action({ sender: window.webContents, senderFrame: { url: pathToFileURL(resolve(directory, "index.html")).href } }, ...args));
   };
+  const invokeOtherFrame = async (name: string, ...args: unknown[]) => {
+    const action = handlers.get(`desktop:${name}`); assert.ok(action);
+    return structuredClone(await action({ sender: window.webContents, senderFrame: { url: "https://example.com/" } }, ...args));
+  };
   const pauseEncryption = () => {
     const started = Promise.withResolvers<void>(); const gate = Promise.withResolvers<void>();
     paused = { started, gate }; gates.push(gate.resolve);
     return { started: started.promise, release: gate.resolve };
   };
   const settings = new ConnectionSettings(directory, cipher);
-  return { directory, invoke, pauseEncryption, settings, events, invalidPorts, advanceTime: (value: number) => { now += value; } };
+  return { directory, invoke, invokeOtherFrame, desktopActions, pauseEncryption, settings, events, invalidPorts, advanceTime: (value: number) => { now += value; } };
 }
+
+test("desktop links and copying validate input and caller, and report OS failures", async t => {
+  const api = await fixture(t);
+  for (const url of ["https://example.com/a?x=1&y=2", "http://localhost:4317/"]) {
+    assert.deepEqual(await api.invoke("openExternal", url), { ok: true, value: undefined });
+  }
+  assert.deepEqual(api.desktopActions.opened, ["https://example.com/a?x=1&y=2", "http://localhost:4317/"]);
+  for (const input of ["javascript:alert(1)", "data:text/html,test", "file:///etc/passwd", "mailto:a@example.com", "custom://action", "/relative", "//example.com", "https://user:password@example.com", "not a url", "https://example.com/" + "a".repeat(8192), null, {}]) {
+    assert.deepEqual((await api.invoke("openExternal", input) as { ok: boolean }).ok, false);
+  }
+  assert.equal(api.desktopActions.opened.length, 2);
+  assert.deepEqual(await api.invoke("copyText", "const 中文 = '<tag>';\n"), { ok: true, value: undefined });
+  assert.deepEqual(api.desktopActions.copied, ["const 中文 = '<tag>';\n"]);
+  assert.equal((await api.invoke("copyText", { text: "invalid" }) as { ok: boolean }).ok, false);
+  for (const [name, input] of [["openExternal", "https://example.com/"], ["copyText", "untrusted"]] as const) {
+    assert.deepEqual(await api.invokeOtherFrame(name, input), { ok: false, error: "不允许来自此窗口的请求。" });
+  }
+  assert.equal(api.desktopActions.opened.length, 2);
+  assert.equal(api.desktopActions.copied.length, 1);
+  api.desktopActions.failOpen = true; api.desktopActions.failCopy = true;
+  assert.deepEqual(await api.invoke("openExternal", "https://example.com/"), { ok: false, error: "无法打开链接，请稍后重试。" });
+  assert.equal((await api.invoke("copyText", "test") as { ok: boolean }).ok, false);
+});
+
+test("desktop copying waits for the asynchronous clipboard write before reporting success", async t => {
+  const api = await fixture(t);
+  const gate = Promise.withResolvers<void>();
+  t.after(() => gate.resolve());
+  api.desktopActions.copyGate = gate.promise;
+  let replied = false;
+  const copying = api.invoke("copyText", "pending code").then(result => { replied = true; return result; });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(replied, false);
+  assert.deepEqual(api.desktopActions.copied, []);
+  gate.resolve();
+  assert.deepEqual(await copying, { ok: true, value: undefined });
+  assert.deepEqual(api.desktopActions.copied, ["pending code"]);
+});
 
 test("invalidation during connection preparation preserves the last saved backend and removes temporary settings", async t => {
   const api = await fixture(t);

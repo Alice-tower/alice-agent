@@ -13,6 +13,25 @@ import { RunService } from "../../src/runs/index.ts";
 import { memoryModelConfiguration, configureChat } from "../backend/model-fixture.ts";
 import { createBackendServer } from "../../src/backend/index.ts";
 
+const exampleCode = `const 中文 = '<tag> & "value"';\nconsole.log('${"long-code-".repeat(22)}');\n`;
+const toolPreview = ["正在读取后端时间。", "", "| 宽内容 |\n| --- |\n| " + "preview-column-".repeat(40) + " |", "", "```typescript\n" + exampleCode + "```"].join("\n");
+const formattedAnswer = [
+  "后端时间已读取，今天剩余时间已计算。", "", "## 计算结果", "",
+  "中文段落第一行。\n第二行包含 **重点**、*说明*、~~旧值~~ 和 `inline()`。", "",
+  "1. 查询时间\n   - 计算剩余时间\n2. 汇总结果", "", "> 以工具返回为准。", "",
+  "| 项目 | 结果 |\n| :--- | ---: |\n| 当前时间 | 已确认 |\n| 宽内容 | " + "table-column-".repeat(40) + " |", "",
+  "```typescript\n" + exampleCode + "```", "",
+  "[**网页链接**](https://example.com/a?x=1&y=2) 和 [危险链接](javascript:alert%281%29)", "",
+  "![示例图片](https://example.com/picture.png)", "",
+  '[实体参数](https://example.com/?a=1&amp;b=2 "A &amp; B")', "",
+  "<https://example.com/literal?a=1&amp;b=2>", "",
+  "[实体协议](&#104;ttps://example.com/entity) 和 [实体危险](&#106;avascript:alert%281%29)", "",
+  "![A &amp; B](https://example.com/image.png?a=1&amp;b=2)", "",
+  "[![徽章](https://example.com/badge.png)](https://example.com/project)", "",
+  '<img src="https://example.com/remote.png" onerror="window.markdownExecuted=true">', "",
+  "<script>window.markdownExecuted=true</script>",
+].join("\n");
+
 // Explicit desktop test: launches a real Electron window against a real API and Pi loop.
 // The model is simulated so verification has no external costs or model randomness.
 test("Electron connects, chats through a Pi tool loop, cancels, and restores history", { timeout: 90_000 }, async t => {
@@ -40,6 +59,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
       const last = request.messages.at(-1);
       const slow = last?.role === "user" && typeof last.content === "string" && last.content.includes("慢");
       if (slow) {
+        yield { type: "text-delta", index: 0, text: "```typescript\n" };
         for (let index = 0; index < 200; index++) {
           await delay(30);
           if (options?.signal?.aborted) throw new ProviderError("cancelled", this.id, "Cancelled");
@@ -50,16 +70,16 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
       const lastUser = request.messages.findLastIndex(message => message.role === "user");
       const toolCount = request.messages.slice(lastUser + 1).filter(message => message.role === "tool").length;
       const final = toolCount >= 2;
-      const reasoning = toolCount === 0 ? "先查询后端时间。" : toolCount === 1 ? "已取得时间，再次确认。" : "根据结果计算剩余时间。";
+      const reasoning = toolCount === 0 ? "先**查询后端时间**。" : toolCount === 1 ? "已取得时间，再次确认。" : "根据结果计算剩余时间。";
       yield { type: "reasoning-delta", index: 0, text: reasoning };
       const content: CompletionResult["message"]["content"] = [{ type: "reasoning", text: reasoning }];
       if (final) {
         yield { type: "text-delta", index: 1, text: "后端时间已读取，" };
         if (!answerPaused) { answerPaused = true; answerStarted.resolve(); await answerGate.promise; }
-        yield { type: "text-delta", index: 1, text: "今天剩余时间已计算。" };
-        content.push({ type: "text", text: "后端时间已读取，今天剩余时间已计算。" });
+        yield { type: "text-delta", index: 1, text: formattedAnswer.slice("后端时间已读取，".length) };
+        content.push({ type: "text", text: formattedAnswer });
       } else {
-        if (toolCount === 0) content.push({ type: "text", text: "正在读取后端时间。" });
+        if (toolCount === 0) content.push({ type: "text", text: toolPreview });
         content.push({ type: "tool-call", id: `time-${calls}`, name: "get_backend_time", arguments: {} });
       }
       const result: CompletionResult = {
@@ -98,6 +118,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   let page = await application.firstWindow();
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));
+  let remoteRequests = 0;
+  page.on("request", request => { if (request.url().startsWith("https://example.com/")) remoteRequests++; });
   const connect = async () => {
     await page.getByTestId("access-token").fill(token);
     await page.getByTestId("connect").click();
@@ -132,11 +154,29 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.locator(".message.assistant .reasoning summary").first().click();
   await page.locator(".message.assistant .tool-section summary").first().click();
   await page.locator(".message.assistant .tool-section summary").first().click();
+  const preservedBody = await page.locator(".message-body.markdown-body").first().elementHandle();
+  assert.ok(preservedBody);
+  const readingState = await preservedBody.evaluate(body => {
+    body.querySelector("button")!.focus();
+    const table = body.querySelector(".markdown-table")!;
+    const code = body.querySelector("pre")!;
+    table.scrollLeft = 120; code.scrollLeft = 120;
+    document.getElementById("messages")!.scrollTop = 0;
+    return { table: table.scrollLeft, code: code.scrollLeft };
+  });
+  assert.deepEqual(readingState, { table: 120, code: 120 });
   toolGate.resolve();
   await answerStarted.promise;
   await page.getByTestId("run-status").filter({ hasText: "思考中" }).waitFor();
   assert.equal(await page.getByTestId("messages").getByText("后端时间已读取，", { exact: true }).count(), 0);
   assert.deepEqual(await contentOrder(), ["reasoning", "text", "tool", "reasoning", "tool"]);
+  assert.deepEqual(await preservedBody.evaluate(body => ({
+    connected: body.isConnected,
+    table: body.querySelector(".markdown-table")!.scrollLeft,
+    code: body.querySelector("pre")!.scrollLeft,
+    focused: document.activeElement === body.querySelector("button"),
+    top: document.getElementById("messages")!.scrollTop,
+  })), { connected: true, table: 120, code: 120, focused: true, top: 0 });
   const expectedOrder = ["reasoning", "text", "tool", "reasoning", "tool", "reasoning", "text"];
   assert.ok(await page.locator(".message.assistant .reasoning").first().evaluate(details => (details as HTMLDetailsElement).open));
   assert.ok(await page.locator(".message.assistant .tool-section").first().evaluate(details => (details as HTMLDetailsElement).open));
@@ -147,6 +187,71 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.ok(!await page.locator(".message.assistant .tool-section").first().evaluate(details => (details as HTMLDetailsElement).open));
   assert.match(await page.getByTestId("messages").innerText(), /后端时间已读取/);
   assert.match(await page.getByTestId("messages").innerText(), /工具活动/);
+  const markdownBody = () => page.locator(".message.assistant .message-body.markdown-body").last();
+  const verifyMarkdown = async () => {
+    const body = markdownBody();
+    assert.equal(await body.locator("h2").innerText(), "计算结果");
+    assert.equal(await body.locator("strong").first().innerText(), "重点");
+    assert.equal(await body.locator("em").innerText(), "说明");
+    assert.equal(await body.locator("del").innerText(), "旧值");
+    assert.equal(await body.locator("ol > li > ul > li").innerText(), "计算剩余时间");
+    assert.equal(await body.locator("blockquote").innerText(), "以工具返回为准。");
+    assert.equal(await body.locator("pre code").textContent(), exampleCode);
+    assert.equal(await body.locator(".markdown-code-toolbar span").innerText(), "typescript");
+    assert.equal(await body.locator("img,script,iframe,[onerror]").count(), 0);
+    assert.equal(await body.getByRole("link", { name: "危险链接" }).count(), 0);
+    assert.equal(await body.getByRole("link", { name: "图片：示例图片" }).getAttribute("href"), "https://example.com/picture.png");
+    assert.equal(await body.getByRole("link", { name: "实体参数" }).getAttribute("href"), "https://example.com/?a=1&b=2");
+    assert.equal(await body.getByRole("link", { name: "实体参数" }).getAttribute("title"), "A & B");
+    assert.equal(await body.locator('a[href^="https://example.com/literal"]').getAttribute("href"), "https://example.com/literal?a=1&amp;b=2");
+    assert.equal(await body.getByRole("link", { name: "实体协议" }).getAttribute("href"), "https://example.com/entity");
+    assert.equal(await body.getByRole("link", { name: "实体危险" }).count(), 0);
+    assert.equal(await body.getByRole("link", { name: "图片：A & B" }).getAttribute("href"), "https://example.com/image.png?a=1&b=2");
+    assert.equal(await body.getByRole("link", { name: "图片：徽章" }).getAttribute("href"), "https://example.com/project");
+    assert.equal(await body.locator('a[href="https://example.com/badge.png"]').count(), 0);
+    assert.ok(await body.locator("a").evaluateAll(links => links.every(link => !!link.textContent?.trim())));
+    assert.match(await body.innerText(), /<script>window.markdownExecuted=true<\/script>/);
+    assert.equal(await page.evaluate(() => (window as unknown as Record<string, unknown>).markdownExecuted), undefined);
+    assert.ok(await body.locator(".markdown-table").evaluate(table => table.scrollWidth > table.clientWidth));
+    assert.ok(await body.locator("pre").evaluate(pre => pre.scrollWidth > pre.clientWidth));
+    assert.ok(await page.getByTestId("messages").evaluate(messages => messages.scrollWidth <= messages.clientWidth));
+  };
+  await verifyMarkdown();
+  assert.equal(await page.locator(".reasoning strong").first().innerText(), "查询后端时间");
+  assert.equal(await page.locator(".message.user .markdown-body").count(), 0);
+  // Exercise real clipboard IPC without reading or modifying the user's OS clipboard.
+  await application.evaluate(({ clipboard }) => {
+    const state = { text: "", fail: true };
+    Object.assign(globalThis, { markdownClipboard: state });
+    clipboard.writeText = async text => {
+      if (state.fail) throw new Error("Clipboard unavailable");
+      state.text = text;
+    };
+  });
+  await markdownBody().getByRole("button", { name: "复制代码" }).click();
+  await markdownBody().getByRole("button", { name: "复制失败，点击重试" }).waitFor();
+  await application.evaluate(() => { (globalThis as unknown as { markdownClipboard: { fail: boolean } }).markdownClipboard.fail = false; });
+  await markdownBody().getByRole("button", { name: "复制失败，点击重试" }).click();
+  await markdownBody().getByRole("button", { name: "已复制", exact: true }).waitFor();
+  assert.equal(await application.evaluate(() => (globalThis as unknown as { markdownClipboard: { text: string } }).markdownClipboard.text), exampleCode);
+  // Replace the OS browser action, while keeping the real renderer/preload/main validation.
+  await application.evaluate(({ shell }) => { shell.openExternal = async () => { throw new Error("Browser unavailable"); }; });
+  await markdownBody().getByRole("link", { name: "网页链接" }).click();
+  await markdownBody().getByRole("status").filter({ hasText: "无法打开链接，请稍后重试。" }).waitFor();
+  await application.evaluate(({ shell }) => {
+    Object.assign(globalThis, { markdownOpenedUrls: [] as string[] });
+    shell.openExternal = async url => {
+      (globalThis as unknown as { markdownOpenedUrls: string[] }).markdownOpenedUrls.push(url);
+    };
+  });
+  await markdownBody().getByRole("link", { name: "网页链接" }).click();
+  await markdownBody().getByRole("status").waitFor({ state: "hidden" });
+  await markdownBody().getByRole("link", { name: "图片：徽章" }).click();
+  await markdownBody().getByRole("link", { name: "实体参数" }).click();
+  assert.deepEqual(await application.evaluate(() => (globalThis as unknown as { markdownOpenedUrls: string[] }).markdownOpenedUrls), ["https://example.com/a?x=1&y=2", "https://example.com/project", "https://example.com/?a=1&b=2"]);
+  assert.equal(await page.evaluate(async () => (await window.alice.openExternal("file:///etc/passwd")).ok), false);
+  assert.ok(page.url().startsWith("file:"));
+  assert.equal(remoteRequests, 0);
   // Settings are separate from first-run setup; navigating and dismissing drafts
   // must preserve the current conversation and the saved backend connection.
   await page.getByTestId("open-settings").click();
@@ -210,6 +315,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.equal(await page.evaluate(() => localStorage.getItem("temporary-probe")), null);
   await page.getByTestId("messages").getByText("后端时间已读取，今天剩余时间已计算。", { exact: true }).waitFor();
   assert.deepEqual(await contentOrder(), expectedOrder);
+  await verifyMarkdown();
   await page.getByTestId("message-input").fill("请慢慢回答");
   await page.getByTestId("send").click();
   await page.getByTestId("cancel").waitFor({ state: "visible" });
@@ -221,6 +327,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.deepEqual(await contentOrder(), ["text"]);
   assert.match(await page.locator(".message.assistant").last().innerText(), /以下内容未完成/);
   assert.match(await page.locator(".message.assistant").last().innerText(), /正在回答…/);
+  assert.match(await page.locator(".message.assistant").last().locator("pre code").innerText(), /正在回答…/);
+  assert.ok(await page.locator(".message.assistant").last().getByRole("button", { name: "复制代码" }).isVisible());
   await page.getByTestId("message-input").fill("再次读取时间");
   assert.ok(await page.getByTestId("send").isEnabled());
   const detail = service.conversation(service.listConversations()[0]!.id);

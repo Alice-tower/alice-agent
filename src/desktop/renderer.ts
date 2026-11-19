@@ -2,6 +2,7 @@ import type { DesktopBridge, BridgeResult, ConnectResult } from "./bridge.ts";
 import type { DeveloperSettings, Conversation, ConversationDetail, RunSnapshot, ServerInfo } from "../api/contracts.ts";
 import { ModelSettings } from "./model-settings.ts";
 import { modelParameterSummary } from "./model-parameters.ts";
+import { renderMarkdown } from "./markdown.ts";
 
 declare global { interface Window { alice: DesktopBridge } }
 
@@ -174,43 +175,80 @@ function runDetails(run: RunSnapshot) {
   return container;
 }
 
+const contentSignatures = new WeakMap<HTMLElement, string>();
+
+function reuseChild(parent: HTMLElement, key: string, signature: string, create: () => HTMLElement): HTMLElement {
+  const previous = Array.from(parent.children).find((child): child is HTMLElement => child instanceof HTMLElement && child.dataset.renderKey === key);
+  if (previous && contentSignatures.get(previous) === signature) return previous;
+  const child = create();
+  child.dataset.renderKey = key;
+  contentSignatures.set(child, signature);
+  return child;
+}
+
+/** Keep unchanged nodes attached so selection, focus and nested scroll positions survive updates. */
+function reconcileChildren(parent: HTMLElement, children: HTMLElement[]) {
+  const retained = new Set<Element>(children);
+  for (const child of Array.from(parent.children)) if (!retained.has(child)) child.remove();
+  let next = parent.firstElementChild;
+  for (const child of children) {
+    if (child === next) next = next.nextElementSibling;
+    else parent.insertBefore(child, next);
+  }
+}
+
 function assistantMessage(run: RunSnapshot) {
-  const article = message("assistant", "");
-  article.querySelector(".message-body")?.remove();
+  const article = reuseChild(ui.messages, `assistant:${run.id}`, run.id, () => {
+    const article = message("assistant", "");
+    article.querySelector(".message-body")?.remove();
+    return article;
+  });
+  const children = Array.from(article.querySelectorAll<HTMLElement>(":scope > .message-label"));
   let toolIndex = 0;
   for (const part of run.content) {
     if (part.type === "text") {
       if (!part.text) continue;
-      const body = document.createElement("div"); body.className = "message-body"; body.textContent = part.text;
-      if (part.incomplete) {
-        body.dataset.incomplete = "true";
-        const label = document.createElement("div"); label.className = "run-notice"; label.textContent = "以下内容未完成";
-        body.prepend(label);
-      }
-      article.append(body);
+      children.push(reuseChild(article, `text:${part.turn}:${part.index}`, JSON.stringify(part), () => {
+        const body = renderMarkdown(part.text, window.alice); body.classList.add("message-body");
+        if (part.incomplete) {
+          body.dataset.incomplete = "true";
+          const label = document.createElement("div"); label.className = "run-notice"; label.textContent = "以下内容未完成";
+          body.prepend(label);
+        }
+        return body;
+      }));
     } else if (part.type === "reasoning") {
       if (!part.text) continue;
-      const thinking = disclosure(`${run.id}:reasoning:${part.turn}:${part.index}`); thinking.className = "reasoning run-activity";
-      const summary = document.createElement("summary"); summary.textContent = part.incomplete ? "思考过程（未完成）" : "思考过程";
-      const body = document.createElement("div"); body.textContent = part.text;
-      thinking.append(summary, body); article.append(thinking);
+      children.push(reuseChild(article, `reasoning:${part.turn}:${part.index}`, JSON.stringify(part), () => {
+        const thinking = disclosure(`${run.id}:reasoning:${part.turn}:${part.index}`); thinking.className = "reasoning run-activity";
+        const summary = document.createElement("summary"); summary.textContent = part.incomplete ? "思考过程（未完成）" : "思考过程";
+        thinking.append(summary, renderMarkdown(part.text, window.alice));
+        return thinking;
+      }));
     } else {
       const tool = part;
-      const section = disclosure(`${run.id}:tool:${toolIndex++}`, tool.status === "running"); section.className = "tool-section run-activity";
-      const summary = document.createElement("summary"); summary.textContent = "工具活动 · 1"; section.append(summary);
-      const card = document.createElement("div"); card.className = `tool-card ${tool.status}`;
-      const name = document.createElement("strong"); name.textContent = toolName(tool.name);
-      const state = document.createElement("span"); state.textContent = tool.status === "running" ? "进行中" : tool.status === "failed" ? "失败" : "完成";
-      const row = document.createElement("div"); row.className = "tool-heading"; row.append(name, state); card.append(row);
-      if (tool.output) { const output = document.createElement("pre"); output.textContent = tool.output; card.append(output); }
-      section.append(card);
-      article.append(section);
+      const key = `tool:${toolIndex++}`;
+      children.push(reuseChild(article, key, JSON.stringify(tool), () => {
+        const section = disclosure(`${run.id}:${key}`, tool.status === "running"); section.className = "tool-section run-activity";
+        const summary = document.createElement("summary"); summary.textContent = "工具活动 · 1"; section.append(summary);
+        const card = document.createElement("div"); card.className = `tool-card ${tool.status}`;
+        const name = document.createElement("strong"); name.textContent = toolName(tool.name);
+        const state = document.createElement("span"); state.textContent = tool.status === "running" ? "进行中" : tool.status === "failed" ? "失败" : "完成";
+        const row = document.createElement("div"); row.className = "tool-heading"; row.append(name, state); card.append(row);
+        if (tool.output) { const output = document.createElement("pre"); output.textContent = tool.output; card.append(output); }
+        section.append(card);
+        return section;
+      }));
     }
   }
   if (run.status === "running") {
-    const pending = document.createElement("div"); pending.className = "run-progress"; pending.textContent = runStatus(run); article.append(pending);
+    children.push(reuseChild(article, "progress", runStatus(run), () => {
+      const pending = document.createElement("div"); pending.className = "run-progress"; pending.textContent = runStatus(run); return pending;
+    }));
   }
-  article.append(runDetails(run));
+  const notice = run.status === "running" || run.status === "completed" ? undefined : [run.status, run.error];
+  children.push(reuseChild(article, "details", JSON.stringify([run.policy, notice]), () => runDetails(run)));
+  reconcileChildren(article, children);
   return article;
 }
 
@@ -221,7 +259,7 @@ function renderMessages() {
     const key = details.dataset.disclosureKey;
     if (key !== undefined && details.dataset.userOpen !== undefined) disclosureStates.set(key, details.dataset.userOpen === "true");
   }
-  ui.messages.replaceChildren();
+  const children: HTMLElement[] = [];
   ui.title.textContent = detail?.conversation.title ?? "新的灵感，从这里开始";
   if (!detail?.messages.length && !currentRun) {
     const welcome = document.createElement("div"); welcome.className = "welcome";
@@ -231,24 +269,25 @@ function renderMessages() {
     const example = document.createElement("button"); example.className = "example"; example.textContent = "读取后端当前时间，计算今天还剩多久";
     example.disabled = !connected;
     example.addEventListener("click", () => { ui.input.value = example.textContent ?? ""; ui.input.focus(); updateControls(); });
-    welcome.append(symbol, heading, body, example); ui.messages.append(welcome);
+    welcome.append(symbol, heading, body, example); children.push(welcome);
   }
   const renderedRuns = new Set<string>();
   for (const item of detail?.messages ?? []) {
     const run = currentRun?.id === item.runId ? currentRun : detail?.runs.find(run => run.id === item.runId);
-    if (item.role === "assistant" && run) { ui.messages.append(assistantMessage(run)); renderedRuns.add(run.id); }
-    else if (item.role === "user") ui.messages.append(message("user", item.text));
+    if (item.role === "assistant" && run) { children.push(assistantMessage(run)); renderedRuns.add(run.id); }
+    else if (item.role === "user") children.push(reuseChild(ui.messages, `user:${item.id}`, item.text, () => message("user", item.text)));
   }
   if (currentRun && !renderedRuns.has(currentRun.id)) {
-    ui.messages.append(assistantMessage(currentRun));
+    children.push(assistantMessage(currentRun));
   }
+  reconcileChildren(ui.messages, children);
   for (const details of ui.messages.querySelectorAll<HTMLDetailsElement>("details[data-disclosure-key]")) {
     const open = disclosureStates.get(details.dataset.disclosureKey ?? "");
     if (open !== undefined) { details.open = open; details.dataset.userOpen = String(open); }
   }
   ui.runStatus.textContent = currentRun ? runStatus(currentRun) : "";
   ui.runStatus.className = currentRun?.status === "running" ? "run-status active" : "run-status";
-  if (nearBottom || currentRun?.status === "running") ui.messages.scrollTop = ui.messages.scrollHeight;
+  if (nearBottom) ui.messages.scrollTop = ui.messages.scrollHeight;
   updateControls();
 }
 

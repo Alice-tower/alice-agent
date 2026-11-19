@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, safeStorage, session } from "electron";
+import { app, BrowserWindow, clipboard, ipcMain, safeStorage, session, shell } from "electron";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
@@ -6,6 +6,7 @@ import { BackendClient, ClientError, validateConnection } from "./backend-client
 import type { BridgeResult, ConnectionInput, ConnectionState, ConnectResult } from "./bridge.ts";
 import { DeveloperSettingsSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
 import { ConnectionSettings, type PreparedConnectionSettings } from "./settings.ts";
+import { externalUrl } from "./external-url.ts";
 
 let window: BrowserWindow | undefined;
 let client: BackendClient | undefined;
@@ -164,6 +165,13 @@ handle("takeover", id => {
 });
 handle("cancelConnect", async () => { connectionGeneration++; await cancelPending(); });
 handle("close", () => { app.quit(); });
+handle("copyText", async input => { await clipboard.writeText(z.string().parse(input)); });
+handle("openExternal", async input => {
+  const url = externalUrl(z.string().max(8192).parse(input));
+  if (!url) throw new ClientError("仅支持打开 HTTP 或 HTTPS 网页链接。");
+  try { await shell.openExternal(url); }
+  catch { throw new ClientError("无法打开链接，请稍后重试。"); }
+});
 handle("models", input => requireClient().models(idSchema.parse(input)));
 handle("info", () => requireClient().info());
 handle("developerSettings", () => requireClient().developerSettings());
