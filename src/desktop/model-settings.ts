@@ -2,6 +2,8 @@ import { DeepSeekModelParametersSchema, ProviderInputSchema, ProviderTestInputSc
 import type { BridgeResult, DesktopBridge } from "./bridge.ts";
 import { modelParameterSummary } from "./model-parameters.ts";
 
+const usageNames: Record<ModelUsage, string> = { default: "主策略", chat: "普通会话", title: "标题生成" };
+
 function element<T extends HTMLElement>(id: string): T {
   const found = document.getElementById(id);
   if (!found) throw new Error(`Missing model settings element: ${id}`);
@@ -365,7 +367,7 @@ export class ModelSettings {
       const card = document.createElement("article"); card.className = "provider-item";
       const content = document.createElement("div"); const heading = document.createElement("h3"); heading.textContent = policy.name;
       const model = document.createElement("p"); model.textContent = `${this.#state.providers.find(provider => provider.id === policy.providerId)?.name ?? ""} · ${policy.model}`;
-      const uses = this.#state.usages.filter(usage => usage.primaryPolicyId === policy.id).map(usage => usage.usage === "default" ? "主策略" : usage.usage === "chat" ? "对话" : "标题生成");
+      const uses = this.#state.usages.filter(usage => usage.primaryPolicyId === policy.id).map(usage => usageNames[usage.usage]);
       const meta = document.createElement("small"); meta.textContent = uses.length ? `用于：${uses.join("、")}` : "尚未分配给功能";
       const params = document.createElement("p"); params.textContent = modelParameterSummary(policy.parameters);
       content.append(heading, model, params, meta);
@@ -388,7 +390,7 @@ export class ModelSettings {
       const form = document.createElement("form"); form.className = `settings-card provider-form usage-card${isMain ? " usage-main" : ""}`;
       const header = document.createElement("div"); header.className = "usage-header";
       const title = document.createElement("div"); title.className = "usage-title";
-      const heading = document.createElement("h3"); heading.textContent = isMain ? "主策略" : usage === "chat" ? "对话" : "标题生成"; title.append(heading);
+      const heading = document.createElement("h3"); heading.textContent = usageNames[usage]; title.append(heading);
       if (usage === "title") {
         const pending = document.createElement("span"); pending.className = "usage-pending"; pending.textContent = "功能待接入";
         pending.title = "可以提前保存策略，当前仍使用消息摘要作为会话标题。"; title.append(pending);
@@ -423,7 +425,7 @@ export class ModelSettings {
       fallback.append(fallbackHeading, disabled); selectors.append(primary, fallback);
       form.append(header, selectors);
       if (isMain) {
-        const hint = document.createElement("p"); hint.className = "field-hint"; hint.textContent = "所有未单独指定策略的功能使用此策略。"; form.append(hint);
+        const hint = document.createElement("p"); hint.className = "field-hint"; hint.textContent = "常驻对话和未单独指定策略的功能使用主策略。"; form.append(hint);
       }
       form.addEventListener("submit", event => {
         event.preventDefault(); void this.#perform(async current => {

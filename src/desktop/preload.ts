@@ -1,6 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { DesktopBridge, ConnectionState } from "./bridge.ts";
-import type { RunSnapshot } from "../api/contracts.ts";
+import type { DesktopBridge, ConnectionState, RunUpdate } from "./bridge.ts";
 
 const bridge: DesktopBridge = {
   settings: () => ipcRenderer.invoke("desktop:settings"),
@@ -27,10 +26,12 @@ const bridge: DesktopBridge = {
   createConversation: () => ipcRenderer.invoke("desktop:createConversation"),
   conversation: id => ipcRenderer.invoke("desktop:conversation", id),
   submit: (id, message) => ipcRenderer.invoke("desktop:submit", id, message),
-  cancel: id => ipcRenderer.invoke("desktop:cancel", id),
-  watch: id => ipcRenderer.invoke("desktop:watch", id),
+  persistentChat: () => ipcRenderer.invoke("desktop:persistentChat"),
+  submitPersistentChat: message => ipcRenderer.invoke("desktop:submitPersistentChat", message),
+  cancel: target => ipcRenderer.invoke("desktop:cancel", target),
+  watch: target => ipcRenderer.invoke("desktop:watch", target),
   onRun: handler => {
-    const listener = (_event: Electron.IpcRendererEvent, run: RunSnapshot) => handler(run);
+    const listener = (_event: Electron.IpcRendererEvent, update: RunUpdate) => handler(update);
     ipcRenderer.on("desktop:run", listener);
     return () => ipcRenderer.removeListener("desktop:run", listener);
   },

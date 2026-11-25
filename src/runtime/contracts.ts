@@ -29,18 +29,26 @@ export interface RuntimeServices {
 
 export interface RuntimeResult {
   status: "completed" | "failed" | "cancelled" | "limited";
-  /** Full continuation history, including tool results; never contains partial tool arguments. */
+  /** The supplied input followed by new continuation messages, including tool results and no partial tool arguments. */
   messages: ProviderMessage[];
   turns: number;
   error?: { code: string; message: string };
+}
+
+export interface ToolInvocation {
+  turn: number;
+  toolCallId: string;
+  name: string;
 }
 
 export type RuntimeEvent =
   | { type: "message-start"; turn: number; createdAt: number }
   | { type: "text-delta" | "reasoning-delta"; text: string; index: number; turn: number }
   | { type: "assistant-message"; message: AssistantMessage; turn: number; incomplete?: true }
-  | { type: "tool-start"; toolCallId: string; name: string; arguments: JsonObject }
-  | { type: "tool-end"; toolCallId: string; name: string; content: string; isError: boolean }
+  | (ToolInvocation & { type: "tool-register"; signal: AbortSignal; acknowledge(registeredAt?: number): void })
+  | (ToolInvocation & { type: "tool-start"; arguments: JsonObject; startedAt?: number; registeredAt?: number; skipped?: true })
+  | (ToolInvocation & { type: "tool-end"; content: string; isError: boolean })
+  | (ToolInvocation & { type: "tool-skipped"; arguments: JsonObject; registeredAt: number; finishedAt: number })
   | { type: "done"; result: RuntimeResult };
 
 export interface AgentRuntime {

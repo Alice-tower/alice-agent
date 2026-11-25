@@ -6,8 +6,10 @@
 | --- | --- | --- |
 | `backend` | 连接认证、单客户端会话、网络请求与任务状态长轮询、应用组装 | 接驳 `api` 契约、`runs` 业务和三层模型配置，向桌面提供服务 |
 | `api` | 定义前后端公共数据契约 | 后端和桌面共同使用，避免泄漏内部对象或供应商 SDK 类型 |
-| `runs` | 基础会话与任务编排、重复请求处理、取消和状态管理 | 调用运行时执行工作，通过 ChatStore 保存状态与历史 |
-| `storage` | 保存模型与开发者配置、会话、消息、执行状态和续接历史 | 实现业务所需的持久化接口，隔离文件、SQLite 等存储细节 |
+| `runs` | 普通会话与任务编排、请求去重和历史续接 | 通过 `ChatStore` 读写普通会话，使用 `run-execution` 跟踪任务 |
+| `persistent-chat` | 常驻对话的手动发送、请求去重、历史读取和上下文组装 | 通过 `PersistentChatStore` 读写常驻记录，使用 `run-execution` 跟踪任务 |
+| `run-execution` | 运行事件的持久化与公开快照、取消和任务订阅 | 连接两种对话的任务与同一个运行时契约 |
+| `storage` | 保存模型与开发者配置、两种对话的历史和执行状态 | 两种对话共用流水与状态操作，通过各自的存储接口访问同一个 SQLite 数据库 |
 | `secrets` | 统一读写本地凭据 | 由应用入口向配置管理与 Provider 注入受限凭据接口，业务模块不自行搜索密钥文件 |
 
 ## 核心类与入口
@@ -18,26 +20,31 @@
 | `backend` / `ClientSessions` | 管理内存中的独占会话、后端超时配置、心跳过期、接管与等待请求失效；见 [client-sessions.ts](../../src/backend/client-sessions.ts) |
 | `backend` / 应用启动入口 | 读取配置与凭据，组装模型、运行时、工具、存储和服务；见 [main.ts](../../src/backend/main.ts) |
 | `api` / 公共 Schema 与类型 | 定义并校验前后端交换的服务、模型与开发者配置、客户端会话、消息和执行数据；见 [contracts.ts](../../src/api/contracts.ts) |
-| `runs` / `RunService` | 会话与任务的业务入口，协调去重、运行、取消、事件与持久化；见 [runs/index.ts](../../src/runs/index.ts) |
-| `storage` / `ChatStore` | 编排层使用的持久化契约，隔离具体数据库；见 [contracts.ts](../../src/storage/contracts.ts) |
-| `storage` / `SqliteChatStore` | 基于 SQLite 实现 `ChatStore`，保存会话、执行和模型续接历史；见 [sqlite.ts](../../src/storage/sqlite.ts) |
+| `runs` / `RunService` | 普通会话与任务的业务入口；见 [runs/index.ts](../../src/runs/index.ts) |
+| `persistent-chat` / `PersistentChatService` | 常驻对话与任务的业务入口；见 [persistent-chat/index.ts](../../src/persistent-chat/index.ts) |
+| `run-execution` / `RunExecution` | 跟踪各自的活动任务，把运行事件转换为公开快照并支持取消与等待更新；见 [run-execution/index.ts](../../src/run-execution/index.ts) |
+| `storage` / `openSqliteStorage` | 初始化并持有单个 SQLite 连接，提供两种对话的存储接口。见 [database.ts](../../src/storage/database.ts) |
+| `storage` / `ChatStore`、`PersistentChatStore` | 各自的业务存储契约。见 [contracts.ts](../../src/storage/contracts.ts) |
+| `storage` / `SqliteChatEvents` | 两种对话共用的流水、任务状态操作和还原逻辑。见 [chat-events.ts](../../src/storage/chat-events.ts) |
 | `storage` / `FileModelConfigurationStore` | 原子保存供应商、策略和功能使用配置及密钥引用，不保存密钥值；见 [model-configuration.ts](../../src/storage/model-configuration.ts) |
 | `storage` / `FileDeveloperSettingsStore` | 校验、读取与原子保存后端开发者选项；见 [developer-settings.ts](../../src/storage/developer-settings.ts) |
 | `secrets` / `LocalSecretStore` | 统一访问本地凭据目录，读写模型密钥并按需创建后端访问令牌；见 [secrets/index.ts](../../src/secrets/index.ts) |
 
+SQLite 表结构、字段含义和关联规则见 [数据库结构](backend/database.md)。
+
 ## 关键边界
 
-- 对话提交只包含请求标识和消息，后端优先使用为对话功能单独指定的策略，否则继承主策略；连接信息返回同一规则下的有效对话策略。每次任务固定连接和策略快照，保存策略名称、供应商、模型和实际参数；配置改变不影响已开始任务，重复请求仍返回原任务。
-- 客户端断开连接不会取消后端任务，重新连接可读取已保存状态。当前同一会话串行执行，不隐式排队。
-- 对话按消息体创建时间排序，状态变化时间与消息创建时间分开。消息表保存用户正文与双方消息的位置，助手正文、思考和工具状态由任务的有序内容块提供。每条完整模型消息独立发布，工具开始与结束独立更新状态，结果在原调用位置一次提供。
+- 对话提交包含请求标识和消息。普通会话使用对话功能的有效策略，常驻对话直接使用主策略。连接信息提供两者的策略引用。每次任务固定连接和策略快照，保存策略名称、供应商、模型和实际参数；配置改变不影响已开始任务，重复请求仍返回原任务。
+- 客户端断开连接不会取消后端任务，重新连接可读取已保存状态。每个普通会话和常驻对话各自串行执行，忙时拒绝新的提交。
+- `session_chat_events` 和 `persistent_chat_events` 分别保存普通会话和常驻对话的用户输入、助手正文、思考、工具调用和结果。触发行 ID 串起整次任务，工具结果引用调用行，模型轮次用于重组同一条助手消息。普通会话按 `session_id` 隔离记录、关联和请求去重。两种对话都按完整模型消息发布正文和思考，工具结果在原调用位置显示。
 - 生成中的文字仅保存在后端任务记录中，不进入公开内容，也不触发公开版本变化。提交响应、任务查询、重复提交、取消响应和会话读取均不返回生成中的文字；异常结束时在原位置发布带未完成标记的残留片段，保留其与工具记录的先后顺序，先前完成的步骤不受影响。后端重启时同样保留并标记残留内容。
-- 当前接口为 `/api/v2`，前后端需同步更新；会话数据库结构不变，无需清理已有数据。前后端仅交换完整 JSON；任务查询可等待下一次公开状态变化，最长等待 10 秒后返回当前快照。断开等待会清理监听但不取消任务，连接失效会终止旧请求。客户端按公开版本过滤未变化或过时快照；无需维护文字事件流。
-- 显示消息与模型续接历史分开保存，失败或中断的半截工具过程不进入后续推理。
-- 后端重启保留历史并标记未完成任务中断，当前不自动恢复或重放工具。一个数据库只允许一个后端实例持有。
+- 当前接口为 `/api/v3`，前后端使用同一协议版本。版本校验和失效处理见 [单客户端连接](backend/client-sessions.md)。任务 ID 是流水行号的十进制字符串，使用各自对话类型的路径查询和取消。两种对话均交换完整 JSON，任务查询最长等待 10 秒后返回当前快照。等待连接断开会清理监听，任务继续在后端运行。客户端按对话类型跟踪任务，并按公开版本过滤未变化或过时快照。
+- 两种对话的展示和模型续接均从流水重组。续接取成功任务的用户输入、完整的助手内容和工具结果，保留模型协议所需的来源和签名。上下文随成功历史增长，受模型上下文窗口限制。任务编排按顺序保存模型提议、提交执行登记并向运行时确认，再记录观察到的工具开始和结果。
+- `session_chat_state` 每个普通会话一行，另存标题及列表排序时间。`persistent_chat_state` 全库一行。状态表记录空闲、执行中或正在停止。任务结束时在同一事务写入最终结果并清空活动任务，实时终态与历史回看使用同一份流水结果。后端重启时据此将遗留任务标记为中断。一个数据库只允许一个后端实例持有。工具结果的收尾规则见 [数据库结构](backend/database.md)。
 - 当前为单用户服务，按 [客户端使用范围](../architecture.md#客户端使用范围) 强制只允许一个客户端在线；访问令牌授予对该后端实例的访问权限。默认在本机开发，跨设备连接需要相应的网络与传输配置。
 - 三层模型配置接口复用后端认证与边界校验；配置与密钥通过后端保存，服务重启后恢复，行为见 [Provider 文档](provider.md)。新密钥先写入独立凭据文件，元数据成功提交后再启用连接；替换或删除后的旧密钥文件会清理，清理失败仅记录不含凭据的告警。
 - 运行数据放在 `data/`，实际凭据集中在被 Git 忽略的 `secrets/`，模型密钥不发送到桌面或模型上下文。
 
 连接凭证、心跳和接管的生命周期见 [单客户端连接](backend/client-sessions.md)。
 
-运行和连接方式见 [项目说明](../../README.md#开发命令)，环境配置见 [配置示例](../../.env.example)。网络契约见 [src/api/contracts.ts](../../src/api/contracts.ts)；各模块源码入口为 [backend](../../src/backend/index.ts)、[runs](../../src/runs/index.ts)、[storage](../../src/storage/index.ts)、[secrets](../../src/secrets/index.ts)。接口路径、字段、状态时间与存储机制直接查阅对应源码，验证见 [后端测试](../../test/backend)。
+运行和连接方式见 [项目说明](../../README.md#开发命令)，环境配置见 [配置示例](../../.env.example)。网络契约见 [src/api/contracts.ts](../../src/api/contracts.ts)，接口和存储行为的验证见 [后端测试](../../test/backend)。

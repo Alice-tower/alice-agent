@@ -141,3 +141,14 @@
 .composer-caption{font-size:11px;color:#9aa68e}
 
 .run-progress{font-size:12px;color:#809075;margin-top:10px}
+.tool-warning{display:block;color:#765331;font-size:12px;margin:3px 0 0 14px}
+.tool-card.unknown{background:#faf5ec;border-color:#e8d8c0}
+.tool-metadata{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 12px;margin:6px 0 0;font-size:11px;color:#685740}
+.tool-metadata dd,.tool-metadata pre{margin:0;color:inherit}
+
+.persistent-chat {
+  margin: 12px 0 0;
+  font-weight: 600;
+  background: #e8ece3;
+}
+.persistent-chat + .section-label { margin-top: 19px; }

@@ -4,9 +4,11 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { ClientSessions, ClientSessionError, type DeveloperSettingsStore } from "../../src/backend/client-sessions.ts";
-import { FileDeveloperSettingsStore, SqliteChatStore } from "../../src/storage/index.ts";
+import { FileDeveloperSettingsStore, openSqliteStorage } from "../../src/storage/index.ts";
 import { createBackendServer } from "../../src/backend/index.ts";
 import { RunService } from "../../src/runs/index.ts";
+import { PersistentChatService } from "../../src/persistent-chat/index.ts";
+import type { AgentRuntime } from "../../src/runtime/index.ts";
 import { ProviderRegistry } from "../../src/provider/index.ts";
 import { BackendClient } from "../../src/desktop/backend-client.ts";
 import { CLIENT_SESSION_HEADER } from "../../src/api/contracts.ts";
@@ -19,16 +21,18 @@ async function fixture(t: TestContext) {
   const path = resolve(directory, "developer-settings.json"); let now = 0;
   const sessions = new ClientSessions(() => now, new FileDeveloperSettingsStore(path)); await sessions.initialize();
   const { models } = await memoryModelConfiguration(new ProviderRegistry());
-  const store = new SqliteChatStore(":memory:");
-  const service = new RunService({ store, models, tools: [], runtime: { async *run() { yield { type: "done", result: { status: "completed", messages: [], turns: 0 } }; } } });
-  const server = createBackendServer({ token, sessions, service, models, toolNames: [] });
+  const storage = openSqliteStorage(":memory:");
+  const runtime: AgentRuntime = { async *run() { yield { type: "done", result: { status: "completed", messages: [], turns: 0 } }; } };
+  const service = new RunService({ store: storage.chat, models, tools: [], runtime });
+  const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, tools: [], runtime });
+  const server = createBackendServer({ token, sessions, service, persistentChat, models, toolNames: [] });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
   const baseUrl = `http://127.0.0.1:${address.port}`;
   const client = new BackendClient({ baseUrl, token }); const connected = await client.connect();
   assert.equal(connected.status, "connected"); if (connected.status !== "connected") throw new Error("Expected connection");
-  t.after(async () => { await client.close(); await service.stop(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); store.close(); });
-  const request = (method: string, body?: unknown, credential: string | undefined = connected.credential, key = token) => fetch(`${baseUrl}/api/v2/developer-settings`, {
+  t.after(async () => { await client.close(); await Promise.all([service.stop(), persistentChat.stop()]); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); storage.close(); });
+  const request = (method: string, body?: unknown, credential: string | undefined = connected.credential, key = token) => fetch(`${baseUrl}/api/v3/developer-settings`, {
     method, headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json", ...(credential ? { [CLIENT_SESSION_HEADER]: credential } : {}) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });

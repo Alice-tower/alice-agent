@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { BackendClient, ClientError, validateConnection } from "./backend-client.ts";
-import type { BridgeResult, ConnectionInput, ConnectionState, ConnectResult } from "./bridge.ts";
+import { RunReferenceSchema, type BridgeResult, type ConnectionInput, type ConnectionState, type ConnectResult, type RunReference, type RunUpdate } from "./bridge.ts";
 import { DeveloperSettingsSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
 import { ConnectionSettings, type PreparedConnectionSettings } from "./settings.ts";
 import { externalUrl } from "./external-url.ts";
@@ -71,7 +71,7 @@ function handle<T>(name: string, action: (...args: unknown[]) => T | Promise<T>)
   });
 }
 
-async function watch(id: string) {
+async function watch(target: RunReference) {
   stopWatching();
   const active = new AbortController();
   watcher = active;
@@ -79,10 +79,11 @@ async function watch(id: string) {
   let attempt = 0;
   while (!active.signal.aborted && client === current) {
     try {
-      await current.follow(id, active.signal, run => {
+      await current.follow(target, active.signal, run => {
         if (active.signal.aborted || client !== current) return;
         state({ state: "connected" });
-        window?.webContents.send("desktop:run", run);
+        const update: RunUpdate = { scope: target.scope, run };
+        window?.webContents.send("desktop:run", update);
       });
       return;
     } catch (error) {
@@ -188,11 +189,14 @@ handle("conversations", () => requireClient().conversations());
 handle("createConversation", () => requireClient().createConversation());
 handle("conversation", input => requireClient().conversation(idSchema.parse(input)));
 handle("submit", (id, input) => requireClient().submit(idSchema.parse(id), SubmitMessageSchema.parse(input)));
-handle("cancel", input => requireClient().cancel(idSchema.parse(input)));
+handle("persistentChat", () => requireClient().persistentChat());
+handle("submitPersistentChat", input => requireClient().submitPersistentChat(SubmitMessageSchema.parse(input)));
+handle("cancel", input => requireClient().cancel(RunReferenceSchema.parse(input)));
 handle("watch", input => {
-  const id = idSchema.parse(input);
+  const target = RunReferenceSchema.optional().parse(input);
+  if (!target) { stopWatching(); return; }
   const current = requireClient();
-  void watch(id).catch(() => disconnect(current, "无法获取任务状态，请重新连接。"));
+  void watch(target).catch(() => disconnect(current, "无法获取任务状态，请重新连接。"));
 });
 
 async function createWindow() {

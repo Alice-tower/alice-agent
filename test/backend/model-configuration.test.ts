@@ -5,9 +5,10 @@ import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { emptyModelConfiguration, ModelConfiguration, ModelConfigurationError, ProviderRegistry, type ModelConfigurationStore, type ProviderCredentials } from "../../src/provider/index.ts";
-import { FileModelConfigurationStore, SqliteChatStore } from "../../src/storage/index.ts";
+import { FileModelConfigurationStore, openSqliteStorage } from "../../src/storage/index.ts";
 import { LocalSecretStore } from "../../src/secrets/index.ts";
 import { RunService } from "../../src/runs/index.ts";
+import { PersistentChatService } from "../../src/persistent-chat/index.ts";
 import { createPiRuntime, type RuntimeTool } from "../../src/runtime/index.ts";
 import { createBackendTimeTool } from "../../src/tools/index.ts";
 import { createBackendServer } from "../../src/backend/index.ts";
@@ -25,9 +26,11 @@ async function fixture(t: TestContext, tools: RuntimeTool[] = []) {
   const metadata = new FileModelConfigurationStore(resolve(directory, "model-settings.json"));
   const registry = new ProviderRegistry();
   const configuration = new ModelConfiguration(registry, metadata, credentials); await configuration.initialize();
-  const store = new SqliteChatStore(":memory:");
-  const service = new RunService({ store, models: configuration, runtime: createPiRuntime(), tools });
-  const server = createBackendServer({ token, service, models: configuration, toolNames: tools.map(tool => tool.name) });
+  const storage = openSqliteStorage(":memory:");
+  const runtime = createPiRuntime();
+  const service = new RunService({ store: storage.chat, models: configuration, runtime, tools });
+  const persistentChat = new PersistentChatService({ store: storage.persistentChat, models: configuration, runtime, tools });
+  const server = createBackendServer({ token, service, persistentChat, models: configuration, toolNames: tools.map(tool => tool.name) });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address === "object");
   const baseUrl = `http://127.0.0.1:${address.port}`;
@@ -35,11 +38,11 @@ async function fixture(t: TestContext, tools: RuntimeTool[] = []) {
   const connected = await client.connect();
   assert.equal(connected.status, "connected");
   if (connected.status !== "connected") throw new Error("Expected connection");
-  const request = (path: string, method = "GET", body?: unknown, key = token) => fetch(`${baseUrl}/api/v2${path}`, {
+  const request = (path: string, method = "GET", body?: unknown, key = token) => fetch(`${baseUrl}/api/v3${path}`, {
     method, headers: { Authorization: `Bearer ${key}`, [CLIENT_SESSION_HEADER]: connected.credential, "Content-Type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  t.after(async () => { await client.close(); await service.stop(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); store.close(); });
+  t.after(async () => { await client.close(); await Promise.all([service.stop(), persistentChat.stop()]); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); storage.close(); });
   return { client, configuration, registry, credentials, metadata, directory, request, service };
 }
 

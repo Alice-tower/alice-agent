@@ -2,16 +2,19 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdir, readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { _electron } from "playwright";
 import { ProviderRegistry, ProviderError, type LlmProvider, type CompletionRequest, type RequestOptions, type CompletionResult, type ProviderEvent } from "../../src/provider/index.ts";
 import { createPiRuntime } from "../../src/runtime/index.ts";
 import { createBackendTimeTool } from "../../src/tools/index.ts";
-import { SqliteChatStore } from "../../src/storage/index.ts";
+import { openSqliteStorage } from "../../src/storage/index.ts";
 import { RunService } from "../../src/runs/index.ts";
+import { PersistentChatService } from "../../src/persistent-chat/index.ts";
 import { memoryModelConfiguration, configureChat } from "../backend/model-fixture.ts";
 import { createBackendServer } from "../../src/backend/index.ts";
+import { API_VERSION, type ConversationDetail } from "../../src/api/contracts.ts";
 
 const exampleCode = `const 中文 = '<tag> & "value"';\nconsole.log('${"long-code-".repeat(22)}');\n`;
 const toolPreview = ["正在读取后端时间。", "", "| 宽内容 |\n| --- |\n| " + "preview-column-".repeat(40) + " |", "", "```typescript\n" + exampleCode + "```"].join("\n");
@@ -91,23 +94,27 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   };
   registry.registerAdapter({ protocol: "openai-chat", create: config => ({ ...provider, id: config.id }) });
   const { models } = await memoryModelConfiguration(registry);
-  await configureChat(models);
-  const store = new SqliteChatStore(resolve(temp, "test.sqlite"));
+  const { provider: configuredProvider } = await configureChat(models);
+  const mainPolicy = await models.savePolicy({ name: "主策略", providerId: configuredProvider.id, model: "test-model", parameters: {} });
+  await models.setUsage("default", { primaryPolicyId: mainPolicy.id });
+  const storage = openSqliteStorage(resolve(temp, "test.sqlite"));
   const clock = createBackendTimeTool();
   const tools = [{ ...clock, execute: async (args: Parameters<typeof clock.execute>[0], signal: AbortSignal) => {
     if (!toolPaused) { toolPaused = true; await toolGate.promise; }
     return clock.execute(args, signal);
   } }];
-  const service = new RunService({ store, models, runtime: createPiRuntime(), tools });
+  const runtime = createPiRuntime();
+  const service = new RunService({ store: storage.chat, models, runtime, tools });
+  const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, tools });
   const token = randomUUID() + randomUUID();
-  const server = createBackendServer({ token, service, models, toolNames: tools.map(tool => tool.name) });
+  const server = createBackendServer({ token, service, persistentChat, models, toolNames: tools.map(tool => tool.name) });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   assert.ok(address && typeof address === "object");
   t.after(async () => {
-    await service.stop(); server.closeAllConnections();
+    await Promise.all([service.stop(), persistentChat.stop()]); server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
-    store.close();
+    storage.close();
   });
   const env: Record<string, string> = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
   env.ALICE_E2E_URL = `http://127.0.0.1:${address.port}`;
@@ -305,6 +312,31 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.getByTestId("workspace").waitFor({ state: "visible" });
   await mkdir(resolve("tmp/screenshots"), { recursive: true });
   await page.screenshot({ path: resolve("tmp/screenshots/alice-desktop.png") });
+  const pin = () => page.getByTestId("persistent-chat");
+  await pin().click();
+  await page.getByRole("heading", { name: "常驻对话", exact: true }).waitFor();
+  assert.equal(await pin().getAttribute("aria-current"), "true");
+  assert.equal(await page.getByTestId("conversation-list").getByText("常驻对话", { exact: true }).count(), 0);
+  assert.equal(await page.getByTestId("messages").locator(".message.user").count(), 0);
+  await page.getByTestId("message-input").fill("在常驻对话中读取时间");
+  await page.getByTestId("send").click();
+  await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
+  const persistentRun = persistentChat.detail().entries[0]!.run;
+  const conversationRun = service.conversation(service.listConversations()[0]!.id).runs[0]!;
+  assert.equal(persistentRun.policy?.id, mainPolicy.id);
+  assert.equal(persistentRun.id, "1");
+  assert.equal(conversationRun.id, persistentRun.id);
+  assert.deepEqual(await contentOrder(), expectedOrder);
+  await page.getByTestId("conversation-item").first().click();
+  await page.getByTestId("messages").getByText("读取后端当前时间，计算今天还剩多久", { exact: true }).waitFor();
+  const firstReasoning = page.locator(".message.assistant .reasoning").first();
+  await firstReasoning.locator("summary").click();
+  assert.ok(await firstReasoning.evaluate(details => (details as HTMLDetailsElement).open));
+  const ordinaryArticle = await page.locator(".message.assistant").elementHandle();
+  await pin().click();
+  await page.getByTestId("messages").getByText("在常驻对话中读取时间", { exact: true }).waitFor();
+  assert.ok(!await firstReasoning.evaluate(details => (details as HTMLDetailsElement).open));
+  assert.ok(!await ordinaryArticle.evaluate(article => article.isConnected));
   // Restart the whole client: connection restores, business data comes from the backend.
   await page.evaluate(() => localStorage.setItem("temporary-probe", "not-persistent"));
   await application.close();
@@ -314,6 +346,11 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.ok(!await page.getByTestId("connection-dialog").isVisible());
   assert.equal(await page.evaluate(() => localStorage.getItem("temporary-probe")), null);
   await page.getByTestId("messages").getByText("后端时间已读取，今天剩余时间已计算。", { exact: true }).waitFor();
+  assert.equal(await page.getByText("在常驻对话中读取时间", { exact: true }).count(), 0);
+  await pin().click();
+  await page.getByTestId("messages").getByText("在常驻对话中读取时间", { exact: true }).waitFor();
+  await page.getByTestId("conversation-item").first().click();
+  await page.getByTestId("messages").getByText("读取后端当前时间，计算今天还剩多久", { exact: true }).waitFor();
   assert.deepEqual(await contentOrder(), expectedOrder);
   await verifyMarkdown();
   await page.getByTestId("message-input").fill("请慢慢回答");
@@ -346,4 +383,65 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.getByTestId("connection-error").waitFor();
   assert.ok(await page.getByTestId("connection-dialog").isVisible());
   assert.ok(!await page.getByTestId("workspace").isVisible());
+});
+
+test("Electron keeps the unknown-tool warning visible and identifies a skipped tool", { timeout: 30_000 }, async t => {
+  const directory = resolve("tmp/e2e", randomUUID());
+  const conversationId = randomUUID();
+  const requestId = randomUUID();
+  const now = Date.UTC(2026, 0, 1, 12);
+  const args = JSON.stringify({ value: "<img src=x onerror=alert(1)>" });
+  const detail: ConversationDetail = {
+    conversation: { id: conversationId, title: "工具结果", createdAt: now, updatedAt: now },
+    messages: [{ id: "2", runId: "1", role: "assistant", createdAt: now }],
+    runs: [{
+      id: "1", conversationId, requestId, providerId: "test", model: "test", status: "cancelled", turns: 1,
+      createdAt: now, updatedAt: now + 2,
+      content: [
+        { type: "tool", status: "unknown", callId: "time", name: "get_backend_time", arguments: args, registeredAt: now, startedAt: now + 1 },
+        { type: "tool", status: "skipped", callId: "follow-up", name: "follow_up", arguments: "{}", registeredAt: now, finishedAt: now + 2 },
+      ],
+    }],
+  };
+  const server = createServer((request, response) => {
+    request.resume();
+    response.setHeader("content-type", "application/json");
+    switch (request.url) {
+      case `/api/v${API_VERSION}/client-session`:
+        response.end(JSON.stringify({ status: "connected", credential: "a".repeat(64), timeoutSeconds: 30 })); break;
+      case `/api/v${API_VERSION}/info`:
+        response.end(JSON.stringify({ version: API_VERSION, chatPolicy: null, mainPolicy: null, tools: [] })); break;
+      case `/api/v${API_VERSION}/conversations`:
+        response.end(JSON.stringify([detail.conversation])); break;
+      case `/api/v${API_VERSION}/conversations/${conversationId}`:
+        response.end(JSON.stringify(detail)); break;
+      default: response.end("{}");
+    }
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  t.after(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
+  const env: Record<string, string> = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
+  env.ALICE_E2E_URL = `http://127.0.0.1:${address.port}`;
+  env.ALICE_DESKTOP_DATA_DIR = directory;
+  delete env.ELECTRON_RUN_AS_NODE;
+  const application = await _electron.launch({ args: [resolve("dist/desktop/main.cjs")], env });
+  t.after(() => application.close());
+  const page = await application.firstWindow();
+  await page.getByTestId("access-token").fill("test-token");
+  await page.getByTestId("connect").click();
+  const warning = page.getByText("请先核对实际结果，再决定下一步。", { exact: true });
+  await warning.waitFor({ state: "visible" });
+  const card = page.locator(".tool-card.unknown");
+  assert.ok(await card.isVisible());
+  assert.match(await card.innerText(), /读取后端时间.*结果未知/s);
+  assert.equal(await card.locator("pre").textContent(), args);
+  assert.equal(await card.locator("img").count(), 0);
+  assert.deepEqual(await card.locator("dt").allTextContents(), ["登记时间", "开始时间", "参数"]);
+  assert.deepEqual(await card.locator("time").evaluateAll(times => times.map(time => time.getAttribute("datetime"))), [new Date(now).toISOString(), new Date(now + 1).toISOString()]);
+  await warning.click();
+  assert.ok(await warning.isVisible());
+  assert.ok(!await card.isVisible());
+  assert.ok(await page.getByText("follow_up · 已取消，未执行", { exact: true }).isVisible());
 });

@@ -1,17 +1,24 @@
 import { z } from "zod";
 import {
-  API_VERSION, CLIENT_HEARTBEAT_INTERVAL_MS, DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS, CLIENT_SESSION_HEADER, ClientSessionResultSchema, DeveloperSettingsSchema,
-  ConversationDetailSchema, ConversationSchema, ConversationsSchema, ErrorResponseSchema,
+  API_VERSION, API_VERSION_MISMATCH, CLIENT_HEARTBEAT_INTERVAL_MS, DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS, CLIENT_SESSION_HEADER, ClientSessionResultSchema, DeveloperSettingsSchema,
+  ConversationDetailSchema, ConversationSchema, ConversationsSchema, ErrorResponseSchema, ExecutionSnapshotSchema, isRunActive, PersistentChatDetailSchema,
   ModelsSchema, ModelSettingsSchema, ModelPolicyInputSchema, ModelPolicySchema, ModelUsageInputSchema, ProviderInputSchema, ProviderTestInputSchema, ProviderDetailsSchema, ProviderListSchema, RunSchema, ServerInfoSchema, SubmitMessageSchema,
 } from "../api/contracts.ts";
-import type { ClientSessionResult, DeveloperSettings, ModelPolicyInput, ModelUsage, ModelUsageInput, ProviderInput, ProviderTestInput, RunSnapshot, SubmitMessage } from "../api/contracts.ts";
-import type { ConnectionInput } from "./bridge.ts";
+import type { ClientSessionResult, DeveloperSettings, ExecutionSnapshot, ModelPolicyInput, ModelUsage, ModelUsageInput, ProviderInput, ProviderTestInput, SubmitMessage } from "../api/contracts.ts";
+import type { ConnectionInput, RunReference } from "./bridge.ts";
+
+function runResource(target: RunReference) {
+  const id = encodeURIComponent(target.id);
+  return target.scope === "persistent-chat"
+    ? { path: `/persistent-chat/runs/${id}`, schema: ExecutionSnapshotSchema }
+    : { path: `/runs/${id}`, schema: RunSchema };
+}
 
 const connectionSchema = z.strictObject({
   baseUrl: z.url(), token: z.string().min(1).max(8192).refine(value => !/[\r\n]/.test(value)),
 });
 export class ClientError extends Error {
-  readonly kind: "connection" | "authentication" | "protocol" | "request" | "session";
+  readonly kind: "connection" | "authentication" | "protocol" | "request" | "session" | "version";
   constructor(message: string, kind: ClientError["kind"] = "request") {
     super(message);
     this.name = "ClientError";
@@ -148,14 +155,16 @@ export class BackendClient {
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
         signal: AbortSignal.any([this.#lifetime.signal, AbortSignal.timeout(sessionRequired ? 15_000 : 5_000), ...(path.endsWith("/heartbeat") ? [AbortSignal.timeout(5_000)] : []), ...(signal ? [signal] : [])]), redirect: "error",
       });
-      if (!response.ok) await this.#rejectResponse(response);
+      if (!response.ok) await this.#rejectResponse(response, path);
       const parsed = schema.safeParse(await response.json());
       this.#assertLive();
       if (!parsed.success) throw new ClientError("后端返回了不兼容的数据，请检查客户端与后端版本。", "protocol");
       return parsed.data;
     } catch (error) {
       if (error instanceof ClientError) {
-        if (sessionRequired && (error.kind === "session" || error.kind === "authentication")) this.#invalidate(error.message);
+        if (sessionRequired && (error.kind === "session" || error.kind === "authentication" || error.kind === "version")) {
+          this.#invalidate(error.message);
+        }
         throw error;
       }
       this.#assertLive();
@@ -163,17 +172,17 @@ export class BackendClient {
     }
   }
 
-  async #rejectResponse(response: Response): Promise<never> {
-    if (response.status === 410) {
-      await response.body?.cancel();
-      throw new ClientError("客户端连接已失效，可能已被其他客户端接管，请重新连接。", "session");
-    }
+  async #rejectResponse(response: Response, path: string): Promise<never> {
     if (response.status === 401 || response.status === 403) {
       await response.body?.cancel();
       throw new ClientError("访问令牌无效，请重新连接。", "authentication");
     }
     const payload = ErrorResponseSchema.safeParse(await response.json().catch(() => null));
     const code = payload.success ? payload.data.error.code : "";
+    if (response.status === 410) {
+      if (code === API_VERSION_MISMATCH) throw new ClientError("前后端协议版本不一致，请更新到相同版本后重新连接。", "version");
+      throw new ClientError("客户端连接已失效，可能已被其他客户端接管，请重新连接。", "session");
+    }
     if (code === "model-configuration" && payload.success) throw new ClientError(payload.data.error.message);
     if (response.status === 502) {
       const messages: Record<string, string> = {
@@ -184,7 +193,12 @@ export class BackendClient {
       throw new ClientError(messages[code] ?? "模型供应商暂时无法完成请求，请检查配置。");
     }
     if (response.status === 409) throw new ClientError("此会话已有任务正在执行，请等待完成或停止任务。");
-    if (response.status === 404) throw new ClientError("内容已不存在，请刷新会话列表。");
+    if (response.status === 404) {
+      if (path === "/client-session" || path === "/client-session/heartbeat") {
+        throw new ClientError("后端不支持当前协议，请检查后端地址和前后端版本。", "version");
+      }
+      throw new ClientError("内容已不存在，请刷新会话列表。");
+    }
     if (code === "invalid_request") throw new ClientError("请求内容不完整，请检查模型和消息。");
     throw new ClientError(`后端暂时无法完成请求（${response.status}）。`);
   }
@@ -225,25 +239,38 @@ export class BackendClient {
   createConversation() { return this.#request("/conversations", ConversationSchema, "POST", {}); }
   conversation(id: string) { return this.#request(`/conversations/${encodeURIComponent(id)}`, ConversationDetailSchema); }
   submit(id: string, input: SubmitMessage) {
+    return this.#submit(`/conversations/${encodeURIComponent(id)}/messages`, RunSchema, input);
+  }
+  persistentChat() { return this.#request("/persistent-chat", PersistentChatDetailSchema); }
+  submitPersistentChat(input: SubmitMessage) {
+    return this.#submit("/persistent-chat/messages", ExecutionSnapshotSchema, input);
+  }
+  #submit<T>(path: string, schema: z.ZodType<T>, input: SubmitMessage) {
     const parsed = SubmitMessageSchema.safeParse(input);
     if (!parsed.success) throw new ClientError("请先输入消息。");
-    return this.#request(`/conversations/${encodeURIComponent(id)}/messages`, RunSchema, "POST", parsed.data);
+    return this.#request(path, schema, "POST", parsed.data);
   }
-  cancel(id: string) { return this.#request(`/runs/${encodeURIComponent(id)}/cancel`, RunSchema, "POST", {}); }
+  async cancel(target: RunReference) {
+    const { path, schema } = runResource(target);
+    const run = await this.#request<ExecutionSnapshot>(`${path}/cancel`, schema, "POST", {});
+    if (run.id !== target.id) throw new ClientError("后端任务数据不兼容。", "protocol");
+    return run;
+  }
 
-  async follow(id: string, signal: AbortSignal, update: (run: RunSnapshot) => void): Promise<void> {
+  async follow(target: RunReference, signal: AbortSignal, update: (run: ExecutionSnapshot) => void): Promise<void> {
+    const { path, schema } = runResource(target);
     let after: number | undefined;
     try {
       while (!signal.aborted) {
         const query = after === undefined ? "" : `?after=${after}`;
-        const run = await this.#request(`/runs/${encodeURIComponent(id)}${query}`, RunSchema, "GET", undefined, true, signal);
+        const run = await this.#request<ExecutionSnapshot>(`${path}${query}`, schema, "GET", undefined, true, signal);
         if (signal.aborted) return;
-        if (run.id !== id) throw new ClientError("后端任务数据不兼容。", "protocol");
+        if (run.id !== target.id) throw new ClientError("后端任务数据不兼容。", "protocol");
         if (after === undefined || run.updatedAt > after) {
           update(run);
           after = run.updatedAt;
         }
-        if (run.status !== "running") return;
+        if (!isRunActive(run.status)) return;
       }
     } catch (error) {
       if (signal.aborted) return;

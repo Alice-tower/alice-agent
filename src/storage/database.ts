@@ -1,0 +1,110 @@
+import { DatabaseSync } from "node:sqlite";
+import { SqliteChatEvents } from "./chat-events.ts";
+import type { ChatStore, PersistentChatStore } from "./contracts.ts";
+import { SqliteChatStore } from "./sqlite.ts";
+
+const schemaVersion = 5;
+const chatEventFields = `
+  direction TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  turn INTEGER CHECK (turn > 0),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  started_at INTEGER,
+  finished_at INTEGER,
+  tool_name TEXT,
+  text TEXT,
+  payload_json TEXT CHECK (json_valid(payload_json) OR payload_json IS NULL),
+  extra_json TEXT CHECK (extra_json IS NULL OR json_type(extra_json) = 'object'),
+  CHECK (
+    (direction = 'input' AND kind IN ('user_message', 'tool_result')) OR
+    (direction = 'output' AND kind IN ('assistant_reasoning', 'assistant_text', 'tool_call'))
+  ),
+  CHECK (kind = 'user_message' OR (run_id IS NOT NULL AND turn IS NOT NULL)),
+  CHECK (request_id IS NULL OR kind = 'user_message'),
+  CHECK (kind != 'tool_result' OR ref_event_id IS NOT NULL),
+  CHECK (kind != 'tool_call' OR tool_name IS NOT NULL),
+  CHECK (started_at IS NULL OR kind = 'tool_call'),
+  CHECK (finished_at IS NULL OR kind IN ('user_message', 'tool_call'))
+`;
+const runStatusField = "run_status TEXT NOT NULL CHECK (run_status IN ('idle', 'running', 'cancelling'))";
+const activeRunCheck = "CHECK ((run_status = 'idle') = (active_run_id IS NULL))";
+
+function initialize(db: DatabaseSync): void {
+  const version = db.prepare("PRAGMA user_version").get()?.user_version;
+  if (version !== 0 && version !== schemaVersion) {
+    throw new Error("Unsupported database version; refusing to modify user data.");
+  }
+  // Take ownership before changing the schema or letting either service recover runs.
+  db.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=1000; PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL;");
+  db.exec("BEGIN EXCLUSIVE");
+  try {
+    if (version === 0) db.exec(`
+        CREATE TABLE session_chat_state (
+          session_id TEXT PRIMARY KEY NOT NULL,
+          title TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          ${runStatusField},
+          active_run_id INTEGER,
+          ${activeRunCheck},
+          FOREIGN KEY (session_id, active_run_id) REFERENCES session_chat_events(session_id, id)
+        );
+        CREATE INDEX session_chat_state_updated ON session_chat_state(updated_at DESC, session_id);
+        CREATE INDEX session_chat_state_active ON session_chat_state(active_run_id) WHERE active_run_id IS NOT NULL;
+        CREATE TABLE session_chat_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL REFERENCES session_chat_state(session_id),
+          run_id INTEGER,
+          ref_event_id INTEGER,
+          request_id TEXT,
+          ${chatEventFields},
+          UNIQUE (session_id, id),
+          UNIQUE (session_id, request_id),
+          FOREIGN KEY (session_id, run_id) REFERENCES session_chat_events(session_id, id),
+          FOREIGN KEY (session_id, ref_event_id) REFERENCES session_chat_events(session_id, id)
+        );
+        CREATE INDEX session_chat_events_run_order ON session_chat_events(session_id, run_id, id);
+        CREATE INDEX session_chat_events_kind_time ON session_chat_events(session_id, kind, created_at);
+        CREATE INDEX session_chat_events_reference ON session_chat_events(session_id, ref_event_id);
+        CREATE TABLE persistent_chat_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          run_id INTEGER REFERENCES persistent_chat_events(id),
+          ref_event_id INTEGER REFERENCES persistent_chat_events(id),
+          request_id TEXT UNIQUE,
+          ${chatEventFields}
+        );
+        CREATE INDEX persistent_chat_events_run_order ON persistent_chat_events(run_id, id);
+        CREATE INDEX persistent_chat_events_kind_time ON persistent_chat_events(kind, created_at);
+        CREATE INDEX persistent_chat_events_reference ON persistent_chat_events(ref_event_id);
+        CREATE TABLE persistent_chat_state (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          ${runStatusField},
+          active_run_id INTEGER REFERENCES persistent_chat_events(id),
+          updated_at INTEGER NOT NULL,
+          ${activeRunCheck}
+        );
+        INSERT INTO persistent_chat_state (id, run_status, updated_at) VALUES (1, 'idle', 0);
+        PRAGMA user_version=${schemaVersion};
+    `);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export function openSqliteStorage(path: string): { chat: ChatStore; persistentChat: PersistentChatStore; close(): void } {
+  const db = new DatabaseSync(path);
+  try {
+    initialize(db);
+    return {
+      chat: new SqliteChatStore(db),
+      persistentChat: new SqliteChatEvents(db),
+      close: () => db.close(),
+    };
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}

@@ -9,10 +9,11 @@ import { CLIENT_SESSION_HEADER, ClientSessionResultSchema } from "../../src/api/
 import { ClientSessions } from "../../src/backend/client-sessions.ts";
 import { createBackendServer } from "../../src/backend/server.ts";
 import { RunService } from "../../src/runs/index.ts";
-import { SqliteChatStore } from "../../src/storage/index.ts";
-import { ProviderRegistry, type LlmProvider, type ProviderMessage } from "../../src/provider/index.ts";
+import { PersistentChatService } from "../../src/persistent-chat/index.ts";
+import { openSqliteStorage } from "../../src/storage/index.ts";
+import { ProviderRegistry, type AssistantMessage, type LlmProvider, type ProviderMessage } from "../../src/provider/index.ts";
 import type { AgentRuntime, RuntimeRequest, RuntimeServices } from "../../src/runtime/index.ts";
-import { ConversationSchema, RunSchema, type RunSnapshot } from "../../src/api/contracts.ts";
+import { ConversationSchema, ExecutionSnapshotSchema, PersistentChatDetailSchema, RunSchema, type ExecutionSnapshot, type RunSnapshot } from "../../src/api/contracts.ts";
 
 import { memoryModelConfiguration, configureChat } from "./model-fixture.ts";
 
@@ -61,7 +62,7 @@ function mockProviders() {
   return registry;
 }
 
-function controlledRuntime() {
+function controlledRuntime(afterCancel?: Promise<void>) {
   const gate = Promise.withResolvers<void>();
   const requests: RuntimeRequest[] = [];
   let cancellations = 0;
@@ -75,6 +76,7 @@ function controlledRuntime() {
         if (services.signal?.aborted) aborted();
         else { services.signal?.addEventListener("abort", aborted, { once: true }); void gate.promise.then(done); }
       });
+      if (services.signal?.aborted && afterCancel) await afterCancel;
       const message = { role: "assistant" as const, content: [{ type: "text" as const, text: "回复" }] };
       yield { type: "assistant-message", message, turn: 1 };
       yield { type: "done", result: { status: services.signal?.aborted ? "cancelled" : "completed", turns: 1, messages: [...request.messages, message] } };
@@ -83,21 +85,22 @@ function controlledRuntime() {
   return { runtime, gate, requests, cancellations: () => cancellations };
 }
 
-async function fixture(t: TestContext, runtime: AgentRuntime, store = new SqliteChatStore(":memory:"), sessions = new ClientSessions()) {
+async function fixture(t: TestContext, runtime: AgentRuntime, storage = openSqliteStorage(":memory:"), sessions = new ClientSessions()) {
   const providers = mockProviders();
   const { models } = await memoryModelConfiguration(providers);
   const { provider, policy } = await configureChat(models);
-  const service = new RunService({ store, models, runtime, tools: [] });
-  const server = createBackendServer({ token, service, models, toolNames: [], sessions });
+  const service = new RunService({ store: storage.chat, models, runtime, tools: [] });
+  const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, tools: [] });
+  const server = createBackendServer({ token, service, persistentChat, models, toolNames: [], sessions });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing address");
-  const base = `http://127.0.0.1:${address.port}/api/v2`;
+  const base = `http://127.0.0.1:${address.port}/api/v3`;
   t.after(async () => {
-    await service.stop();
+    await Promise.all([service.stop(), persistentChat.stop()]);
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
-    store.close();
+    storage.close();
   });
   const acquired = ClientSessionResultSchema.parse(await (await fetch(base + "/client-session", {
     method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ attemptId: randomUUID() }),
@@ -120,7 +123,7 @@ async function fixture(t: TestContext, runtime: AgentRuntime, store = new Sqlite
     }
     throw new Error(`Run did not reach ${status}`);
   };
-  return { request, create, submit, wait, service, store, models, provider, policy, base, credential, sessions };
+  return { request, create, submit, wait, service, store: storage.chat, models, provider, policy, base, credential, sessions };
 }
 
 test("API requires bearer authentication, reports version and validates requests", async t => {
@@ -128,12 +131,9 @@ test("API requires bearer authentication, reports version and validates requests
   const api = await fixture(t, controlled.runtime);
   assert.equal((await api.request("/info", undefined, "wrong-token")).status, 401);
   const info = await (await api.request("/info")).json();
-  assert.equal(info.version, 2);
-  const old = await fetch(api.base.replace("/api/v2", "/api/v1") + "/info", {
-    headers: { Authorization: `Bearer ${token}`, [CLIENT_SESSION_HEADER]: api.credential },
-  });
-  assert.equal(old.status, 404);
+  assert.equal(info.version, 3);
   assert.deepEqual(info.chatPolicy, { id: api.policy.id, name: "Test policy" });
+  assert.equal(info.mainPolicy, null);
   assert.doesNotMatch(JSON.stringify(info), /test-backend-token|baseUrl|apiKey/);
   assert.equal((await api.request("/conversations", { extra: true })).status, 400);
   assert.equal((await api.request("/does-not-exist")).status, 404);
@@ -145,6 +145,36 @@ test("API requires bearer authentication, reports version and validates requests
   assert.equal(controlled.requests.length, 0);
 });
 
+test("an unsupported API version cannot acquire, renew or use a client session", async t => {
+  let now = 0;
+  const controlled = controlledRuntime();
+  const api = await fixture(t, controlled.runtime, openSqliteStorage(":memory:"), new ClientSessions(() => now));
+  const oldBase = api.base.replace(/\/v3$/, "/v2");
+  const attemptId = randomUUID();
+  const occupied = api.sessions.acquire({ attemptId });
+  assert.equal(occupied.status, "occupied");
+  if (occupied.status !== "occupied") throw new Error("Expected an occupied session");
+  const headers = { Authorization: `Bearer ${token}`, [CLIENT_SESSION_HEADER]: api.credential, "Content-Type": "application/json" };
+  now = 20_000;
+  for (const [path, body] of [
+    ["/client-session", { attemptId, replaceOccupancyId: occupied.occupancyId }],
+    ["/client-session/heartbeat", {}],
+    ["/conversations", {}],
+    ["/persistent-chat/messages", input()],
+  ] as const) {
+    const response = await fetch(oldBase + path, { method: "POST", headers, body: JSON.stringify(body) });
+    assert.equal(response.status, 410);
+    assert.equal((await response.json()).error.code, "version-mismatch");
+  }
+  assert.equal((await api.request("/info")).status, 200);
+  assert.deepEqual(api.service.listConversations(), []);
+  assert.equal(controlled.requests.length, 0);
+  now = 30_000;
+  const expired = await api.request("/info");
+  assert.equal(expired.status, 410);
+  assert.equal((await expired.json()).error.code, "client-session-invalid");
+});
+
 test("oversized request bodies return a bounded API error without starting a task", async t => {
   const controlled = controlledRuntime();
   const api = await fixture(t, controlled.runtime);
@@ -154,26 +184,112 @@ test("oversized request bodies return a bounded API error without starting a tas
   assert.equal(controlled.requests.length, 0);
 });
 
-test("submitting retries is idempotent, changed payload conflicts, and same conversation is serialized", async t => {
+test("session submissions are idempotent and each conversation has an independent task and context", async t => {
   const controlled = controlledRuntime();
   const api = await fixture(t, controlled.runtime);
   const conversation = await api.create();
-  const body = input();
+  const other = await api.create();
+  const body = { ...input(), text: "first session" };
   const first = await api.submit(conversation.id, body);
   const retry = await api.submit(conversation.id, body);
   assert.equal(retry.id, first.id);
   assert.equal(controlled.requests.length, 1);
   assert.equal((await api.request(`/conversations/${conversation.id}/messages`, { ...body, text: "changed" })).status, 409);
   assert.equal((await api.request(`/conversations/${conversation.id}/messages`, input())).status, 409);
+  const otherRun = await api.submit(other.id, { ...body, text: "other session" });
+  assert.notEqual(otherRun.id, first.id);
+  assert.equal(controlled.requests.length, 2);
   controlled.gate.resolve();
-  await api.wait(first.id, "completed");
+  await Promise.all([api.wait(first.id, "completed"), api.wait(otherRun.id, "completed")]);
   const detail = api.service.conversation(conversation.id);
   assert.equal(detail.messages.filter(message => message.role === "user").length, 1);
   assert.equal(detail.messages.filter(message => message.role === "assistant").length, 1);
-  const second = await api.submit(conversation.id);
+  const second = await api.submit(conversation.id, { ...input(), text: "first session follow-up" });
   await api.wait(second.id, "completed");
-  assert.equal(controlled.requests.length, 2);
-  assert.ok(controlled.requests[1]?.messages.some(message => message.role === "assistant"));
+  const otherNext = await api.submit(other.id, { ...input(), text: "other session follow-up" });
+  await api.wait(otherNext.id, "completed");
+  assert.equal(controlled.requests.length, 4);
+  for (const [index, priorText, followUp] of [
+    [2, "first session", "first session follow-up"],
+    [3, "other session", "other session follow-up"],
+  ] as const) {
+    const messages = controlled.requests[index]?.messages;
+    assert.ok(messages);
+    assert.deepEqual(messages.map(message => message.role), ["system", "user", "assistant", "user"]);
+    assert.deepEqual(messages.flatMap(message => message.role === "user" ? [message.content] : []), [priorText, followUp]);
+  }
+});
+
+test("persistent chat uses the main policy and keeps its requests, tasks and context separate", { timeout: 5_000 }, async t => {
+  const cancelled = Promise.withResolvers<void>();
+  t.after(() => cancelled.resolve());
+  const controlled = controlledRuntime(cancelled.promise);
+  const api = await fixture(t, controlled.runtime);
+  const chat = "/persistent-chat";
+  const body = { ...input(), text: "persistent first" };
+  const detail = async () => PersistentChatDetailSchema.parse(await (await api.request(chat)).json());
+  assert.deepEqual(await detail(), { entries: [] });
+  assert.equal((await api.request(chat + "/messages", { ...body, text: "" })).status, 400);
+  assert.equal((await api.request(chat + "/messages", body)).status, 400, "a regular chat override does not enable the persistent chat");
+  assert.equal(controlled.requests.length, 0);
+
+  const main = await api.models.savePolicy({ name: "Main", providerId: api.provider.id, model: api.policy.model, parameters: { temperature: 0.2 } });
+  await api.models.setUsage("default", { primaryPolicyId: main.id });
+  const submit = async (message: typeof body) => {
+    const response = await api.request(chat + "/messages", message);
+    assert.equal(response.status, 202);
+    const data = await response.json();
+    assert.equal(Object.hasOwn(data, "conversationId"), false);
+    return ExecutionSnapshotSchema.parse(data);
+  };
+  const wait = async (run: ExecutionSnapshot) => {
+    while (run.status === "running" || run.status === "cancelling") {
+      run = ExecutionSnapshotSchema.parse(await (await api.request(`${chat}/runs/${run.id}?after=${run.updatedAt}`)).json());
+    }
+    return run;
+  };
+  const first = await submit(body);
+  assert.match(first.id, /^[1-9]\d*$/);
+  assert.equal(first.policy?.id, main.id);
+  assert.equal((await submit(body)).id, first.id);
+  assert.equal((await api.request(chat + "/messages", { ...body, text: "changed" })).status, 409);
+  assert.equal((await api.request(chat + "/messages", input())).status, 409);
+  assert.deepEqual((await detail()).entries[0]?.run.content, []);
+  assert.deepEqual(api.service.listConversations(), []);
+
+  const regular = await api.create();
+  const ordinaryRun = await api.submit(regular.id, { ...body, text: "ordinary first" });
+  assert.equal(ordinaryRun.policy?.id, api.policy.id);
+  assert.equal(ordinaryRun.id, first.id, "the independent event tables can use the same numeric run ID");
+  const storedOrdinary = RunSchema.parse(await (await api.request(`/runs/${first.id}`)).json());
+  const storedPersistent = ExecutionSnapshotSchema.parse(await (await api.request(`${chat}/runs/${ordinaryRun.id}`)).json());
+  assert.equal(storedOrdinary.conversationId, regular.id);
+  assert.equal(storedOrdinary.policy?.id, api.policy.id);
+  assert.equal(storedPersistent.policy?.id, main.id);
+  const cancel = await api.request(`${chat}/runs/${first.id}/cancel`, {});
+  assert.equal(cancel.status, 200);
+  const stopping = ExecutionSnapshotSchema.parse(await cancel.json());
+  assert.equal(stopping.status, "cancelling");
+  assert.ok(stopping.updatedAt > first.updatedAt);
+  assert.equal((await detail()).entries[0]?.run.status, "cancelling");
+  assert.equal((await api.request(chat + "/messages", input())).status, 409);
+  const terminal = wait(stopping);
+  cancelled.resolve();
+  assert.equal((await terminal).status, "cancelled");
+  assert.equal(api.service.run(ordinaryRun.id).status, "running");
+
+  controlled.gate.resolve();
+  await api.wait(ordinaryRun.id, "completed");
+  const second = await submit({ ...input(), text: "persistent second" });
+  assert.equal((await wait(second)).status, "completed");
+  const third = await submit({ ...input(), text: "persistent third" });
+  assert.equal((await wait(third)).status, "completed");
+  assert.deepEqual((await detail()).entries.map(entry => entry.text), [body.text, "persistent second", "persistent third"]);
+  assert.deepEqual(controlled.requests[2]?.messages.map(message => message.role), ["system", "user"]);
+  const followed = controlled.requests[3];
+  assert.equal(followed?.temperature, 0.2);
+  assert.deepEqual(followed?.messages.map(message => message.role), ["system", "user", "assistant", "user"]);
+  assert.deepEqual(followed?.messages.flatMap(message => message.role === "user" ? [message.content] : []), ["persistent second", "persistent third"]);
 });
 
 test("chat resolves its policy on the backend and freezes parameters across edits and idempotent retries", async t => {
@@ -225,11 +341,11 @@ test("JSON updates wait for a published step, and disconnecting a wait does not 
   assert.deepEqual(current.content, []);
   const subscribed = Promise.withResolvers<void>();
   const released = Promise.withResolvers<void>();
-  const original = api.service.subscribe.bind(api.service);
-  api.service.subscribe = (id, listener) => {
-    const unsubscribe = original(id, listener);
+  const original = api.service.waitForUpdate.bind(api.service);
+  api.service.waitForUpdate = (...args) => {
+    const waiting = original(...args);
     subscribed.resolve();
-    return () => { unsubscribe(); released.resolve(); };
+    return waiting.finally(() => { released.resolve(); });
   };
   const controller = new AbortController();
   const pending = fetch(api.base + `/runs/${run.id}?after=${current.updatedAt}`, {
@@ -280,11 +396,20 @@ test("observer failures cannot turn a successful task into a failed one", async 
 });
 
 test("explicit cancellation reaches a terminal state and does not poison subsequent turns", async t => {
-  const controlled = controlledRuntime();
+  const cancelled = Promise.withResolvers<void>();
+  t.after(() => cancelled.resolve());
+  const controlled = controlledRuntime(cancelled.promise);
   const api = await fixture(t, controlled.runtime);
   const conversation = await api.create();
   const run = await api.submit(conversation.id);
-  assert.equal((await api.request(`/runs/${run.id}/cancel`, {})).status, 200);
+  const response = await api.request(`/runs/${run.id}/cancel`, {});
+  assert.equal(response.status, 200);
+  const stopping = RunSchema.parse(await response.json());
+  assert.equal(stopping.status, "cancelling");
+  assert.ok(stopping.updatedAt > run.updatedAt);
+  assert.equal(api.service.conversation(conversation.id).runs[0]?.status, "cancelling");
+  assert.equal((await api.request(`/conversations/${conversation.id}/messages`, input())).status, 409);
+  cancelled.resolve();
   await api.wait(run.id, "cancelled");
   assert.equal(controlled.cancellations(), 1);
   controlled.gate.resolve();
@@ -324,29 +449,115 @@ test("SQLite restart preserves conversations and marks abandoned runs interrupte
   const directory = await mkdtemp(resolve("tmp/backend-test-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const path = resolve(directory, "test.sqlite");
-  const store = new SqliteChatStore(path);
+  const storage = openSqliteStorage(path);
+  const store = storage.chat;
   const conversation = store.createConversation();
   const submitted = input();
-  const run: RunSnapshot = {
-    id: randomUUID(), conversationId: conversation.id, requestId: submitted.requestId, providerId: "mock", model: "test-model",
-    status: "running", turns: 1,
-    content: [
-      { type: "text", turn: 1, index: 0, text: "before crash" },
-      { type: "tool", callId: "call-a", name: "read_clock", arguments: "{}", status: "running", startedAt: Date.now() },
-    ], createdAt: Date.now(), updatedAt: Date.now(),
+  const now = Date.now();
+  const run = store.startRun({
+    conversationId: conversation.id, requestId: submitted.requestId, providerId: "mock", model: "test-model",
+    status: "running", turns: 0, content: [], createdAt: now, updatedAt: now,
+  }, submitted);
+  const beforeCrash = { type: "text" as const, turn: 1, index: 0, text: "before crash" };
+  const crashTool = {
+    type: "tool" as const, callId: "call-a", name: "read_clock", arguments: "{}", status: "running" as const, registeredAt: now + 2,
   };
-  store.startRun(run, submitted);
-  store.close();
+  const interruptedCall = { turn: 1, toolCallId: crashTool.callId, name: crashTool.name };
+  const assistantEvent: { type: "assistant-message"; turn: number; message: AssistantMessage } = {
+    type: "assistant-message", turn: 1, message: { role: "assistant", content: [
+      { type: "text", text: beforeCrash.text },
+      { type: "tool-call", id: crashTool.callId, name: crashTool.name, arguments: {} },
+      { type: "tool-call", id: "proposal-only", name: crashTool.name, arguments: {} },
+    ] },
+  };
+  const running = { ...run, turns: 1, updatedAt: now + 1, content: [beforeCrash], messageCreatedAt: now + 1 };
+  store.updateRun(running, undefined, assistantEvent);
+  store.registerTool(running, interruptedCall, crashTool.registeredAt);
+  assert.throws(() => store.finishRun({ ...running, status: "completed", finishedAt: now + 3 }), /tool call without a result/i);
+  assert.equal(store.run(run.id)?.status, "running");
+  store.markCancelling({ ...running, status: "cancelling", updatedAt: now + 3 });
+  const newPersistentRun = () => ({
+    requestId: randomUUID(), providerId: run.providerId, model: run.model,
+    status: "running" as const, turns: 0, content: [], createdAt: Date.now(), updatedAt: Date.now(),
+  });
+  const origin = { providerId: run.providerId, model: run.model };
+  const assistant: AssistantMessage = { role: "assistant", origin, content: [
+    { type: "reasoning", text: "saved thinking", signature: "mock-reasoning-signature" },
+    { type: "tool-call", id: "completed-a", name: "read_clock", arguments: { zone: "UTC" } },
+    { type: "text", text: "saved signed text", signature: "mock-text-signature" },
+  ] };
+  const reply: AssistantMessage = { role: "assistant", origin, content: [{ type: "text", text: "saved reply" }] };
+  const completed = storage.persistentChat.startRun(newPersistentRun(), "persistent completed input");
+  const started = {
+    type: "tool" as const, callId: "completed-a", name: "read_clock", status: "running" as const,
+    arguments: '{"zone":"UTC"}', registeredAt: completed.createdAt + 1, startedAt: completed.createdAt + 2,
+  };
+  const savedFirstTurn = [
+    { type: "reasoning" as const, turn: 1, index: 0, text: "saved thinking" },
+    { type: "text" as const, turn: 1, index: 2, text: "saved signed text" },
+  ];
+  storage.persistentChat.updateRun({ ...completed, turns: 1, content: savedFirstTurn }, undefined, { type: "assistant-message", turn: 1, message: assistant });
+  storage.persistentChat.registerTool(completed, { turn: 1, toolCallId: started.callId, name: started.name }, started.registeredAt);
+  storage.persistentChat.updateRun({ ...completed, turns: 1, content: [...savedFirstTurn, started] }, { type: "started", turn: 1, tool: started });
+  const finishedTool = { ...started, status: "completed" as const, output: "12:00", finishedAt: started.startedAt + 1 };
+  const afterTool = [...savedFirstTurn, finishedTool];
+  storage.persistentChat.updateRun({ ...completed, turns: 1, content: afterTool }, {
+    type: "finished", turn: 1, callId: started.callId, name: started.name, status: finishedTool.status,
+    output: finishedTool.output, finishedAt: finishedTool.finishedAt,
+  });
+  const finalContent = [...afterTool, { type: "text" as const, turn: 2, index: 0, text: "saved reply" }];
+  storage.persistentChat.updateRun({ ...completed, turns: 2, content: finalContent }, undefined, { type: "assistant-message", turn: 2, message: reply });
+  const finishedAt = completed.createdAt + 4;
+  storage.persistentChat.finishRun({ ...completed, turns: 2, status: "completed", content: finalContent, finishedAt, updatedAt: finishedAt });
+
+  const pending = storage.persistentChat.startRun(newPersistentRun(), "persistent interrupted input");
+  const inFlight = { ...crashTool, registeredAt: pending.createdAt + 2, startedAt: pending.createdAt + 3 };
+  const abandoned = {
+    ...pending, turns: 1, content: [beforeCrash, inFlight],
+    pendingContent: { insertAt: 2, parts: [{ type: "text" as const, turn: 2, index: 0, text: "persisted draft" }] },
+  };
+  storage.persistentChat.updateRun(abandoned, undefined, assistantEvent);
+  storage.persistentChat.registerTool(abandoned, interruptedCall, inFlight.registeredAt);
+  storage.persistentChat.updateRun(abandoned, { type: "started", turn: 1, tool: inFlight });
+  storage.persistentChat.markCancelling({ ...abandoned, updatedAt: abandoned.updatedAt + 1, status: "cancelling" });
+  assert.throws(() => storage.persistentChat.startRun(newPersistentRun(), "second active task"), /no idle state/i);
+  storage.close();
   const controlled = controlledRuntime();
-  const api = await fixture(t, controlled.runtime, new SqliteChatStore(path));
+  const reopened = openSqliteStorage(path);
+  const api = await fixture(t, controlled.runtime, reopened);
   const recovered = api.service.run(run.id);
   assert.equal(recovered.status, "interrupted");
   const recoveredTool = recovered.content.find(part => part.type === "tool");
-  assert.equal(recoveredTool?.status, "failed");
-  assert.deepEqual(recovered.content, [run.content[0], { ...run.content[1], status: "failed", finishedAt: recovered.finishedAt }]);
+  assert.equal(recoveredTool?.status, "unknown");
+  assert.equal(recoveredTool?.startedAt, undefined);
+  assert.deepEqual(recovered.content, [beforeCrash, { ...crashTool, status: "unknown" }]);
   assert.equal(controlled.requests.length, 0);
   assert.equal(api.service.conversation(conversation.id).messages.length, 2);
   assert.deepEqual(api.store.history(conversation.id), []);
+  assert.deepEqual(await api.submit(conversation.id, submitted), recovered);
+  const persistent = PersistentChatDetailSchema.parse(await (await api.request("/persistent-chat")).json());
+  assert.equal(persistent.entries.length, 2);
+  assert.equal(persistent.entries[0]?.run.status, "completed");
+  const continuation: ProviderMessage[] = [
+    { role: "user", content: "persistent completed input" },
+    assistant,
+    { role: "tool", toolCallId: started.callId, name: started.name, content: finishedTool.output, isError: false },
+    reply,
+  ];
+  assert.deepEqual(reopened.persistentChat.history(), continuation);
+  assert.equal(reopened.persistentChat.activeRun(), undefined);
+  const entry = persistent.entries[1];
+  assert.equal(entry?.text, "persistent interrupted input");
+  assert.equal(entry?.run.status, "interrupted");
+  assert.deepEqual(entry?.run.content, [
+    abandoned.content[0],
+    { ...abandoned.content[1], status: "unknown" },
+    { ...abandoned.pendingContent.parts[0], incomplete: true },
+  ]);
+  const retry = await api.request("/persistent-chat/messages", { requestId: abandoned.requestId, text: entry?.text });
+  assert.equal(retry.status, 202);
+  assert.equal(ExecutionSnapshotSchema.parse(await retry.json()).status, "interrupted");
+  assert.equal(controlled.requests.length, 0);
 });
 
 test("a second SQLite owner is rejected without interrupting the live owner's task", async t => {
@@ -355,12 +566,12 @@ test("a second SQLite owner is rejected without interrupting the live owner's ta
   t.after(() => rm(directory, { recursive: true, force: true }));
   const path = resolve(directory, "test.sqlite");
   const controlled = controlledRuntime();
-  const api = await fixture(t, controlled.runtime, new SqliteChatStore(path));
+  const api = await fixture(t, controlled.runtime, openSqliteStorage(path));
   const conversation = await api.create();
   const run = await api.submit(conversation.id);
   assert.throws(() => {
-    const second = new SqliteChatStore(path);
-    try { second.interruptRunning(); } finally { second.close(); }
+    const second = openSqliteStorage(path);
+    try { second.chat.interruptRunning(); } finally { second.close(); }
   }, /locked|busy/i);
   assert.equal(api.service.run(run.id).status, "running");
   assert.equal(controlled.cancellations(), 0);
@@ -377,6 +588,8 @@ test("all business endpoints require a live client session, and a second connect
   for (const [path, method, body] of [
     ["/info", "GET"], ["/model-settings", "GET"], ["/providers", "POST", {}],
     ["/conversations", "POST", {}], [`/runs/${randomUUID()}`, "GET"], [`/runs/${randomUUID()}/cancel`, "POST", {}],
+    ["/persistent-chat", "GET"], ["/persistent-chat/messages", "POST", {}],
+    [`/persistent-chat/runs/${randomUUID()}`, "GET"], [`/persistent-chat/runs/${randomUUID()}/cancel`, "POST", {}],
   ] as const) assert.equal((await request(path, method, body)).status, 410);
   const attemptId = randomUUID();
   const occupied = ClientSessionResultSchema.parse(await (await request("/client-session", "POST", { attemptId })).json());
@@ -398,8 +611,8 @@ test("takeover rejects the old pending JSON request without cancelling its task,
   const conversation = await api.create(); const run = await api.submit(conversation.id);
   const current = api.service.run(run.id);
   const subscribed = Promise.withResolvers<void>();
-  const original = api.service.subscribe.bind(api.service);
-  api.service.subscribe = (id, listener) => { const release = original(id, listener); subscribed.resolve(); return release; };
+  const original = api.service.waitForUpdate.bind(api.service);
+  api.service.waitForUpdate = (...args) => { const waiting = original(...args); subscribed.resolve(); return waiting; };
   const pending = api.request(`/runs/${run.id}?after=${current.updatedAt}`);
   await subscribed.promise;
   const acquire = async (replaceOccupancyId?: string) => ClientSessionResultSchema.parse(await (await fetch(api.base + "/client-session", {
@@ -422,7 +635,7 @@ test("takeover rejects the old pending JSON request without cancelling its task,
 
 test("an expired session cannot be revived by heartbeat or requests, and expiry does not cancel a task", async t => {
   let now = 0; const sessions = new ClientSessions(() => now);
-  const controlled = controlledRuntime(); const api = await fixture(t, controlled.runtime, new SqliteChatStore(":memory:"), sessions);
+  const controlled = controlledRuntime(); const api = await fixture(t, controlled.runtime, openSqliteStorage(":memory:"), sessions);
   const conversation = await api.create(); const run = await api.submit(conversation.id);
   now = 30_000;
   assert.equal((await api.request("/client-session/heartbeat", {})).status, 410);
@@ -483,8 +696,8 @@ test("all JSON reads hide drafts and a waiting request publishes a complete mode
   }
   const current = api.service.run(run.id);
   const subscribed = Promise.withResolvers<void>();
-  const original = api.service.subscribe.bind(api.service);
-  api.service.subscribe = (id, listener) => { const release = original(id, listener); subscribed.resolve(); return release; };
+  const original = api.service.waitForUpdate.bind(api.service);
+  api.service.waitForUpdate = (...args) => { const waiting = original(...args); subscribed.resolve(); return waiting; };
   const next = api.request(`/runs/${run.id}?after=${current.updatedAt}`);
   await subscribed.promise;
   releaseMessage.resolve();

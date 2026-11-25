@@ -3,7 +3,7 @@ import type { AgentEvent, AgentTool } from "@earendil-works/pi-agent-core";
 import type { Model } from "@earendil-works/pi-ai";
 import { z } from "zod";
 import type { JsonObject, ProviderMessage } from "../provider/index.ts";
-import type { AgentRuntime, RuntimeEvent, RuntimeRequest, RuntimeResult, RuntimeServices } from "./contracts.ts";
+import type { AgentRuntime, RuntimeEvent, RuntimeRequest, RuntimeResult, RuntimeServices, ToolInvocation } from "./contracts.ts";
 import { abortable, Channel } from "./channel.ts";
 import { fromPi, toPi } from "./messages.ts";
 import { providerBridge } from "./provider-bridge.ts";
@@ -17,6 +17,10 @@ const limits = z.object({
 }).refine(value => value.thinkingEnabled !== false || (value.reasoningEffort === undefined && value.thinkingBudgetTokens === undefined));
 const toolNames = z.array(z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/));
 const jsonObject = z.record(z.string(), z.json());
+
+const toolFailure = (message: string) => ({
+  content: [{ type: "text" as const, text: message }], details: {}, isError: true, terminate: true,
+});
 
 function closeToolHistory(messages: ProviderMessage[]): ProviderMessage[] {
   const pending = new Map<string, string>();
@@ -40,6 +44,7 @@ export function createPiRuntime(): AgentRuntime {
       const allowed = new Set(services.allowedTools);
       const history: ProviderMessage[] = structuredClone(request.messages);
       let turns = 0;
+      let pendingTool: (ToolInvocation & { arguments: JsonObject }) | undefined;
       let timedOut = false;
       let limitReached = false;
       let error: RuntimeResult["error"];
@@ -52,20 +57,64 @@ export function createPiRuntime(): AgentRuntime {
       const toolError = () => { error ??= { code: "tool-error", message: "工具执行失败。" }; };
       const tools: AgentTool<JsonObject>[] = services.tools.map(tool => ({
         name: tool.name, label: tool.name, description: tool.description, parameters: tool.parameters,
-        execute: async (_id, args) => {
+        execute: async (toolCallId, args) => {
           if (!allowed.has(tool.name)) {
             error = { code: "permission-denied", message: "工具未获本次任务授权。" };
-            return { content: [{ type: "text", text: error.message }], details: {}, isError: true, terminate: true };
+            return toolFailure(error.message);
           }
-          try {
-            const validated = jsonObject.parse(args);
-            const content = await abortable(tool.execute(validated, controller.signal), controller.signal);
-            if (typeof content !== "string") throw new Error("Invalid tool result");
-            return { content: [{ type: "text", text: content }], details: {} };
-          } catch {
+          const validated = jsonObject.safeParse(args);
+          if (!validated.success) {
             toolError();
-            return { content: [{ type: "text", text: "工具执行失败。" }], details: {}, isError: true, terminate: true };
+            return toolFailure("工具参数无效。");
           }
+          const call = pendingTool;
+          pendingTool = undefined;
+          if (!call || call.toolCallId !== toolCallId || call.name !== tool.name) {
+            error = { code: "tool-registration", message: "工具调用登记失败，工具未执行。" };
+            return toolFailure(error.message);
+          }
+          const signal = controller.signal;
+          if (signal.aborted) return toolFailure("工具调用已取消。");
+          const { arguments: proposedArguments, ...invocation } = call;
+          const confirmation = Promise.withResolvers<void>();
+          let registeredAt: number | undefined;
+          // The consumer reads this after the assistant message and confirms only after committing.
+          channel.push({ type: "tool-register", ...invocation, signal, acknowledge(timestamp) {
+            registeredAt = timestamp;
+            confirmation.resolve();
+          } });
+          await abortable(confirmation.promise, signal).catch(cause => { if (!signal.aborted) throw cause; });
+          if (signal.aborted) {
+            if (registeredAt !== undefined) {
+              channel.push({ type: "tool-skipped", ...invocation, arguments: proposedArguments, registeredAt, finishedAt: Date.now() });
+            }
+            return toolFailure("工具调用已取消。");
+          }
+          if (registeredAt === undefined) {
+            error = { code: "tool-registration", message: "工具调用登记失败，工具未执行。" };
+            return toolFailure(error.message);
+          }
+          channel.push({ type: "tool-start", ...invocation, arguments: proposedArguments, registeredAt, startedAt: Date.now() });
+          const observed: { result?: { content: string; isError: boolean } } = {};
+          const execution = (async () => {
+            try {
+              const content = await tool.execute(validated.data, signal);
+              if (typeof content !== "string") throw new Error("Invalid tool result");
+              if (!signal.aborted) observed.result = { content, isError: false };
+            } catch {
+              if (!signal.aborted) observed.result = { content: "工具执行失败或未执行。", isError: true };
+            }
+          })();
+          await abortable(execution, signal).catch(cause => { if (!signal.aborted) throw cause; });
+          // An abort of the wait alone gives us no observed tool result.
+          const { result } = observed;
+          if (!result) return toolFailure("已停止等待工具返回。");
+          channel.push({ type: "tool-end", ...invocation, ...result });
+          if (result.isError) {
+            toolError();
+            return toolFailure("工具执行失败。");
+          }
+          return { content: [{ type: "text", text: result.content }], details: {} };
         },
       }));
       const emit = (event: AgentEvent): void => {
@@ -92,12 +141,16 @@ export function createPiRuntime(): AgentRuntime {
             history.push(converted);
           }
         }
-        if (event.type === "tool_execution_start") channel.push({ type: "tool-start", toolCallId: event.toolCallId, name: event.toolName, arguments: jsonObject.parse(event.args) });
-        if (event.type === "tool_execution_end") {
-          const result: unknown = event.result;
-          const content = event.isError ? "工具执行失败或未执行。" : z.object({ content: z.array(z.object({ type: z.string(), text: z.string().optional() })) }).parse(result).content.map(part => part.text ?? "").join("\n");
-          if (event.isError) toolError();
-          channel.push({ type: "tool-end", toolCallId: event.toolCallId, name: event.toolName, content, isError: event.isError });
+        if (event.type === "tool_execution_start") {
+          pendingTool = { turn: turns, toolCallId: event.toolCallId, name: event.toolName, arguments: jsonObject.parse(event.args) };
+        }
+        if (event.type === "tool_execution_end" && pendingTool) {
+          const { arguments: args, ...invocation } = pendingTool;
+          pendingTool = undefined;
+          if (controller.signal.aborted) return;
+          toolError();
+          channel.push({ type: "tool-start", ...invocation, arguments: args, skipped: true });
+          channel.push({ type: "tool-end", ...invocation, content: "工具执行失败或未执行。", isError: true });
         }
       };
       const producer = (async () => {

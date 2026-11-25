@@ -1,4 +1,4 @@
-export type { ChatStore, RunRecord } from "./contracts.ts";
-export { SqliteChatStore } from "./sqlite.ts";
+export type { ChatStore, PersistentChatStore, RunRecord } from "./contracts.ts";
+export { openSqliteStorage } from "./database.ts";
 export { FileModelConfigurationStore } from "./model-configuration.ts";
 export { FileDeveloperSettingsStore } from "./developer-settings.ts";

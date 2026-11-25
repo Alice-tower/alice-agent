@@ -20,7 +20,10 @@ test("Pi Runtime calls Ollama, executes backend time tool and completes", { skip
       { role: "system", content: "You are testing an assistant's tool integration. To answer questions about current time, you must first call get_backend_time. After its result, give one short sentence. /no_think" },
       { role: "user", content: "Call get_backend_time, then tell me the backend timezone and how many seconds remain until midnight. /no_think" },
     ],
-  }, { provider, tools: [createBackendTimeTool()], allowedTools: ["get_backend_time"] })) events.push(event);
+  }, { provider, tools: [createBackendTimeTool()], allowedTools: ["get_backend_time"] })) {
+    events.push(event);
+    if (event.type === "tool-register") event.acknowledge(Date.now());
+  }
   const done = events.at(-1);
   assert.equal(done?.type, "done");
   if (done?.type !== "done") throw new Error("Missing final runtime result");

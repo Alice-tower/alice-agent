@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { BackendClient, ClientError, validateConnection } from "../../src/desktop/backend-client.ts";
-import type { RunSnapshot } from "../../src/api/contracts.ts";
+import { RunReferenceSchema } from "../../src/desktop/bridge.ts";
+import { RunIdSchema } from "../../src/api/contracts.ts";
+import type { ExecutionSnapshot, RunSnapshot } from "../../src/api/contracts.ts";
 
 async function connectedClient(t: TestContext) {
   const mocked = globalThis.fetch;
@@ -20,7 +22,7 @@ async function connectedClient(t: TestContext) {
 
 const connection = { baseUrl: "http://127.0.0.1:4317", token: "private-token" };
 const run: RunSnapshot = {
-  id: "00000000-0000-4000-8000-000000000001", conversationId: "00000000-0000-4000-8000-000000000002",
+  id: "1", conversationId: "00000000-0000-4000-8000-000000000002",
   requestId: "00000000-0000-4000-8000-000000000003", providerId: "ollama", model: "model",
   status: "completed", turns: 1, content: [{ type: "text", turn: 1, index: 0, text: "你好" }], createdAt: 1, updatedAt: 2,
 };
@@ -43,14 +45,38 @@ test("authenticates requests and validates the backend protocol before exposing 
     requested = String(url);
     assert.equal(new Headers(init?.headers).get("authorization"), "Bearer private-token");
     assert.equal(init?.redirect, "error");
-    return Response.json({ version: 2, chatPolicy: { id: "00000000-0000-4000-8000-000000000004", name: "Custom policy" }, tools: [] });
+    return Response.json({ version: 3, chatPolicy: { id: "00000000-0000-4000-8000-000000000004", name: "Custom policy" }, mainPolicy: null, tools: [] });
   };
   const client = await connectedClient(t);
   assert.equal((await client.info()).chatPolicy?.name, "Custom policy");
-  assert.equal(requested, "http://127.0.0.1:4317/api/v2/info");
+  assert.equal(requested, "http://127.0.0.1:4317/api/v3/info");
   assert.doesNotMatch(JSON.stringify(client), /private-token/);
-  globalThis.fetch = async () => Response.json({ version: 99, chatPolicy: null, tools: [] });
+  globalThis.fetch = async () => Response.json({ version: 99, chatPolicy: null, mainPolicy: null, tools: [] });
   await assert.rejects(() => client.info(), error => error instanceof ClientError && error.kind === "protocol");
+});
+
+test("a version mismatch fails the first connection attempt with an update message", async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  for (const [status, code] of [[410, "version-mismatch"], [404, "not-found"]] as const) {
+    let requests = 0;
+    globalThis.fetch = async (url, init) => {
+      assert.equal(String(url), `${connection.baseUrl}/api/v3/client-session`);
+      assert.equal(init?.method, "POST");
+      requests++;
+      return Response.json({ error: { code, message: "private backend message" } }, { status });
+    };
+    const client = new BackendClient(connection);
+    await assert.rejects(client.connect(), error => {
+      assert.ok(error instanceof ClientError);
+      assert.equal(error.kind, "version");
+      assert.match(error.message, /版本/);
+      assert.doesNotMatch(error.message, /private backend message/);
+      return true;
+    });
+    assert.equal(client.connected, false);
+    assert.equal(requests, 1);
+  }
 });
 
 test("does not forward provider error bodies or credentials to the renderer", async t => {
@@ -69,28 +95,65 @@ test("does not forward provider error bodies or credentials to the renderer", as
   await assert.rejects(() => next.info(), error => error instanceof ClientError && error.message === "供应商拒绝了访问，请检查 API 密钥。");
 });
 
-test("follows discrete JSON revisions, skips unchanged waits and stops at completion", async t => {
+test("accepts canonical positive decimal run IDs in both desktop scopes", () => {
+  for (const scope of ["conversation", "persistent-chat"]) {
+    assert.equal(RunReferenceSchema.parse({ scope, id: "1" }).id, "1");
+    for (const id of [1, "0", "01", "-1", "1\n", "1e2", "9007199254740992", run.conversationId]) {
+      assert.ok(!RunReferenceSchema.safeParse({ scope, id }).success);
+    }
+  }
+  assert.equal(RunIdSchema.parse("9007199254740991"), "9007199254740991");
+});
+
+test("follows discrete JSON revisions, skips unchanged waits and keeps watching while cancelling", async t => {
   const original = globalThis.fetch;
   t.after(() => { globalThis.fetch = original; });
   const urls: string[] = [];
-  const snapshots: RunSnapshot[] = [];
-  const running = { ...run, status: "running", content: [], updatedAt: 1 };
+  const snapshots: ExecutionSnapshot[] = [];
+  const running: RunSnapshot = { ...run, status: "running", content: [], updatedAt: 1 };
+  const cancelling: RunSnapshot = { ...running, status: "cancelling", updatedAt: 2 };
+  const cancelled: RunSnapshot = { ...cancelling, status: "cancelled", updatedAt: 3 };
+  const revisions = [running, running, cancelling, cancelled];
   globalThis.fetch = async (url, init) => {
     urls.push(String(url));
     assert.equal(new Headers(init?.headers).get("x-alice-session"), "a".repeat(64));
-    return Response.json(urls.length < 3 ? running : run);
+    return Response.json(revisions[urls.length - 1]);
   };
-  await (await connectedClient(t)).follow(run.id, new AbortController().signal, snapshot => snapshots.push(snapshot));
-  assert.deepEqual(snapshots, [running, run]);
-  assert.deepEqual(urls.map(url => new URL(url).search), ["", "?after=1", "?after=1"]);
+  await (await connectedClient(t)).follow({ scope: "conversation", id: run.id }, new AbortController().signal, snapshot => snapshots.push(snapshot));
+  assert.deepEqual(snapshots, [running, cancelling, cancelled]);
+  assert.deepEqual(urls.map(url => new URL(url).search), ["", "?after=1", "?after=1", "?after=2"]);
+});
+
+test("same numeric IDs address different tasks in the two desktop scopes", async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  const paths: string[] = [];
+  const { conversationId: _, ...persistent } = run;
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    paths.push(`${init?.method} ${path}`);
+    return Response.json(path.includes("/persistent-chat/") ? { ...persistent, model: "main" } : run);
+  };
+  const client = await connectedClient(t);
+  const conversationRun = { scope: "conversation", id: run.id } as const;
+  const persistentRun = { scope: "persistent-chat", id: run.id } as const;
+  await client.follow(conversationRun, new AbortController().signal, reply => assert.equal(reply.model, "model"));
+  await client.follow(persistentRun, new AbortController().signal, reply => assert.equal(reply.model, "main"));
+  assert.equal((await client.cancel(conversationRun)).model, "model");
+  assert.equal((await client.cancel(persistentRun)).model, "main");
+  assert.deepEqual(paths, [
+    "GET /api/v3/runs/1", "GET /api/v3/persistent-chat/runs/1",
+    "POST /api/v3/runs/1/cancel", "POST /api/v3/persistent-chat/runs/1/cancel",
+  ]);
 });
 
 test("rejects an unrelated task snapshot rather than mixing conversations", async t => {
   const original = globalThis.fetch;
   t.after(() => { globalThis.fetch = original; });
-  globalThis.fetch = async () => Response.json({ ...run, id: "other" });
+  globalThis.fetch = async () => Response.json({ ...run, id: "2" });
   const client = await connectedClient(t);
-  await assert.rejects(() => client.follow(run.id, new AbortController().signal, () => assert.fail("No invalid snapshot should be delivered")), error => error instanceof ClientError && error.kind === "protocol");
+  await assert.rejects(() => client.follow({ scope: "conversation", id: run.id }, new AbortController().signal, () => assert.fail("No invalid snapshot should be delivered")), error => error instanceof ClientError && error.kind === "protocol");
+  await assert.rejects(() => client.cancel({ scope: "conversation", id: run.id }), error => error instanceof ClientError && error.kind === "protocol");
 });
 
 test("failed task queries are reconnectable and stopping a watcher aborts its pending request", async t => {
@@ -98,7 +161,7 @@ test("failed task queries are reconnectable and stopping a watcher aborts its pe
   t.after(() => { globalThis.fetch = original; });
   const client = await connectedClient(t);
   globalThis.fetch = async () => { throw new TypeError("network lost"); };
-  await assert.rejects(() => client.follow(run.id, new AbortController().signal, () => undefined), error => error instanceof ClientError && error.kind === "connection");
+  await assert.rejects(() => client.follow({ scope: "conversation", id: run.id }, new AbortController().signal, () => undefined), error => error instanceof ClientError && error.kind === "connection");
   const controller = new AbortController();
   let requestSignal: AbortSignal | null | undefined;
   const started = Promise.withResolvers<void>();
@@ -107,7 +170,7 @@ test("failed task queries are reconnectable and stopping a watcher aborts its pe
     started.resolve();
     return new Promise((_resolve, reject) => requestSignal?.addEventListener("abort", () => reject(requestSignal?.reason), { once: true }));
   };
-  const pending = client.follow(run.id, controller.signal, () => assert.fail("Stopped watcher must not deliver snapshots"));
+  const pending = client.follow({ scope: "conversation", id: run.id }, controller.signal, () => assert.fail("Stopped watcher must not deliver snapshots"));
   await started.promise;
   controller.abort();
   await pending;
@@ -127,7 +190,7 @@ test("lost connection responses retry the same attempt, and every business reque
     }
     if (init?.method === "DELETE") return Response.json({});
     assert.equal(new Headers(init?.headers).get("x-alice-session"), "b".repeat(64)); businessCalls++;
-    return Response.json({ version: 2, chatPolicy: null, tools: [] });
+    return Response.json({ version: 3, chatPolicy: null, mainPolicy: null, tools: [] });
   };
   const client = new BackendClient(connection); t.after(() => client.close());
   assert.equal((await client.connect()).status, "connected"); await client.info();
@@ -153,6 +216,34 @@ test("heartbeats run every 10s and successful confirmations renew the local 30s 
     assert.equal(heartbeats, index); assert.equal(client.connected, true);
   }
   assert.equal(disconnected, 0);
+});
+
+test("an incompatible heartbeat disconnects immediately and stops further heartbeats", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  let now = 0;
+  let heartbeats = 0;
+  const disconnected: string[] = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/client-session")) return Response.json({ status: "connected", credential: "c".repeat(64), timeoutSeconds: 30 });
+    assert.ok(String(url).endsWith("/heartbeat"));
+    assert.deepEqual(JSON.parse(String(init?.body)), {});
+    heartbeats++;
+    return Response.json({ error: { code: "version-mismatch", message: "API version changed" } }, { status: 410 });
+  };
+  const client = new BackendClient(connection, false, { now: () => now, onDisconnect: message => disconnected.push(message) });
+  await client.connect();
+  now = 10_000;
+  t.mock.timers.tick(10_000);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(disconnected.length, 1);
+  assert.match(disconnected[0]!, /前后端协议版本不一致/);
+  await assert.rejects(client.info(), error => error instanceof ClientError && error.kind === "session");
+  now = 20_000;
+  t.mock.timers.tick(10_000);
+  assert.equal(heartbeats, 1);
+  assert.equal(disconnected.length, 1);
 });
 
 test("pending heartbeats do not overlap, and a response arriving after 30s cannot revive a cleared connection", async t => {

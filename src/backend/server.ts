@@ -1,10 +1,12 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
-import { API_VERSION, CLIENT_SESSION_HEADER, ClientSessionInputSchema, DeveloperSettingsSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
+import { ApplicationError } from "../api/application-error.ts";
+import { API_VERSION, API_VERSION_MISMATCH, CLIENT_SESSION_HEADER, ClientSessionInputSchema, DeveloperSettingsSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
 import { ClientSessions, ClientSessionError } from "./client-sessions.ts";
 import { ProviderError, ModelConfigurationError, type ModelConfiguration } from "../provider/index.ts";
-import { ApplicationError, type RunService } from "../runs/index.ts";
+import type { PersistentChatService } from "../persistent-chat/index.ts";
+import type { RunService } from "../runs/index.ts";
 
 function authenticate(request: IncomingMessage, token: string): boolean {
   const value = request.headers.authorization;
@@ -26,9 +28,11 @@ async function body(request: IncomingMessage): Promise<unknown> {
   catch { throw new ApplicationError(400, "json", "JSON 格式不正确。"); }
 }
 
-export function createBackendServer(options: { token: string; service: RunService; models: ModelConfiguration; toolNames: string[]; sessions?: ClientSessions }) {
+export function createBackendServer(options: {
+  token: string; service: RunService; persistentChat: PersistentChatService; models: ModelConfiguration; toolNames: string[]; sessions?: ClientSessions;
+}) {
   if (options.token.length < 24) throw new Error("Backend token must contain at least 24 characters");
-  const { service, models } = options;
+  const { service, persistentChat, models } = options;
   const sessions = options.sessions ?? new ClientSessions();
   const server = createServer((request, response) => {
     const json = (status: number, value: unknown) => {
@@ -39,7 +43,10 @@ export function createBackendServer(options: { token: string; service: RunServic
       if (!authenticate(request, options.token)) throw new ApplicationError(401, "authentication", "访问凭据无效。");
       const url = new URL(request.url ?? "/", "http://backend.local");
       const parts = url.pathname.split("/").filter(Boolean).map(part => decodeURIComponent(part));
-      if (parts[0] !== "api" || parts[1] !== `v${API_VERSION}`) throw new ApplicationError(404, "not-found", "接口不存在或版本不受支持。");
+      if (parts[0] !== "api" || !/^v\d+$/.test(parts[1] ?? "")) throw new ApplicationError(404, "not-found", "接口不存在。");
+      if (parts[1] !== `v${API_VERSION}`) {
+        throw new ApplicationError(410, API_VERSION_MISMATCH, `后端仅支持 API v${API_VERSION}，请将前后端更新到相同协议版本。`);
+      }
       const method = request.method;
       const header = request.headers[CLIENT_SESSION_HEADER];
       const credential = typeof header === "string" ? header : undefined;
@@ -65,7 +72,13 @@ export function createBackendServer(options: { token: string; service: RunServic
       }
       if (method === "GET" && parts.length === 3 && parts[2] === "info") {
         const policy = models.effectivePolicy("chat");
-        return json(200, { version: API_VERSION, chatPolicy: policy ? { id: policy.id, name: policy.name } : null, tools: options.toolNames });
+        const primary = models.effectivePolicy("default");
+        return json(200, {
+          version: API_VERSION,
+          chatPolicy: policy ? { id: policy.id, name: policy.name } : null,
+          mainPolicy: primary ? { id: primary.id, name: primary.name } : null,
+          tools: options.toolNames,
+        });
       }
       if (parts.length === 3 && parts[2] === "model-settings" && method === "GET") return json(200, models.settings());
       if (parts[2] === "providers") {
@@ -103,23 +116,32 @@ export function createBackendServer(options: { token: string; service: RunServic
         if (parts.length === 4 && method === "GET") return json(200, service.conversation(parts[3]!));
         if (parts.length === 5 && parts[4] === "messages" && method === "POST") return json(202, service.submit(parts[3]!, SubmitMessageSchema.parse(await readBody())));
       }
-      if (parts[2] === "runs" && parts[3]) {
-        const id = parts[3];
-        if (parts.length === 4 && method === "GET") {
+      const isPersistent = parts[2] === "persistent-chat";
+      if (isPersistent) {
+        if (parts.length === 3 && method === "GET") return json(200, persistentChat.detail());
+        if (parts.length === 4 && parts[3] === "messages" && method === "POST") {
+          return json(202, persistentChat.submit(SubmitMessageSchema.parse(await readBody())));
+        }
+      }
+      const runRoute = parts.slice(isPersistent ? 3 : 2);
+      const [resource, id, action] = runRoute;
+      if (resource === "runs" && id) {
+        const runs = isPersistent ? persistentChat : service;
+        if (runRoute.length === 2 && method === "GET") {
           const after = url.searchParams.get("after");
-          if (after === null) return json(200, service.run(id));
+          if (after === null) return json(200, runs.run(id));
           const revision = z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).parse(after);
           const disconnected = new AbortController();
           const cancel = () => disconnected.abort();
           response.once("close", cancel);
           try {
-            const run = await service.waitForUpdate(id, revision, AbortSignal.any([sessionSignal, disconnected.signal, AbortSignal.timeout(10_000)]));
+            const run = await runs.waitForUpdate(id, revision, AbortSignal.any([sessionSignal, disconnected.signal, AbortSignal.timeout(10_000)]));
             if (response.destroyed) return;
             sessions.require(credential);
             return json(200, run);
           } finally { response.off("close", cancel); }
         }
-        if (parts.length === 5 && parts[4] === "cancel" && method === "POST") { z.strictObject({}).parse(await readBody()); return json(200, service.cancel(id)); }
+        if (runRoute.length === 3 && action === "cancel" && method === "POST") { z.strictObject({}).parse(await readBody()); return json(200, runs.cancel(id)); }
       }
       throw new ApplicationError(404, "not-found", "接口不存在。");
     })().catch(error => {

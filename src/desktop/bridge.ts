@@ -1,9 +1,14 @@
-import type { DeveloperSettings, ModelSettings, ModelPolicyInput, ModelPolicy, ModelUsage, ModelUsageInput, Conversation, ConversationDetail, ProviderDetails, ProviderInput, ProviderTestInput, RunSnapshot, ServerInfo, SubmitMessage } from "../api/contracts.ts";
+import { z } from "zod";
+import { RunIdSchema } from "../api/contracts.ts";
+import type { DeveloperSettings, ModelSettings, ModelPolicyInput, ModelPolicy, ModelUsage, ModelUsageInput, Conversation, ConversationDetail, ExecutionSnapshot, PersistentChatDetail, ProviderDetails, ProviderInput, ProviderTestInput, RunSnapshot, ServerInfo, SubmitMessage } from "../api/contracts.ts";
 
 export interface ConnectionInput { baseUrl: string; token: string }
 export interface ConnectionState { state: "connected" | "disconnected" | "reconnecting"; message?: string }
 export type BridgeResult<T> = { ok: true; value: T } | { ok: false; error: string };
 export type ConnectResult = { status: "connected"; info: ServerInfo } | { status: "occupied"; occupancyId: string };
+export const RunReferenceSchema = z.strictObject({ scope: z.enum(["conversation", "persistent-chat"]), id: RunIdSchema });
+export type RunReference = z.infer<typeof RunReferenceSchema>;
+export type RunUpdate = { scope: RunReference["scope"]; run: ExecutionSnapshot };
 
 /** Only these capabilities are available to the isolated renderer. */
 export interface DesktopBridge {
@@ -31,8 +36,10 @@ export interface DesktopBridge {
   createConversation(): Promise<BridgeResult<Conversation>>;
   conversation(id: string): Promise<BridgeResult<ConversationDetail>>;
   submit(id: string, message: SubmitMessage): Promise<BridgeResult<RunSnapshot>>;
-  cancel(id: string): Promise<BridgeResult<RunSnapshot>>;
-  watch(id: string): Promise<BridgeResult<void>>;
-  onRun(handler: (run: RunSnapshot) => void): () => void;
+  persistentChat(): Promise<BridgeResult<PersistentChatDetail>>;
+  submitPersistentChat(message: SubmitMessage): Promise<BridgeResult<ExecutionSnapshot>>;
+  cancel(target: RunReference): Promise<BridgeResult<ExecutionSnapshot>>;
+  watch(target?: RunReference): Promise<BridgeResult<void>>;
+  onRun(handler: (update: RunUpdate) => void): () => void;
   onConnection(handler: (state: ConnectionState) => void): () => void;
 }

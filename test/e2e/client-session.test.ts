@@ -7,7 +7,8 @@ import { resolve } from "node:path";
 import { _electron } from "playwright";
 import { createBackendServer } from "../../src/backend/index.ts";
 import { RunService } from "../../src/runs/index.ts";
-import { SqliteChatStore } from "../../src/storage/index.ts";
+import { PersistentChatService } from "../../src/persistent-chat/index.ts";
+import { openSqliteStorage } from "../../src/storage/index.ts";
 import { ProviderRegistry } from "../../src/provider/index.ts";
 import { memoryModelConfiguration, configureChat } from "../backend/model-fixture.ts";
 import type { AgentRuntime } from "../../src/runtime/index.ts";
@@ -33,11 +34,14 @@ test("two desktops explicitly take over, clean disconnected views, reconnect thr
     yield { type: "assistant-message", message, turn: 2 };
     yield { type: "done", result: { status: "completed", turns: 2, messages: [...request.messages, progress, message] } };
   } };
-  const store = new SqliteChatStore(":memory:"); const service = new RunService({ store, models, runtime, tools: [] });
-  const token = randomUUID() + randomUUID(); const server = createBackendServer({ token, service, models, toolNames: [] });
+  const storage = openSqliteStorage(":memory:");
+  const service = new RunService({ store: storage.chat, models, runtime, tools: [] });
+  const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, tools: [] });
+  const token = randomUUID() + randomUUID();
+  const server = createBackendServer({ token, service, persistentChat, models, toolNames: [] });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
-  t.after(async () => { gate.resolve(); await service.stop(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); store.close(); });
+  t.after(async () => { gate.resolve(); await Promise.all([service.stop(), persistentChat.stop()]); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); storage.close(); });
   const baseUrl = `http://127.0.0.1:${address.port}`;
   const launch = async (name: string) => {
     const env: Record<string, string> = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
@@ -88,20 +92,20 @@ test("two desktops explicitly take over, clean disconnected views, reconnect thr
 
 test("an idle desktop uses its negotiated 20s timeout, clears its view, and reconnects only on user action", { timeout: 60_000 }, async t => {
   const directory = resolve("tmp/client-timeout-e2e", randomUUID()); await mkdir(directory, { recursive: true });
-  const id = randomUUID(); const runId = randomUUID(); let blockHeartbeat = false; let heartbeats = 0; let acquisitions = 0;
+  const id = randomUUID(); const runId = "1"; let blockHeartbeat = false; let heartbeats = 0; let acquisitions = 0;
   const conversation = { id, title: "断开前的会话", createdAt: 0, updatedAt: 0 };
   const server = createServer((request, response) => {
     request.resume(); response.setHeader("content-type", "application/json");
     const path = request.url;
-    if (path === "/api/v2/client-session" && request.method === "POST") {
+    if (path === "/api/v3/client-session" && request.method === "POST") {
       acquisitions++; response.end(JSON.stringify({ status: "connected", credential: "f".repeat(64), timeoutSeconds: 20 }));
-    } else if (path === "/api/v2/client-session/heartbeat") {
+    } else if (path === "/api/v3/client-session/heartbeat") {
       heartbeats++; if (blockHeartbeat) response.statusCode = 503;
       response.end(JSON.stringify(blockHeartbeat ? { error: { code: "unavailable", message: "Temporary failure" } } : {}));
     } else if (request.method === "DELETE") response.end("{}");
-    else if (path === "/api/v2/info") response.end(JSON.stringify({ version: 2, chatPolicy: null, tools: [] }));
-    else if (path === "/api/v2/conversations") response.end(JSON.stringify([conversation]));
-    else if (path === `/api/v2/conversations/${id}`) response.end(JSON.stringify({ conversation, messages: [{ id: randomUUID(), role: "user", text: "断开后必须清理的消息", createdAt: 0, runId }], runs: [] }));
+    else if (path === "/api/v3/info") response.end(JSON.stringify({ version: 3, chatPolicy: null, mainPolicy: null, tools: [] }));
+    else if (path === "/api/v3/conversations") response.end(JSON.stringify([conversation]));
+    else if (path === `/api/v3/conversations/${id}`) response.end(JSON.stringify({ conversation, messages: [{ id: randomUUID(), role: "user", text: "断开后必须清理的消息", createdAt: 0, runId }], runs: [] }));
     else { response.statusCode = 404; response.end("{}"); }
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));

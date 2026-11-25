@@ -1,5 +1,6 @@
-import type { DesktopBridge, BridgeResult, ConnectResult } from "./bridge.ts";
-import type { DeveloperSettings, Conversation, ConversationDetail, RunSnapshot, ServerInfo } from "../api/contracts.ts";
+import type { DesktopBridge, BridgeResult, ConnectResult, RunReference } from "./bridge.ts";
+import { isRunActive } from "../api/contracts.ts";
+import type { ChatMessage, DeveloperSettings, Conversation, ExecutionSnapshot, ServerInfo } from "../api/contracts.ts";
 import { ModelSettings } from "./model-settings.ts";
 import { modelParameterSummary } from "./model-parameters.ts";
 import { renderMarkdown } from "./markdown.ts";
@@ -32,17 +33,31 @@ const ui = {
   connectionStatus: element<HTMLSpanElement>("connection-status"),
   connectionDescription: element<HTMLParagraphElement>("connection-description"),
   newConversation: element<HTMLButtonElement>("new-conversation"), list: element<HTMLElement>("conversation-list"),
+  persistentChat: element<HTMLButtonElement>("persistent-chat"),
   messages: element<HTMLElement>("messages"), title: element<HTMLElement>("conversation-title"),
   form: element<HTMLFormElement>("message-form"), input: element<HTMLTextAreaElement>("message-input"),
   send: element<HTMLButtonElement>("send"), cancel: element<HTMLButtonElement>("cancel"),
   runStatus: element<HTMLElement>("run-status"), error: element<HTMLElement>("error"),
 };
+const persistentChat = Symbol("persistent-chat");
+type ChatTarget = string | typeof persistentChat;
+interface ChatView {
+  title: string;
+  messages: ChatMessage[];
+  runs: ExecutionSnapshot[];
+}
+interface PendingSubmit {
+  requestId: string;
+  revision: number;
+}
+
 let connected = false;
 let info: ServerInfo | undefined;
 let conversations: Conversation[] = [];
-let selected: string | undefined;
-let detail: ConversationDetail | undefined;
-let currentRun: RunSnapshot | undefined;
+let selected: ChatTarget | undefined;
+let detail: ChatView | undefined;
+let currentRun: ExecutionSnapshot | undefined;
+let loadingChat = false;
 let sending = false;
 let connecting = false;
 let configured = false;
@@ -50,7 +65,10 @@ let entered = false;
 let savedUrl = "";
 let selectionGeneration = 0;
 let backendGeneration = 0;
-let pendingSubmit: { requestId: string; text: string; conversationId: string } | undefined;
+let historyGeneration = 0;
+let draftRevision = 0;
+const pendingSubmits = new Map<ChatTarget, Map<string, PendingSubmit>>();
+const pendingCancels = new Set<string>();
 let occupancyId: string | undefined;
 let candidateUrl = "";
 let developerBusy = false;
@@ -58,20 +76,22 @@ let developerSettings: DeveloperSettings | undefined;
 const modelSettings = new ModelSettings(window.alice, async () => {
   try {
     info = await unwrap(window.alice.info());
-    showError(info.chatPolicy ? undefined : "请先在“设置 → 模型服务 → 功能使用”设置主策略，或单独设置对话策略。");
+    showError(policyHint());
     updateControls();
   }
   catch (error) { showError(error); throw error; }
 }, updateControls);
 
 // Requests can arrive in a different order. Terminal snapshots are final.
-function acceptRun(next: RunSnapshot | undefined) {
-  if (!next) { currentRun = undefined; return; }
-  if (currentRun?.id === next.id) {
-    if (currentRun.status !== "running" && next.status === "running") return;
-    if (next.updatedAt < currentRun.updatedAt) return;
+function acceptRun(next: ExecutionSnapshot | undefined) {
+  if (next && currentRun?.id === next.id) {
+    if ((!isRunActive(currentRun.status) && isRunActive(next.status)) || next.updatedAt < currentRun.updatedAt) next = currentRun;
   }
   currentRun = next;
+  if (!detail || !next) return;
+  const index = detail.runs.findIndex(run => run.id === next.id);
+  if (index === -1) detail.runs.push(next);
+  else detail.runs[index] = next;
 }
 
 class StaleBackendResponse extends Error {}
@@ -87,13 +107,26 @@ function showError(error?: unknown) {
   ui.error.textContent = error instanceof Error ? error.message : typeof error === "string" ? error : "";
   ui.error.hidden = !ui.error.textContent;
 }
+function policyHint() {
+  if (selected === persistentChat) return info?.mainPolicy ? undefined : "请先在“设置 → 模型服务 → 功能使用”设置主策略。";
+  return info?.chatPolicy ? undefined : "请先在“设置 → 模型服务 → 功能使用”设置主策略，或为普通会话指定策略。";
+}
+function runScope(target: ChatTarget): RunReference["scope"] {
+  return target === persistentChat ? "persistent-chat" : "conversation";
+}
+
+function pendingCancelKey(target: ChatTarget, id: string): string {
+  return `${backendGeneration}:${runScope(target)}:${id}`;
+}
+
 function updateControls() {
-  const active = currentRun?.status === "running";
-  ui.send.disabled = !connected || !info?.chatPolicy || !ui.input.value.trim() || active || sending;
+  const active = isRunActive(currentRun?.status);
+  ui.send.disabled = !connected || !!policyHint() || !ui.input.value.trim() || active || sending || loadingChat;
   ui.cancel.hidden = !active;
-  ui.cancel.disabled = !connected;
+  ui.cancel.disabled = !connected || loadingChat || selected === undefined || currentRun?.status !== "running" || pendingCancels.has(pendingCancelKey(selected, currentRun.id));
   ui.input.disabled = !connected;
   ui.newConversation.disabled = !connected || sending;
+  ui.persistentChat.disabled = !connected || sending;
   ui.connect.disabled = connecting || modelSettings.busy || developerBusy || ui.occupied.open;
   ui.takeover.disabled = connecting; ui.cancelConnect.disabled = connecting;
   ui.closeSetup.hidden = entered;
@@ -103,10 +136,12 @@ function updateControls() {
   ui.saveDeveloper.disabled = developerBusy || !developerSettings;
   ui.connect.textContent = connecting ? "连接中…" : entered ? "保存并连接" : "连接并进入";
   for (const button of ui.settingsNav.querySelectorAll<HTMLButtonElement>("button")) button.disabled = connecting || developerBusy;
-  for (const button of ui.list.querySelectorAll<HTMLButtonElement>("button")) button.disabled = sending;
+  for (const button of ui.list.querySelectorAll<HTMLButtonElement>("button")) button.disabled = !connected || sending;
 }
 
 function renderConversations() {
+  ui.persistentChat.classList.toggle("selected", selected === persistentChat);
+  ui.persistentChat.setAttribute("aria-current", String(selected === persistentChat));
   ui.list.replaceChildren();
   if (!conversations.length) {
     const empty = document.createElement("p"); empty.className = "list-empty"; empty.textContent = connected ? "开始第一段对话" : "连接后查看你的会话";
@@ -115,12 +150,13 @@ function renderConversations() {
   for (const conversation of conversations) {
     const button = document.createElement("button");
     button.className = `conversation-item${selected === conversation.id ? " selected" : ""}`;
+    button.disabled = !connected || sending;
     button.dataset.conversationId = conversation.id;
     button.dataset.testid = "conversation-item";
     const title = document.createElement("span"); title.textContent = conversation.title;
     const date = document.createElement("small"); date.textContent = new Date(conversation.updatedAt).toLocaleDateString("zh-CN", { month: "short", day: "numeric" });
     button.append(title, date);
-    button.addEventListener("click", () => { void loadConversation(conversation.id).catch(showError); });
+    button.addEventListener("click", () => { void loadChat(conversation.id).catch(showError); });
     ui.list.append(button);
   }
 }
@@ -133,13 +169,13 @@ function message(role: "user" | "assistant", text: string) {
   return article;
 }
 
-const statusLabels: Record<RunSnapshot["status"], string> = {
-  running: "正在处理", completed: "已完成", failed: "执行失败", cancelled: "已停止", limited: "已达到执行上限", interrupted: "后端重启，任务已中断",
+const statusLabels: Record<ExecutionSnapshot["status"], string> = {
+  running: "正在处理", cancelling: "正在停止…", completed: "已完成", failed: "执行失败", cancelled: "已停止", limited: "已达到执行上限", interrupted: "后端重启，任务已中断",
 };
 
 function toolName(name: string) { return name === "get_backend_time" ? "读取后端时间" : name; }
 
-function runStatus(run: RunSnapshot) {
+function runStatus(run: ExecutionSnapshot) {
   if (run.status !== "running") return statusLabels[run.status];
   if (run.activity?.type === "thinking") return "思考中…";
   if (run.activity?.type === "tool") return `正在使用工具：${toolName(run.activity.name)}…`;
@@ -158,7 +194,7 @@ function disclosure(key: string, open = false) {
   return details;
 }
 
-function runDetails(run: RunSnapshot) {
+function runDetails(run: ExecutionSnapshot) {
   const container = document.createElement("div"); container.className = "run-details";
   if (run.policy) {
     const policy = disclosure(`${run.id}:policy`);
@@ -167,7 +203,7 @@ function runDetails(run: RunSnapshot) {
     body.textContent = `${run.policy.providerName} · ${run.policy.model} · ${modelParameterSummary(run.policy.parameters)}`;
     policy.append(summary, body); container.append(policy);
   }
-  if (run.status !== "running" && run.status !== "completed") {
+  if (!isRunActive(run.status) && run.status !== "completed") {
     const notice = document.createElement("p"); notice.className = "run-notice";
     notice.textContent = `${statusLabels[run.status]}${run.error?.message ? `：${run.error.message}` : ""}`;
     container.append(notice);
@@ -197,7 +233,55 @@ function reconcileChildren(parent: HTMLElement, children: HTMLElement[]) {
   }
 }
 
-function assistantMessage(run: RunSnapshot) {
+type ToolContent = Extract<ExecutionSnapshot["content"][number], { type: "tool" }>;
+const toolStatusLabels = { running: "进行中", completed: "完成", failed: "失败", skipped: "已取消，未执行", unknown: "结果未知" };
+
+function toolMetadata(tool: ToolContent) {
+  const details = document.createElement("dl"); details.className = "tool-metadata";
+  const times = [["登记时间", tool.registeredAt], ["开始时间", tool.startedAt], ["结束时间", tool.finishedAt]] as const;
+  for (const [label, timestamp] of times) {
+    if (timestamp === undefined) continue;
+    const date = new Date(timestamp);
+    const iso = date.toJSON();
+    if (iso === null) continue;
+    const term = document.createElement("dt"); term.textContent = label;
+    const description = document.createElement("dd");
+    const time = document.createElement("time"); time.dateTime = iso; time.textContent = date.toLocaleString("zh-CN");
+    description.append(time); details.append(term, description);
+  }
+  if (tool.arguments) {
+    const term = document.createElement("dt"); term.textContent = "参数";
+    const description = document.createElement("dd");
+    const args = document.createElement("pre"); args.textContent = tool.arguments;
+    description.append(args); details.append(term, description);
+  }
+  return details;
+}
+
+function toolSection(tool: ToolContent, key: string) {
+  const unknown = tool.status === "unknown";
+  const section = disclosure(key, tool.status === "running" || unknown); section.className = "tool-section run-activity";
+  const summary = document.createElement("summary");
+  const name = toolName(tool.name);
+  const status = toolStatusLabels[tool.status];
+  summary.textContent = unknown || tool.status === "skipped" ? `${name} · ${status}` : "工具活动 · 1";
+  if (unknown) {
+    const warning = document.createElement("span"); warning.className = "tool-warning";
+    warning.textContent = "请先核对实际结果，再决定下一步。";
+    summary.append(warning);
+  }
+
+  const card = document.createElement("div"); card.className = `tool-card ${tool.status}`;
+  const title = document.createElement("strong"); title.textContent = name;
+  const state = document.createElement("span"); state.textContent = status;
+  const row = document.createElement("div"); row.className = "tool-heading"; row.append(title, state); card.append(row);
+  if (unknown) card.append(toolMetadata(tool));
+  if (tool.output) { const output = document.createElement("pre"); output.textContent = tool.output; card.append(output); }
+  section.append(summary, card);
+  return section;
+}
+
+function assistantMessage(run: ExecutionSnapshot) {
   const article = reuseChild(ui.messages, `assistant:${run.id}`, run.id, () => {
     const article = message("assistant", "");
     article.querySelector(".message-body")?.remove();
@@ -226,27 +310,16 @@ function assistantMessage(run: RunSnapshot) {
         return thinking;
       }));
     } else {
-      const tool = part;
       const key = `tool:${toolIndex++}`;
-      children.push(reuseChild(article, key, JSON.stringify(tool), () => {
-        const section = disclosure(`${run.id}:${key}`, tool.status === "running"); section.className = "tool-section run-activity";
-        const summary = document.createElement("summary"); summary.textContent = "工具活动 · 1"; section.append(summary);
-        const card = document.createElement("div"); card.className = `tool-card ${tool.status}`;
-        const name = document.createElement("strong"); name.textContent = toolName(tool.name);
-        const state = document.createElement("span"); state.textContent = tool.status === "running" ? "进行中" : tool.status === "failed" ? "失败" : "完成";
-        const row = document.createElement("div"); row.className = "tool-heading"; row.append(name, state); card.append(row);
-        if (tool.output) { const output = document.createElement("pre"); output.textContent = tool.output; card.append(output); }
-        section.append(card);
-        return section;
-      }));
+      children.push(reuseChild(article, key, JSON.stringify(part), () => toolSection(part, `${run.id}:${key}`)));
     }
   }
-  if (run.status === "running") {
+  if (isRunActive(run.status)) {
     children.push(reuseChild(article, "progress", runStatus(run), () => {
       const pending = document.createElement("div"); pending.className = "run-progress"; pending.textContent = runStatus(run); return pending;
     }));
   }
-  const notice = run.status === "running" || run.status === "completed" ? undefined : [run.status, run.error];
+  const notice = isRunActive(run.status) || run.status === "completed" ? undefined : [run.status, run.error];
   children.push(reuseChild(article, "details", JSON.stringify([run.policy, notice]), () => runDetails(run)));
   reconcileChildren(article, children);
   return article;
@@ -260,7 +333,7 @@ function renderMessages() {
     if (key !== undefined && details.dataset.userOpen !== undefined) disclosureStates.set(key, details.dataset.userOpen === "true");
   }
   const children: HTMLElement[] = [];
-  ui.title.textContent = detail?.conversation.title ?? "新的灵感，从这里开始";
+  ui.title.textContent = detail?.title ?? "新的灵感，从这里开始";
   if (!detail?.messages.length && !currentRun) {
     const welcome = document.createElement("div"); welcome.className = "welcome";
     const symbol = document.createElement("div"); symbol.className = "welcome-symbol"; symbol.textContent = "✳";
@@ -268,12 +341,14 @@ function renderMessages() {
     const body = document.createElement("p"); body.textContent = connected ? "开始一段对话，Alice 会在你的后端上思考与执行。" : "连接你的后端，让 Alice 开始工作。";
     const example = document.createElement("button"); example.className = "example"; example.textContent = "读取后端当前时间，计算今天还剩多久";
     example.disabled = !connected;
-    example.addEventListener("click", () => { ui.input.value = example.textContent ?? ""; ui.input.focus(); updateControls(); });
+    example.addEventListener("click", () => { ui.input.value = example.textContent ?? ""; draftRevision++; ui.input.focus(); updateControls(); });
     welcome.append(symbol, heading, body, example); children.push(welcome);
   }
+  const runs = new Map(detail?.runs.map(run => [run.id, run]));
+  if (currentRun) runs.set(currentRun.id, currentRun);
   const renderedRuns = new Set<string>();
   for (const item of detail?.messages ?? []) {
-    const run = currentRun?.id === item.runId ? currentRun : detail?.runs.find(run => run.id === item.runId);
+    const run = runs.get(item.runId);
     if (item.role === "assistant" && run) { children.push(assistantMessage(run)); renderedRuns.add(run.id); }
     else if (item.role === "user") children.push(reuseChild(ui.messages, `user:${item.id}`, item.text, () => message("user", item.text)));
   }
@@ -286,7 +361,7 @@ function renderMessages() {
     if (open !== undefined) { details.open = open; details.dataset.userOpen = String(open); }
   }
   ui.runStatus.textContent = currentRun ? runStatus(currentRun) : "";
-  ui.runStatus.className = currentRun?.status === "running" ? "run-status active" : "run-status";
+  ui.runStatus.className = isRunActive(currentRun?.status) ? "run-status active" : "run-status";
   if (nearBottom) ui.messages.scrollTop = ui.messages.scrollHeight;
   updateControls();
 }
@@ -296,17 +371,97 @@ async function refreshConversations() {
   renderConversations();
 }
 
-async function loadConversation(id: string) {
+function confirmSubmissions(target: ChatTarget, runs: ExecutionSnapshot[]) {
+  const drafts = pendingSubmits.get(target);
+  if (!drafts) return;
+  const confirmed = new Set(runs.map(run => run.requestId));
+  for (const [text, { requestId, revision }] of drafts) {
+    if (!confirmed.has(requestId)) continue;
+    drafts.delete(text);
+    if (selected === target && revision === draftRevision && ui.input.value.trim() === text) ui.input.value = "";
+  }
+  if (!drafts.size) pendingSubmits.delete(target);
+}
+
+function assistantEntry(run: ExecutionSnapshot): ChatMessage {
+  return {
+    id: `assistant:${run.id}`, runId: run.id, role: "assistant",
+    createdAt: run.messageCreatedAt ?? run.finishedAt ?? run.createdAt,
+  };
+}
+
+function userEntry(target: ChatTarget, run: ExecutionSnapshot, text: string): ChatMessage {
+  return { id: target === persistentChat ? run.requestId : run.id, runId: run.id, role: "user", text, createdAt: run.createdAt };
+}
+
+async function readChat(target: ChatTarget): Promise<ChatView> {
+  if (target !== persistentChat) {
+    const { conversation, messages, runs } = await unwrap(window.alice.conversation(target));
+    return { title: conversation.title, messages: [...messages], runs: [...runs] };
+  }
+  const { entries } = await unwrap(window.alice.persistentChat());
+  const messages = entries.flatMap(({ text, run }) => [userEntry(target, run, text), assistantEntry(run)]);
+  return { title: "常驻对话", messages, runs: entries.map(entry => entry.run) };
+}
+
+function acceptHistory(target: ChatTarget, next: ChatView) {
+  confirmSubmissions(target, next.runs);
+  // A history request can precede the receipt of a newer submission.
+  if (currentRun && !next.runs.some(run => run.id === currentRun?.id)) return;
+  detail = next;
+  acceptRun(next.runs.findLast(run => isRunActive(run.status)) ?? next.runs.at(-1));
+  if (currentRun && !next.messages.some(item => item.runId === currentRun?.id && item.role === "assistant")) {
+    next.messages.push(assistantEntry(currentRun));
+  }
+}
+
+function watchChat(target: ChatTarget) {
+  const watched = currentRun && isRunActive(currentRun.status) ? { scope: runScope(target), id: currentRun.id } : undefined;
+  return unwrap(window.alice.watch(watched));
+}
+
+async function refreshChat(target: ChatTarget) {
+  const generation = ++historyGeneration;
+  const selection = selectionGeneration;
+  const isCurrent = () => generation === historyGeneration && selection === selectionGeneration && target === selected;
+  try {
+    const next = await readChat(target);
+    if (!isCurrent()) return;
+    const previousRun = currentRun?.id;
+    acceptHistory(target, next);
+    renderMessages();
+    if (currentRun?.id !== previousRun && isRunActive(currentRun?.status)) await watchChat(target);
+    if (target !== persistentChat) await refreshConversations();
+  } catch (error) { if (isCurrent()) showError(error); }
+}
+
+async function loadChat(target: ChatTarget) {
   const generation = ++selectionGeneration;
-  const next = await unwrap(window.alice.conversation(id));
-  if (generation !== selectionGeneration) return;
-  selected = id; detail = next;
-  const nextRun = next.runs.findLast(run => run.status === "running") ?? next.runs.at(-1);
-  if (currentRun?.conversationId !== id) currentRun = undefined;
-  acceptRun(nextRun);
-  pendingSubmit = undefined;
-  showError(); renderConversations(); renderMessages();
-  if (currentRun?.status === "running") await unwrap(window.alice.watch(currentRun.id));
+  loadingChat = true;
+  updateControls();
+  try {
+    const next = await readChat(target);
+    if (generation !== selectionGeneration) return;
+    const changed = selected !== target;
+    if (changed) {
+      currentRun = undefined;
+      ui.messages.replaceChildren();
+    }
+    selected = target;
+    acceptHistory(target, next);
+    showError(policyHint());
+    renderConversations();
+    renderMessages();
+    if (changed) ui.messages.scrollTop = ui.messages.scrollHeight;
+    await watchChat(target);
+  } catch (error) {
+    if (generation === selectionGeneration) throw error;
+  } finally {
+    if (generation === selectionGeneration) {
+      loadingChat = false;
+      updateControls();
+    }
+  }
 }
 
 function showConnectionError(error?: unknown) {
@@ -393,8 +548,9 @@ async function enterWorkspace(nextInfo: ServerInfo) {
   modelSettings.reset();
   developerBusy = false; developerSettings = undefined; resetDeveloperDraft();
   // A backend switch must not carry the previous backend's transient business state.
-  selectionGeneration++;
-  selected = undefined; detail = undefined; currentRun = undefined; conversations = []; pendingSubmit = undefined; ui.input.value = "";
+  const initialSelection = ++selectionGeneration;
+  loadingChat = false; sending = false;
+  selected = undefined; detail = undefined; currentRun = undefined; conversations = []; pendingSubmits.clear(); ui.input.value = "";
   ui.token.value = "";
   renderConversations(); renderMessages();
   entered = true; ui.workspace.hidden = false; ui.setup.hidden = true;
@@ -402,14 +558,14 @@ async function enterWorkspace(nextInfo: ServerInfo) {
   if (ui.settingsDialog.open) closeSettings();
   ui.settingsCurrentUrl.textContent = savedUrl;
   await refreshConversations();
-  if (conversations[0]) await loadConversation(conversations[0].id);
-  if (!info.chatPolicy) showError("请先在“设置 → 模型服务 → 功能使用”设置主策略，或单独设置对话策略。");
+  if (initialSelection === selectionGeneration && conversations[0]) await loadChat(conversations[0].id);
+  showError(policyHint());
   ui.input.focus();
 }
 async function connect(event?: SubmitEvent) {
   event?.preventDefault();
   if (connecting || modelSettings.busy || developerBusy) return;
-  connecting = true; updateControls(); showError();
+  connecting = true; sending = false; updateControls(); showError();
   const generation = ++backendGeneration;
   showConnectionError();
   try {
@@ -437,9 +593,9 @@ async function acceptConnection(result: ConnectResult) {
 
 function clearWorkspace() {
   backendGeneration++; selectionGeneration++;
-  connected = false; entered = false; sending = false; connecting = false;
+  connected = false; entered = false; sending = false; connecting = false; loadingChat = false;
   selected = undefined; detail = undefined; currentRun = undefined; info = undefined;
-  conversations = []; pendingSubmit = undefined; occupancyId = undefined;
+  conversations = []; pendingSubmits.clear(); occupancyId = undefined;
   ui.input.value = ""; ui.token.value = "";
   modelSettings.reset();
   developerBusy = false; developerSettings = undefined; resetDeveloperDraft();
@@ -482,32 +638,46 @@ element<HTMLButtonElement>("reconnect").addEventListener("click", () => { ui.dis
 for (const id of ["close-client", "close-setup"]) element<HTMLButtonElement>(id).addEventListener("click", () => { void window.alice.close(); });
 
 async function createConversation() {
+  const generation = selectionGeneration;
   const created = await unwrap(window.alice.createConversation());
-  await refreshConversations(); await loadConversation(created.id); ui.input.focus();
+  await refreshConversations();
+  if (generation !== selectionGeneration) return;
+  await loadChat(created.id);
+  ui.input.focus();
+  return created.id;
 }
 
 async function send(event: SubmitEvent) {
   event.preventDefault();
   const text = ui.input.value.trim();
-  if (!connected || !text || !info?.chatPolicy || sending || currentRun?.status === "running") return;
+  if (!connected || !text || policyHint() || sending || loadingChat || isRunActive(currentRun?.status)) return;
+  const generation = backendGeneration;
+  const revision = draftRevision;
+  let target = selected;
   sending = true; showError(); updateControls();
   try {
-    if (!selected) await createConversation();
-    const conversationId = selected;
-    if (!conversationId) throw new Error("请先建立会话。");
-    if (!pendingSubmit || pendingSubmit.text !== text || pendingSubmit.conversationId !== conversationId) {
-      pendingSubmit = { requestId: crypto.randomUUID(), text, conversationId };
+    target ??= await createConversation();
+    if (generation !== backendGeneration || selected !== target) return;
+    if (target === undefined) throw new Error("请先建立会话。");
+    const selection = selectionGeneration;
+    const drafts = pendingSubmits.get(target) ?? new Map<string, PendingSubmit>();
+    const requestId = drafts.get(text)?.requestId ?? crypto.randomUUID();
+    drafts.set(text, { requestId, revision });
+    pendingSubmits.set(target, drafts);
+    const input = { requestId, text };
+    const run = await unwrap(target === persistentChat ? window.alice.submitPersistentChat(input) : window.alice.submit(target, input), generation);
+    if (run.requestId !== requestId) throw new Error("后端返回的提交结果与请求不匹配。");
+    confirmSubmissions(target, [run]);
+    if (selection !== selectionGeneration || selected !== target || !detail) return;
+    for (const message of [userEntry(target, run, text), assistantEntry(run)]) {
+      if (!detail.messages.some(item => item.runId === run.id && item.role === message.role)) detail.messages.push(message);
     }
-    const { requestId } = pendingSubmit;
-    const run = await unwrap(window.alice.submit(conversationId, { requestId, text }));
-    pendingSubmit = undefined; ui.input.value = "";
-    await loadConversation(conversationId);
     acceptRun(run);
     renderMessages();
-    if (run.status === "running") await unwrap(window.alice.watch(run.id));
-    await refreshConversations();
-  } catch (error) { showError(error); }
-  finally { sending = false; updateControls(); }
+    void watchChat(target).catch(error => { if (selection === selectionGeneration) showError(error); });
+    void refreshChat(target);
+  } catch (error) { if (generation === backendGeneration && selected === target) showError(error); }
+  finally { if (generation === backendGeneration) { sending = false; updateControls(); } }
 }
 
 ui.connectionForm.addEventListener("submit", event => { void connect(event); });
@@ -523,16 +693,24 @@ for (const button of ui.settingsNav.querySelectorAll<HTMLButtonElement>("button[
   });
 }
 ui.newConversation.addEventListener("click", () => { void createConversation().catch(showError); });
-ui.input.addEventListener("input", updateControls);
+ui.persistentChat.addEventListener("click", () => { void loadChat(persistentChat).catch(showError); });
+ui.input.addEventListener("input", () => { draftRevision++; updateControls(); });
 ui.input.addEventListener("keydown", event => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); if (!ui.send.disabled) ui.form.requestSubmit(); } });
 ui.form.addEventListener("submit", event => { void send(event); });
 ui.cancel.addEventListener("click", () => {
-  if (!currentRun) return;
+  const target = selected;
+  if (!currentRun || target === undefined || ui.cancel.disabled) return;
   const id = currentRun.id;
-  void unwrap(window.alice.cancel(id)).then(run => {
-    if (run.conversationId !== selected || (currentRun && currentRun.id !== id)) return;
+  const key = pendingCancelKey(target, id);
+  pendingCancels.add(key);
+  updateControls();
+  void unwrap(window.alice.cancel({ scope: runScope(target), id })).then(run => {
+    if (selected !== target || currentRun?.id !== id) return;
     acceptRun(run); renderMessages();
-  }).catch(showError);
+  }).catch(showError).finally(() => {
+    pendingCancels.delete(key);
+    updateControls();
+  });
 });
 window.alice.onConnection(connection => {
   if (connection.state === "disconnected") {
@@ -548,17 +726,11 @@ window.alice.onConnection(connection => {
   ui.connectionDescription.textContent = connection.message ?? (connection.state === "connected" ? "执行与数据保留在后端" : "连接你自己的 Agent 后端");
   updateControls();
 });
-window.alice.onRun(run => {
-  if (run.conversationId !== selected) return;
+window.alice.onRun(({ scope, run }) => {
+  const target = selected;
+  if (target === undefined || scope !== runScope(target) || run.id !== currentRun?.id) return;
   acceptRun(run); renderMessages();
-  if (run.status !== "running") {
-    const id = selected;
-    void unwrap(window.alice.conversation(id)).then(next => {
-      if (id !== selected) return;
-      detail = next; renderMessages();
-      return refreshConversations();
-    }).catch(showError);
-  }
+  if (!isRunActive(run.status)) void refreshChat(target);
 });
 
 async function initialize() {

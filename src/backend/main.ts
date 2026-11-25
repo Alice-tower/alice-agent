@@ -4,9 +4,10 @@ import { z } from "zod";
 import { ProviderRegistry, ModelConfiguration } from "../provider/index.ts";
 import { createPiRuntime } from "../runtime/index.ts";
 import { createBackendTimeTool } from "../tools/index.ts";
-import { SqliteChatStore, FileModelConfigurationStore, FileDeveloperSettingsStore } from "../storage/index.ts";
+import { openSqliteStorage, FileModelConfigurationStore, FileDeveloperSettingsStore } from "../storage/index.ts";
 import { ClientSessions } from "./client-sessions.ts";
 import { RunService } from "../runs/index.ts";
+import { PersistentChatService } from "../persistent-chat/index.ts";
 import { createBackendServer } from "./server.ts";
 import { LocalSecretStore } from "../secrets/index.ts";
 
@@ -29,27 +30,28 @@ const tokenPath = secrets.path("access-token");
 const token = process.env.ALICE_ACCESS_TOKEN ?? await secrets.accessToken();
 const providers = new ProviderRegistry();
 const tools = [createBackendTimeTool()];
-const store = new SqliteChatStore(resolve(dataDir, "alice.sqlite"));
+const storage = openSqliteStorage(resolve(dataDir, "alice.sqlite"));
 const models = new ModelConfiguration(providers, new FileModelConfigurationStore(resolve(dataDir, "model-settings.json")), secrets);
 await models.initialize();
-const service = new RunService({ store, models, runtime: createPiRuntime(), tools });
+const runtime = createPiRuntime();
+const service = new RunService({ store: storage.chat, models, runtime, tools });
+const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, tools });
 const sessions = new ClientSessions(() => performance.now(), new FileDeveloperSettingsStore(resolve(dataDir, "developer-settings.json")));
 await sessions.initialize();
-const server = createBackendServer({ token, service, models, sessions, toolNames: tools.map(tool => tool.name) });
-server.on("error", error => { console.error("Backend could not listen:", error.message); process.exitCode = 1; store.close(); });
+const server = createBackendServer({ token, service, persistentChat, models, sessions, toolNames: tools.map(tool => tool.name) });
+let stopping = false;
+const stop = () => {
+  if (stopping) return;
+  stopping = true;
+  const closed = new Promise<void>(resolve => server.close(() => resolve()));
+  server.closeAllConnections();
+  void Promise.all([closed, service.stop(), persistentChat.stop()]).then(() => storage.close());
+};
+server.on("error", error => { console.error("Backend could not listen:", error.message); process.exitCode = 1; stop(); });
 server.listen(config.port, config.host, () => {
   const address = server.address();
   console.log(`Alice backend listening on ${config.host}:${typeof address === "object" && address ? address.port : config.port}`);
   console.log(process.env.ALICE_ACCESS_TOKEN ? "Access token supplied by environment." : `Access token file: ${tokenPath}`);
 });
-let stopping = false;
-const stop = () => {
-  if (stopping) return;
-  stopping = true;
-  void service.stop().then(() => {
-    server.closeAllConnections();
-    server.close(() => { store.close(); });
-  });
-};
 process.on("SIGINT", stop);
 process.on("SIGTERM", stop);

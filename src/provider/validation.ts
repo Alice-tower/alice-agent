@@ -12,7 +12,7 @@ const text = z.strictObject({ type: z.literal("text"), text: z.string(), signatu
 const reasoning = z.strictObject({ type: z.literal("reasoning"), text: z.string(), signature: z.string().optional() });
 const toolCall = z.strictObject({ type: z.literal("tool-call"), id: identifier, name: toolName, arguments: jsonObject });
 const image = z.strictObject({ type: z.literal("image"), mimeType: z.string().regex(/^image\/[a-zA-Z0-9.+-]+$/), data: z.string().min(1) });
-const message = z.discriminatedUnion("role", [
+export const ProviderMessageSchema = z.discriminatedUnion("role", [
   z.strictObject({ role: z.literal("system"), content: z.string() }),
   z.strictObject({ role: z.literal("user"), content: z.union([z.string(), z.array(z.union([text, image])).min(1)]) }),
   z.strictObject({ role: z.literal("assistant"), content: z.array(z.union([text, reasoning, toolCall])), origin: z.strictObject({ providerId: identifier, model: identifier }).optional() }),
@@ -33,7 +33,7 @@ const configSchema = z.strictObject({
 });
 const requestSchema = z.strictObject({
   model: identifier,
-  messages: z.array(message).min(1),
+  messages: z.array(ProviderMessageSchema).min(1),
   tools: z.array(tool).optional(),
   toolChoice: z.union([z.enum(["auto", "none", "required"]), z.strictObject({ name: toolName })]).optional(),
   maxOutputTokens: z.number().int().positive().optional(),

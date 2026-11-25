@@ -1,0 +1,265 @@
+import { z } from "zod";
+import { ApplicationError } from "../api/application-error.ts";
+import { isRunActive, type ExecutionSnapshot } from "../api/contracts.ts";
+import { ProviderError, type ProviderMessage, type ResolvedModel } from "../provider/index.ts";
+import type { AgentRuntime, RuntimeEvent, RuntimeTool, ToolInvocation } from "../runtime/index.ts";
+
+export const PendingRunContentSchema = z.object({
+  insertAt: z.number().int().nonnegative(),
+  parts: z.array(z.object({
+    type: z.enum(["text", "reasoning"]), turn: z.number().int().positive(),
+    index: z.number().int().nonnegative(), text: z.string(),
+  })),
+});
+
+// Pending content is durable for interruption recovery and omitted from public snapshots.
+export type ExecutionRecord<Snapshot extends ExecutionSnapshot = ExecutionSnapshot> =
+  Snapshot & { pendingContent?: z.infer<typeof PendingRunContentSchema> };
+
+export interface ExecutionOptions {
+  runtime: AgentRuntime;
+  tools: RuntimeTool[];
+  limits?: { maxTurns: number; timeoutMs: number };
+}
+
+type ToolContent = Extract<ExecutionSnapshot["content"][number], { type: "tool" }>;
+export type ToolInvocationUpdate =
+  | { type: "started"; turn: number; tool: ToolContent; skipped?: true }
+  | { type: "finished"; turn: number; callId: string; name: string; status: "completed" | "failed"; output: string; finishedAt: number }
+  | { type: "skipped"; turn: number; callId: string; name: string; finishedAt: number };
+
+export type AssistantEvent = Extract<RuntimeEvent, { type: "assistant-message" }>;
+
+export interface RunPersistence<Snapshot extends ExecutionSnapshot = ExecutionSnapshot> {
+  run(id: string): ExecutionRecord<Snapshot> | undefined;
+  markCancelling(run: ExecutionRecord<Snapshot>): void;
+  registerTool(run: ExecutionRecord<Snapshot>, call: ToolInvocation, registeredAt: number): void;
+  updateRun(run: ExecutionRecord<Snapshot>, toolUpdate?: ToolInvocationUpdate, event?: AssistantEvent): void;
+  finishRun(run: ExecutionRecord<Snapshot>): ExecutionRecord<Snapshot>;
+}
+
+function finishContent(run: ExecutionRecord): void {
+  const pending = run.pendingContent;
+  if (pending) run.content.splice(pending.insertAt, 0, ...pending.parts.map(part => ({ ...part, incomplete: true as const })));
+  delete run.pendingContent;
+  delete run.activity;
+  for (const part of run.content) {
+    if (part.type === "tool" && part.status === "running") part.status = "unknown";
+  }
+}
+
+export function markRunInterrupted(run: ExecutionRecord): void {
+  const finishedAt = Date.now();
+  run.status = "interrupted";
+  run.finishedAt = finishedAt;
+  run.updatedAt = Math.max(finishedAt, run.updatedAt + 1);
+  run.error = { code: "interrupted", message: "后端上次停止时任务仍在执行，已标记中断；未自动重放工具。" };
+  finishContent(run);
+}
+
+/** Tracks one service's runtime events, cancellation and public snapshots. */
+export class RunExecution<Snapshot extends ExecutionSnapshot> {
+  readonly #active = new Map<string, { record: ExecutionRecord<Snapshot>; controller: AbortController; settled: Promise<void> }>();
+  readonly #listeners = new Map<string, Set<(run: Snapshot) => void>>();
+  readonly #store: RunPersistence<Snapshot>;
+  readonly #schema: z.ZodType<Snapshot>;
+  readonly #runtime: AgentRuntime;
+  readonly #tools: RuntimeTool[];
+  readonly #limits: NonNullable<ExecutionOptions["limits"]>;
+
+  constructor(options: ExecutionOptions, store: RunPersistence<Snapshot>, schema: z.ZodType<Snapshot>) {
+    this.#store = store;
+    this.#schema = schema;
+    this.#runtime = options.runtime;
+    this.#tools = options.tools;
+    this.#limits = options.limits ?? { maxTurns: 8, timeoutMs: 180_000 };
+  }
+
+  start(
+    run: ExecutionRecord<Snapshot>,
+    messages: ProviderMessage[],
+    { provider, policy }: ResolvedModel,
+  ): Snapshot {
+    const controller = new AbortController();
+    const settled = Promise.resolve().then(async () => {
+      try {
+        for await (const event of this.#runtime.run({ messages, model: policy.model, ...this.#limits, ...policy.parameters }, {
+          provider, tools: this.#tools, allowedTools: this.#tools.map(tool => tool.name), signal: controller.signal,
+        })) {
+          let toolUpdate: ToolInvocationUpdate | undefined;
+          if (event.type === "message-start") {
+            run.messageCreatedAt ??= event.createdAt;
+            run.activity = { type: "thinking", turn: event.turn };
+          } else if (event.type === "text-delta" || event.type === "reasoning-delta") {
+            run.messageCreatedAt ??= Date.now();
+            run.firstOutputAt ??= Date.now();
+            const type = event.type === "text-delta" ? "text" : "reasoning";
+            const pending = run.pendingContent ??= { insertAt: run.content.length, parts: [] };
+            const existing = pending.parts.find(part => part.type === type && part.turn === event.turn && part.index === event.index);
+            if (existing) existing.text += event.text;
+            else {
+              pending.parts.push({ type, turn: event.turn, index: event.index, text: event.text });
+              pending.parts.sort((a, b) => a.turn - b.turn || a.index - b.index);
+            }
+            this.#store.updateRun(run);
+            continue;
+          } else if (event.type === "assistant-message") {
+            run.messageCreatedAt ??= Date.now();
+            if (event.message.content.some(part => (part.type === "text" || part.type === "reasoning") && part.text.length > 0)) run.firstOutputAt ??= Date.now();
+            const insertAt = run.pendingContent?.insertAt ?? run.content.length;
+            if (run.pendingContent) {
+              run.pendingContent.parts = run.pendingContent.parts.filter(part => part.turn !== event.turn);
+              if (!run.pendingContent.parts.length) delete run.pendingContent;
+            }
+            if (event.incomplete) {
+              const pending = run.pendingContent ??= { insertAt, parts: [] };
+              event.message.content.forEach((part, index) => {
+                if (part.type !== "tool-call") pending.parts.push({ type: part.type, turn: event.turn, index, text: part.text });
+              });
+              this.#store.updateRun(run, undefined, event);
+              continue;
+            }
+            run.content = run.content.filter(part => part.type === "tool" || part.turn !== event.turn);
+            event.message.content.forEach((part, index) => {
+              if (part.type !== "tool-call") run.content.push({ type: part.type, turn: event.turn, index, text: part.text });
+            });
+            run.turns = event.turn;
+            delete run.activity;
+          } else if (event.type === "tool-register") {
+            let registeredAt: number | undefined;
+            try {
+              if (!event.signal.aborted && !controller.signal.aborted) {
+                const timestamp = Date.now();
+                this.#store.registerTool(run, event, timestamp);
+                registeredAt = timestamp;
+              }
+            } catch {
+              event.acknowledge();
+              continue;
+            }
+            event.acknowledge(registeredAt);
+            continue;
+          } else if (event.type === "tool-start") {
+            const startedAt = event.skipped ? undefined : event.startedAt ?? Date.now();
+            run.messageCreatedAt ??= startedAt ?? Date.now();
+            run.activity = { type: "tool", callId: event.toolCallId, name: event.name };
+            const tool: ToolContent = {
+              type: "tool", callId: event.toolCallId, name: event.name,
+              arguments: JSON.stringify(event.arguments), status: "running",
+              ...(startedAt !== undefined && { startedAt }),
+              ...(event.registeredAt !== undefined && { registeredAt: event.registeredAt }),
+            };
+            run.content.push(tool);
+            toolUpdate = { type: "started", turn: event.turn, tool, skipped: event.skipped };
+          } else if (event.type === "tool-end") {
+            const tool = run.content.findLast(part =>
+              part.type === "tool" && part.callId === event.toolCallId && part.name === event.name && part.status === "running");
+            if (tool?.type === "tool") {
+              const status = event.isError ? "failed" : "completed";
+              const finishedAt = Date.now();
+              toolUpdate = { type: "finished", turn: event.turn, callId: tool.callId, name: tool.name, status, output: event.content, finishedAt };
+              tool.status = status;
+              tool.output = event.content;
+              tool.finishedAt = finishedAt;
+            }
+            delete run.activity;
+          } else if (event.type === "tool-skipped") {
+            const { turn, toolCallId: callId, name, registeredAt, finishedAt } = event;
+            run.content.push({ type: "tool", callId, name, arguments: JSON.stringify(event.arguments), status: "skipped", registeredAt, finishedAt });
+            toolUpdate = { type: "skipped", turn, callId, name, finishedAt };
+            delete run.activity;
+          } else if (event.type === "done") {
+            run.status = event.result.status;
+            run.finishedAt = Date.now();
+            run.turns = event.result.turns;
+            finishContent(run);
+            if (event.result.error) run.error = event.result.error;
+            run.updatedAt = Math.max(run.finishedAt, run.updatedAt + 1);
+            this.#publish(this.#store.finishRun(run));
+            return;
+          }
+          run.updatedAt = Math.max(Date.now(), run.updatedAt + 1);
+          this.#store.updateRun(run, toolUpdate, event.type === "assistant-message" ? event : undefined);
+          this.#publish(run);
+        }
+        throw new Error("Runtime ended without a result");
+      } catch (error) {
+        const saved = this.#store.run(run.id) ?? run;
+        saved.status = controller.signal.aborted ? "cancelled" : "failed";
+        saved.finishedAt = Date.now();
+        finishContent(saved);
+        saved.error = { code: error instanceof ProviderError ? error.code : "execution", message: "执行未能完成，请检查模型连接或重新发送。" };
+        saved.updatedAt = Math.max(saved.finishedAt, saved.updatedAt + 1);
+        this.#publish(this.#store.finishRun(saved));
+      }
+    }).finally(() => { this.#active.delete(run.id); });
+    this.#active.set(run.id, { record: run, controller, settled });
+    return this.#schema.parse(run);
+  }
+
+  run(id: string): Snapshot {
+    const run = this.#store.run(id);
+    if (!run) throw new ApplicationError(404, "not-found", "执行任务不存在。");
+    return this.#schema.parse(run);
+  }
+
+  cancel(id: string): Snapshot {
+    const run = this.run(id);
+    const active = this.#active.get(id);
+    if (run.status !== "running" || !active) return run;
+    const cancelling: ExecutionRecord<Snapshot> = {
+      ...active.record, status: "cancelling", updatedAt: Math.max(Date.now(), run.updatedAt + 1),
+    };
+    this.#store.markCancelling(cancelling);
+    active.record.status = cancelling.status;
+    active.record.updatedAt = cancelling.updatedAt;
+    active.controller.abort();
+    this.#publish(cancelling);
+    return this.#schema.parse(cancelling);
+  }
+
+  subscribe(id: string, listener: (run: Snapshot) => void): () => void {
+    this.run(id);
+    const listeners = this.#listeners.get(id) ?? new Set();
+    listeners.add(listener);
+    this.#listeners.set(id, listeners);
+    return () => {
+      listeners.delete(listener);
+      if (!listeners.size) this.#listeners.delete(id);
+    };
+  }
+
+  waitForUpdate(id: string, after: number, signal: AbortSignal): Promise<Snapshot> {
+    const current = this.run(id);
+    if (!isRunActive(current.status) || current.updatedAt > after || signal.aborted) return Promise.resolve(current);
+    return new Promise(resolve => {
+      const finish = (run: Snapshot) => {
+        unsubscribe();
+        signal.removeEventListener("abort", aborted);
+        resolve(run);
+      };
+      const aborted = () => finish(this.run(id));
+      const unsubscribe = this.subscribe(id, finish);
+      signal.addEventListener("abort", aborted, { once: true });
+    });
+  }
+
+  #publish(run: ExecutionRecord<Snapshot>): void {
+    const listeners = this.#listeners.get(run.id);
+    if (!listeners) return;
+    for (const listener of listeners) {
+      try { listener(this.#schema.parse(run)); }
+      catch {
+        listeners.delete(listener);
+        console.error("Run subscriber disconnected after an observer error.");
+      }
+    }
+    if (!listeners.size) this.#listeners.delete(run.id);
+  }
+
+  async stop(): Promise<void> {
+    const active = [...this.#active.values()];
+    for (const run of active) run.controller.abort();
+    await Promise.allSettled(active.map(run => run.settled));
+  }
+}
