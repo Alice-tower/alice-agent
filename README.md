@@ -24,11 +24,12 @@ Agent 正文与思考内容支持 Markdown 展示，包含表格、代码块复�
 npm ci --ignore-scripts
 npm run setup:desktop
 npm run build
+npm run arch
 npm run check
 npm test
 ```
 
-`setup:desktop` 单独下载 Electron 二进制；首次构建补齐模型目录数据。默认测试使用模拟服务。`npm run test:desktop` 单独启动真实 Electron 窗口，模型仍用模拟实现；真实 Ollama 测试在下面显式启用。
+`setup:desktop` 单独下载 Electron 二进制；首次构建补齐模型目录数据。`arch` 输出实时模块规模、上下游依赖与演进提示；`check` 同时执行类型检查与模块边界校验。默认测试使用模拟服务。`npm run test:desktop` 单独启动真实 Electron 窗口，模型仍用模拟实现；真实 Ollama 测试在下面显式启用。
 
 在两个终端中分别启动后端和桌面客户端：
 
