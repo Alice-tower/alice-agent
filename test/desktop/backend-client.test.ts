@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { BackendClient, ClientError, validateConnection } from "../../src/desktop/backend-client.ts";
 import { RunReferenceSchema } from "../../src/desktop/bridge.ts";
-import { RunIdSchema } from "../../src/api/contracts.ts";
+import { API_VERSION, RunIdSchema } from "../../src/api/contracts.ts";
 import type { ExecutionSnapshot, RunSnapshot } from "../../src/api/contracts.ts";
 
 async function connectedClient(t: TestContext) {
@@ -21,6 +21,7 @@ async function connectedClient(t: TestContext) {
 }
 
 const connection = { baseUrl: "http://127.0.0.1:4317", token: "private-token" };
+const apiPath = `/api/v${API_VERSION}`;
 const run: RunSnapshot = {
   id: "1", conversationId: "00000000-0000-4000-8000-000000000002",
   requestId: "00000000-0000-4000-8000-000000000003", providerId: "ollama", model: "model",
@@ -45,11 +46,11 @@ test("authenticates requests and validates the backend protocol before exposing 
     requested = String(url);
     assert.equal(new Headers(init?.headers).get("authorization"), "Bearer private-token");
     assert.equal(init?.redirect, "error");
-    return Response.json({ version: 3, chatPolicy: { id: "00000000-0000-4000-8000-000000000004", name: "Custom policy" }, mainPolicy: null, tools: [] });
+    return Response.json({ version: API_VERSION, chatPolicy: { id: "00000000-0000-4000-8000-000000000004", name: "Custom policy" }, mainPolicy: null, tools: [] });
   };
   const client = await connectedClient(t);
   assert.equal((await client.info()).chatPolicy?.name, "Custom policy");
-  assert.equal(requested, "http://127.0.0.1:4317/api/v3/info");
+  assert.equal(requested, `${connection.baseUrl}${apiPath}/info`);
   assert.doesNotMatch(JSON.stringify(client), /private-token/);
   globalThis.fetch = async () => Response.json({ version: 99, chatPolicy: null, mainPolicy: null, tools: [] });
   await assert.rejects(() => client.info(), error => error instanceof ClientError && error.kind === "protocol");
@@ -61,7 +62,7 @@ test("a version mismatch fails the first connection attempt with an update messa
   for (const [status, code] of [[410, "version-mismatch"], [404, "not-found"]] as const) {
     let requests = 0;
     globalThis.fetch = async (url, init) => {
-      assert.equal(String(url), `${connection.baseUrl}/api/v3/client-session`);
+      assert.equal(String(url), `${connection.baseUrl}${apiPath}/client-session`);
       assert.equal(init?.method, "POST");
       requests++;
       return Response.json({ error: { code, message: "private backend message" } }, { status });
@@ -142,8 +143,8 @@ test("same numeric IDs address different tasks in the two desktop scopes", async
   assert.equal((await client.cancel(conversationRun)).model, "model");
   assert.equal((await client.cancel(persistentRun)).model, "main");
   assert.deepEqual(paths, [
-    "GET /api/v3/runs/1", "GET /api/v3/persistent-chat/runs/1",
-    "POST /api/v3/runs/1/cancel", "POST /api/v3/persistent-chat/runs/1/cancel",
+    `GET ${apiPath}/runs/1`, `GET ${apiPath}/persistent-chat/runs/1`,
+    `POST ${apiPath}/runs/1/cancel`, `POST ${apiPath}/persistent-chat/runs/1/cancel`,
   ]);
 });
 
@@ -190,7 +191,7 @@ test("lost connection responses retry the same attempt, and every business reque
     }
     if (init?.method === "DELETE") return Response.json({});
     assert.equal(new Headers(init?.headers).get("x-alice-session"), "b".repeat(64)); businessCalls++;
-    return Response.json({ version: 3, chatPolicy: null, mainPolicy: null, tools: [] });
+    return Response.json({ version: API_VERSION, chatPolicy: null, mainPolicy: null, tools: [] });
   };
   const client = new BackendClient(connection); t.after(() => client.close());
   assert.equal((await client.connect()).status, "connected"); await client.info();

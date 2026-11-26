@@ -6,7 +6,7 @@
 
 | 已有包 | 当前接入情况 |
 | --- | --- |
-| `pi-ai` | Provider 通过 OpenAI Chat 协议实现接入通用兼容服务和 DeepSeek，复用上下文格式转换与流式消息事件；具体调用与限制见 [Provider 文档](modules/provider.md) |
+| `pi-ai` | Provider 使用 OpenAI Chat 协议接入通用兼容服务和 DeepSeek，并使用 Google 原生协议接入 Vertex AI 上的 Gemini，复用上下文转换与流式消息事件。见 [Provider 文档](modules/provider.md) |
 | `pi-agent-core` | 运行时复用 Agent 循环、工具调度及执行前拦截，经 `streamFn` 接入项目 Provider；行为与验证见 [运行时文档](modules/runtime.md) |
 | `pi-schema` | 参与构建，并通过 Pi 工具入口执行参数 Schema 校验；项目请求、配置和接驳数据校验使用 Zod |
 | `pi-telemetry` | 作为 Pi AI 依赖参与构建，尚未接入本项目的观测流程 |

@@ -4,6 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { _electron } from "playwright";
+import { API_VERSION } from "../../src/api/contracts.ts";
 
 async function launchRenderer(t: TestContext, mockBridge: string) {
   const temp = resolve("tmp/backend-switch", randomUUID());
@@ -28,7 +29,7 @@ test("a delayed request from the previous backend cannot overwrite the current w
     let backend='A',lists=0,holdConnect=false;ipcRenderer.on('test:hold-connect',()=>{holdConnect=true});
     const ok=value=>({ok:true,value});
     const conversation=id=>({id,title:'Backend-'+id,createdAt:0,updatedAt:0});
-    const info={version:3,chatPolicy:{id:'00000000-0000-4000-8000-000000000001',name:'Test policy'},mainPolicy:null,tools:[]};
+    const info={version:${API_VERSION},chatPolicy:{id:'00000000-0000-4000-8000-000000000001',name:'Test policy'},mainPolicy:null,tools:[]};
     contextBridge.exposeInMainWorld('alice',{
       settings:async()=>ok({baseUrl:'http://localhost:4001',configured:true}),restore:async()=>ok({status:'connected',info}),
       connect:async()=>{backend='B';if(holdConnect){holdConnect=false;await new Promise(resolve=>ipcRenderer.once('test:release',resolve))}return ok({status:'connected',info})},models:async()=>ok([{id:'model',name:'model'}]),
@@ -72,7 +73,7 @@ test("desktop retries unconfirmed submissions and clears confirmed retry IDs", {
     const ok = value => ({ ok: true, value });
     const waitFor = channel => new Promise(resolve => ipcRenderer.once(channel, resolve));
     const policy = { id: '00000000-0000-4000-8000-000000000001', name: 'Test policy' };
-    const info = { version: 3, chatPolicy: policy, mainPolicy: policy, tools: [] };
+    const info = { version: ${API_VERSION}, chatPolicy: policy, mainPolicy: policy, tools: [] };
     const ordinary = { id: '00000000-0000-4000-8000-000000000002', title: '普通会话', createdAt: 0, updatedAt: 0 };
     const snapshot = { id: '1', requestId: 'ordinary', conversationId: ordinary.id, providerId: 'mock', model: 'mock', turns: 0, createdAt: 1, updatedAt: 1, content: [] };
     let ordinaryRun = { ...snapshot, status: 'running' };
@@ -182,7 +183,7 @@ test("desktop tracks an accepted run while its history refresh is pending or fai
   const { page } = await launchRenderer(t, `
     const ok = value => ({ ok: true, value });
     const policy = { id: '00000000-0000-4000-8000-000000000001', name: 'Test policy' };
-    const info = { version: 3, chatPolicy: policy, mainPolicy: policy, tools: [] };
+    const info = { version: ${API_VERSION}, chatPolicy: policy, mainPolicy: policy, tools: [] };
     const conversation = { id: '00000000-0000-4000-8000-000000000002', title: '普通会话', createdAt: 0, updatedAt: 0 };
     const { promise: history, resolve: resolveHistory } = Promise.withResolvers();
     let run, text, listener, watched, cancelled;

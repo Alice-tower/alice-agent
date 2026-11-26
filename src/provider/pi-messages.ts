@@ -8,7 +8,7 @@ const emptyUsage = () => ({
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 });
 
-export function toPiMessages(messages: ProviderMessage[], model: Model<"openai-completions">): Message[] {
+export function toPiMessages(messages: ProviderMessage[], model: Model<string>, signatureScope?: string): Message[] {
   return messages.map((message): Message => {
     switch (message.role) {
       case "system": return { role: "system", content: message.content, timestamp: 0 };
@@ -22,13 +22,15 @@ export function toPiMessages(messages: ProviderMessage[], model: Model<"openai-c
         content: [{ type: "text", text: message.content }], isError: message.isError ?? false, timestamp: 0,
       };
       case "assistant": return {
-        role: "assistant", api: "openai-completions", timestamp: 0,
+        role: "assistant", timestamp: 0,
+        // Pi strips signatures on cross-provider replay, including after a Vertex project change.
+        api: message.origin?.signatureScope === signatureScope ? model.api : "alice-provider",
         provider: message.origin?.providerId ?? model.provider,
         model: message.origin?.model ?? model.id,
         content: message.content.map(part => {
           if (part.type === "text") return { type: "text", text: part.text, textSignature: part.signature };
           if (part.type === "reasoning") return { type: "thinking", thinking: part.text, thinkingSignature: part.signature };
-          return { type: "toolCall", id: part.id, name: part.name, arguments: part.arguments };
+          return { type: "toolCall", id: part.id, name: part.name, arguments: part.arguments, ...(part.signature !== undefined && { thoughtSignature: part.signature }) };
         }),
         stopReason: message.content.some(part => part.type === "tool-call") ? "toolUse" : "stop",
         usage: emptyUsage(),
@@ -42,10 +44,10 @@ export function fromPiToolCall(call: ToolCall, providerId: string): ToolCallPart
   if (call.argumentsError || !call.id || !/^[a-zA-Z0-9_-]{1,64}$/.test(call.name) || !args.success) {
     throw new ProviderError("protocol", providerId, "Provider returned an invalid tool call or invalid JSON arguments.");
   }
-  return { type: "tool-call", id: call.id, name: call.name, arguments: args.data };
+  return { type: "tool-call", id: call.id, name: call.name, arguments: args.data, ...(call.thoughtSignature !== undefined && { signature: call.thoughtSignature }) };
 }
 
-export function fromPiResult(message: PiAssistantMessage, request: CompletionRequest, providerId: string, usage?: TokenUsage): CompletionResult {
+export function fromPiResult(message: PiAssistantMessage, request: CompletionRequest, providerId: string, usage?: TokenUsage, signatureScope?: string): CompletionResult {
   if (message.stopReason !== "stop" && message.stopReason !== "length" && message.stopReason !== "toolUse") {
     throw new ProviderError("protocol", providerId, "Provider returned an unsupported completion state.");
   }
@@ -71,7 +73,10 @@ export function fromPiResult(message: PiAssistantMessage, request: CompletionReq
   return {
     providerId, model,
     ...(message.responseId ? { responseId: message.responseId } : {}),
-    message: { role: "assistant", content, origin: { providerId, model: request.model } },
+    message: {
+      role: "assistant", content,
+      origin: { providerId, model: request.model, ...(signatureScope !== undefined && { signatureScope }) },
+    },
     finishReason: message.stopReason === "toolUse" ? "tool-calls" : message.stopReason,
     ...(usage ? { usage } : {}),
   };

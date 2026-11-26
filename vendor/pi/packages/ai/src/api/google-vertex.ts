@@ -39,7 +39,6 @@ import {
 	mapStopReason,
 	resolveGoogleFunctionCallingMode,
 	resolveGoogleThinkingLevel,
-	retainThoughtSignature,
 	retryGoogleRequest,
 	supportsGoogleStrictToolSampling,
 	toGoogleSdkThinkingLevel,
@@ -49,7 +48,9 @@ import {
 import { buildBaseOptions } from "./simple-options.ts";
 
 export interface GoogleVertexOptions extends StreamOptions {
-	toolChoice?: "auto" | "none" | "any";
+	toolChoice?: "auto" | "none" | "any" | { name: string };
+	topP?: number;
+	includeThoughts?: boolean;
 	thinking?: {
 		enabled: boolean;
 		budgetTokens?: number; // -1 for dynamic, 0 to disable
@@ -57,10 +58,57 @@ export interface GoogleVertexOptions extends StreamOptions {
 	};
 	project?: string;
 	location?: string;
+	/** A configured client can be reused across discovery and generation calls. */
+	client?: Pick<GoogleGenAI, "models">;
+	onHttpError?: (status: number) => void;
+}
+
+export interface GoogleVertexServiceAccount {
+	projectId: string;
+	clientEmail: string;
+	privateKey: string;
+	privateKeyId?: string;
 }
 
 const API_VERSION = "v1";
 const GCP_VERTEX_CREDENTIALS_MARKER = "gcp-vertex-credentials";
+const OAUTH_REQUEST_TIMEOUT_MS = 5_000;
+
+/** Build an explicitly authenticated client from validated fields of a service account key. */
+export function createGoogleVertexServiceAccountClient(account: GoogleVertexServiceAccount, location: string): GoogleGenAI {
+	if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(location)) {
+		throw new Error("Invalid Google Vertex location.");
+	}
+	const host = location === "global"
+		? "aiplatform.googleapis.com"
+		: location === "us" || location === "eu"
+			? `aiplatform.${location}.rep.googleapis.com`
+			: `${location}-aiplatform.googleapis.com`;
+	return new GoogleGenAI({
+		vertexai: true,
+		project: account.projectId,
+		location,
+		apiVersion: API_VERSION,
+		googleAuthOptions: {
+			credentials: {
+				type: "service_account",
+				client_email: account.clientEmail,
+				private_key: account.privateKey,
+				private_key_id: account.privateKeyId,
+				project_id: account.projectId,
+			},
+			clientOptions: {
+				transporterOptions: {
+					// The SDK shares pending token requests independently of the model request's signal.
+					timeout: OAUTH_REQUEST_TIMEOUT_MS,
+					retryConfig: { retry: 0 },
+					fetchImplementation: (url, options) => fetch(url, { ...options, redirect: "error" }),
+				},
+			},
+		},
+		httpOptions: { baseUrl: `https://${host}` },
+	});
+}
 
 // Counter for generating unique tool call IDs
 let toolCallCounter = 0;
@@ -98,7 +146,7 @@ export const stream: StreamFunction<"google-vertex", GoogleVertexOptions> = (
 			}
 			const apiKey = resolveApiKey(options);
 			// Create the client using either a Vertex API key, if provided, or ADC with project and location
-			const client = apiKey
+			const client = options?.client ?? (apiKey
 				? createClientWithApiKey(model, apiKey, options?.headers, options?.identity)
 				: createClient(
 						model,
@@ -107,7 +155,7 @@ export const stream: StreamFunction<"google-vertex", GoogleVertexOptions> = (
 						options?.headers,
 						options?.env,
 						options?.identity,
-					);
+					));
 			let params = buildParams(model, normalizedContext, options);
 			const nextParams = await options?.onPayload?.(params, model);
 			if (nextParams !== undefined) {
@@ -119,94 +167,70 @@ export const stream: StreamFunction<"google-vertex", GoogleVertexOptions> = (
 			let currentBlock: TextContent | ThinkingContent | null = null;
 			const blocks = output.content;
 			const blockIndex = () => blocks.length - 1;
+			const finishBlock = () => {
+				if (currentBlock?.type === "text") {
+					stream.push({ type: "text_end", contentIndex: blockIndex(), content: currentBlock.text, partial: output });
+				} else if (currentBlock?.type === "thinking") {
+					stream.push({
+						type: "thinking_end", contentIndex: blockIndex(), content: currentBlock.thinking, partial: output,
+					});
+				}
+				currentBlock = null;
+			};
 			for await (const chunk of googleStream) {
 				await options?.onProviderStreamEvent?.(chunk, model);
 				// Vertex uses the same @google/genai GenerateContentResponse type as Gemini.
 				// responseId is documented there as an output-only identifier for each response.
 				output.responseId ||= chunk.responseId;
+				output.responseModel ||= chunk.modelVersion;
 				const candidate = chunk.candidates?.[0];
 				if (candidate?.content?.parts) {
 					for (const part of candidate.content.parts) {
-						if (part.text !== undefined) {
+						const { thoughtSignature } = part;
+						const signature = typeof thoughtSignature === "string" && thoughtSignature.length > 0
+							? thoughtSignature
+							: undefined;
+						// A final signature can arrive with no text value.
+						const signatureOnly = part.text === undefined && signature !== undefined
+							&& Object.keys(part).every(key => key === "thoughtSignature" || key === "thought");
+						if (part.text !== undefined || signatureOnly) {
+							const text = part.text ?? "";
 							const isThinking = isThinkingPart(part);
-							if (
-								!currentBlock ||
-								(isThinking && currentBlock.type !== "thinking") ||
-								(!isThinking && currentBlock.type !== "text")
-							) {
-								if (currentBlock) {
-									if (currentBlock.type === "text") {
-										stream.push({
-											type: "text_end",
-											contentIndex: blocks.length - 1,
-											content: currentBlock.text,
-											partial: output,
-										});
-									} else {
-										stream.push({
-											type: "thinking_end",
-											contentIndex: blockIndex(),
-											content: currentBlock.thinking,
-											partial: output,
-										});
-									}
-								}
+							// Replay each signed Part with its original text and position.
+							if (signature || currentBlock?.type !== (isThinking ? "thinking" : "text")) {
+								finishBlock();
 								if (isThinking) {
-									currentBlock = { type: "thinking", thinking: "", thinkingSignature: undefined };
+									currentBlock = { type: "thinking", thinking: "", thinkingSignature: signature };
 									output.content.push(currentBlock);
 									stream.push({ type: "thinking_start", contentIndex: blockIndex(), partial: output });
 								} else {
-									currentBlock = { type: "text", text: "" };
+									currentBlock = { type: "text", text: "", ...(signature && { textSignature: signature }) };
 									output.content.push(currentBlock);
 									stream.push({ type: "text_start", contentIndex: blockIndex(), partial: output });
 								}
 							}
 							if (currentBlock.type === "thinking") {
-								currentBlock.thinking += part.text;
-								currentBlock.thinkingSignature = retainThoughtSignature(
-									currentBlock.thinkingSignature,
-									part.thoughtSignature,
-								);
+								currentBlock.thinking += text;
 								stream.push({
 									type: "thinking_delta",
 									contentIndex: blockIndex(),
-									delta: part.text,
+									delta: text,
 									partial: output,
 								});
 							} else {
-								currentBlock.text += part.text;
-								currentBlock.textSignature = retainThoughtSignature(
-									currentBlock.textSignature,
-									part.thoughtSignature,
-								);
+								currentBlock.text += text;
 								stream.push({
 									type: "text_delta",
 									contentIndex: blockIndex(),
-									delta: part.text,
+									delta: text,
 									partial: output,
 								});
 							}
+							if (signature) finishBlock();
 						}
 
 						if (part.functionCall) {
-							if (currentBlock) {
-								if (currentBlock.type === "text") {
-									stream.push({
-										type: "text_end",
-										contentIndex: blockIndex(),
-										content: currentBlock.text,
-										partial: output,
-									});
-								} else {
-									stream.push({
-										type: "thinking_end",
-										contentIndex: blockIndex(),
-										content: currentBlock.thinking,
-										partial: output,
-									});
-								}
-								currentBlock = null;
-							}
+							finishBlock();
 
 							const providedId = part.functionCall.id;
 							const needsNewId =
@@ -220,7 +244,7 @@ export const stream: StreamFunction<"google-vertex", GoogleVertexOptions> = (
 								id: toolCallId,
 								name: part.functionCall.name || "",
 								arguments: (part.functionCall.args as Record<string, any>) ?? {},
-								...(part.thoughtSignature && { thoughtSignature: part.thoughtSignature }),
+								...(signature && { thoughtSignature: signature }),
 							};
 
 							output.content.push(toolCall);
@@ -266,23 +290,7 @@ export const stream: StreamFunction<"google-vertex", GoogleVertexOptions> = (
 				}
 			}
 
-			if (currentBlock) {
-				if (currentBlock.type === "text") {
-					stream.push({
-						type: "text_end",
-						contentIndex: blockIndex(),
-						content: currentBlock.text,
-						partial: output,
-					});
-				} else {
-					stream.push({
-						type: "thinking_end",
-						contentIndex: blockIndex(),
-						content: currentBlock.thinking,
-						partial: output,
-					});
-				}
-			}
+			finishBlock();
 
 			if (options?.signal?.aborted) {
 				throw new Error("Request was aborted");
@@ -302,7 +310,9 @@ export const stream: StreamFunction<"google-vertex", GoogleVertexOptions> = (
 			stream.end();
 		} catch (error) {
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-			output.errorMessage = formatProviderError(normalizeProviderError(error));
+			const providerError = normalizeProviderError(error);
+			if (providerError.status !== undefined) options?.onHttpError?.(providerError.status);
+			output.errorMessage = formatProviderError(providerError);
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
 		}
@@ -482,21 +492,30 @@ function buildParams(
 	if (options.maxTokens !== undefined) {
 		generationConfig.maxOutputTokens = options.maxTokens;
 	}
+	if (options.topP !== undefined) {
+		generationConfig.topP = options.topP;
+	}
 
 	const supportsStrictMode = supportsGoogleStrictToolSampling(model.id);
+	const namedTool = typeof options.toolChoice === "object" ? options.toolChoice.name : undefined;
+	const toolChoice = typeof options.toolChoice === "object" ? "any" : options.toolChoice;
 	const functionCallingMode =
 		currentTools.length > 0
-			? resolveGoogleFunctionCallingMode(currentTools, options.toolChoice, supportsStrictMode)
+			? resolveGoogleFunctionCallingMode(currentTools, toolChoice, supportsStrictMode)
 			: undefined;
 	const systemInstruction = initialSystemMessage ? getSystemMessageText(initialSystemMessage) : "";
 	const config: GenerateContentConfig = {
+		automaticContinuation: false, // The adapter uses v1 and returns one stream segment.
 		...(Object.keys(generationConfig).length > 0 && generationConfig),
 		...(systemInstruction && { systemInstruction: sanitizeSurrogates(systemInstruction) }),
 		...(currentTools.length > 0 && {
 			tools: convertTools(currentTools, false, supportsStrictMode),
 		}),
 		...(functionCallingMode !== undefined && {
-			toolConfig: { functionCallingConfig: { mode: functionCallingMode } },
+			toolConfig: { functionCallingConfig: {
+				mode: functionCallingMode,
+				...(namedTool !== undefined && { allowedFunctionNames: [namedTool] }),
+			} },
 		}),
 	};
 
@@ -510,6 +529,8 @@ function buildParams(
 		config.thinkingConfig = thinkingConfig;
 	} else if (model.reasoning && options.thinking && !options.thinking.enabled) {
 		config.thinkingConfig = getDisabledGoogleThinkingConfig(model);
+	} else if (model.reasoning && options.includeThoughts) {
+		config.thinkingConfig = { includeThoughts: true };
 	}
 
 	if (options.signal) {

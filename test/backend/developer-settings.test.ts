@@ -11,7 +11,7 @@ import { PersistentChatService } from "../../src/persistent-chat/index.ts";
 import type { AgentRuntime } from "../../src/runtime/index.ts";
 import { ProviderRegistry } from "../../src/provider/index.ts";
 import { BackendClient } from "../../src/desktop/backend-client.ts";
-import { CLIENT_SESSION_HEADER } from "../../src/api/contracts.ts";
+import { API_VERSION, CLIENT_SESSION_HEADER } from "../../src/api/contracts.ts";
 import { memoryModelConfiguration } from "./model-fixture.ts";
 
 const token = "developer-settings-test-token-0123456789";
@@ -32,7 +32,7 @@ async function fixture(t: TestContext) {
   const client = new BackendClient({ baseUrl, token }); const connected = await client.connect();
   assert.equal(connected.status, "connected"); if (connected.status !== "connected") throw new Error("Expected connection");
   t.after(async () => { await client.close(); await Promise.all([service.stop(), persistentChat.stop()]); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); storage.close(); });
-  const request = (method: string, body?: unknown, credential: string | undefined = connected.credential, key = token) => fetch(`${baseUrl}/api/v3/developer-settings`, {
+  const request = (method: string, body?: unknown, credential: string | undefined = connected.credential, key = token) => fetch(`${baseUrl}/api/v${API_VERSION}/developer-settings`, {
     method, headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json", ...(credential ? { [CLIENT_SESSION_HEADER]: credential } : {}) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });

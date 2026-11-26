@@ -25,7 +25,7 @@
 对话请求经 `api` 的 HTTP 契约进入后端，执行过程由以下模块接续处理。
 
 ```text
-desktop ── HTTP /api/v3 ──▶ backend ──▶ runs / persistent-chat ──▶ run-execution ──▶ runtime
+desktop ── HTTP ──▶ backend ──▶ runs / persistent-chat ──▶ run-execution ──▶ runtime
 ```
 
 供应商保存连接，模型策略保存具体模型和生成参数，功能使用配置设置主策略，各功能默认继承，也可单独引用策略。三层配置均由后端保存，备用策略尚未实现。两类对话通过注入的 `ChatStore` 或 `PersistentChatStore` 保存状态，通过 `run-execution` 跟踪任务。运行时控制循环并调用单轮推理和工具端口。模型配置所需的存储和凭据也从应用启动入口注入。相关实现见 [backend/main.ts](../src/backend/main.ts)。

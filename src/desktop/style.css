@@ -91,7 +91,8 @@
 .provider-item-actions{display:flex;gap:6px;flex-shrink:0}
 .provider-item-actions button{padding:6px 9px;font-size:11px}
 .provider-field-row{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-.provider-form select{width:100%;padding:11px;border:1px solid #d8e0cf;border-radius:9px;background:white;color:#3b4b36;font-size:12px}
+.provider-form select,.provider-form textarea{width:100%;padding:11px;border:1px solid #d8e0cf;border-radius:9px;background:white;color:#3b4b36;font-size:12px}
+.provider-form textarea{display:block;resize:vertical;font-family:ui-monospace,monospace;line-height:1.5}
 .provider-form .field-hint{font-size:10px;color:#94a089;line-height:1.8;margin:7px 0 0}
 .provider-key-status{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:18px;padding:13px 15px;background:#f0f4ea;border:1px solid #dfe6d6;border-radius:9px;font-size:12px;color:#647a56}
 .provider-key-status .settings-caption{margin-bottom:5px}

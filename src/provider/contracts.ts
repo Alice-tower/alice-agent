@@ -19,6 +19,8 @@ export interface ToolCallPart {
   id: string;
   name: string;
   arguments: JsonObject;
+  /** Opaque replay data attached to the model's function call. */
+  signature?: string;
 }
 
 export interface ImagePart {
@@ -31,7 +33,7 @@ export interface AssistantMessage {
   role: "assistant";
   content: (TextPart | ReasoningPart | ToolCallPart)[];
   /** Origin matters when replaying signed reasoning across providers. */
-  origin?: { providerId: string; model: string };
+  origin?: { providerId: string; model: string; signatureScope?: string };
 }
 
 export type ProviderMessage =
@@ -98,12 +100,20 @@ export interface ModelInfo {
   name: string;
 }
 
+export interface VertexServiceAccount {
+  projectId: string;
+  clientEmail: string;
+  privateKey: string;
+  privateKeyId?: string;
+}
+
 /** Backend-only connection configuration. Never return credentials to the GUI. */
 export interface ProviderConfig {
   id: string;
   protocol: string;
   baseUrl: string;
   apiKey?: string;
+  serviceAccount?: VertexServiceAccount;
   timeoutMs?: number;
   /** Validated by the protocol adapter, rather than interpreted by the registry. */
   settings?: JsonObject;

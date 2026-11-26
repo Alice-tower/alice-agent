@@ -281,6 +281,20 @@ function toolSection(tool: ToolContent, key: string) {
   return section;
 }
 
+function displayRunContent(content: ExecutionSnapshot["content"]): ExecutionSnapshot["content"] {
+  const blocks: ExecutionSnapshot["content"] = [];
+  for (const [index, part] of content.entries()) {
+    const previous = content[index - 1];
+    const block = blocks.at(-1);
+    // Consecutive parts of the same kind form one Markdown document within a model message.
+    if (part.type !== "tool" && previous?.type === part.type && block?.type === part.type
+      && part.turn === previous.turn && part.index === previous.index + 1 && part.incomplete === previous.incomplete) {
+      block.text += part.text;
+    } else blocks.push({ ...part });
+  }
+  return blocks;
+}
+
 function assistantMessage(run: ExecutionSnapshot) {
   const article = reuseChild(ui.messages, `assistant:${run.id}`, run.id, () => {
     const article = message("assistant", "");
@@ -289,7 +303,7 @@ function assistantMessage(run: ExecutionSnapshot) {
   });
   const children = Array.from(article.querySelectorAll<HTMLElement>(":scope > .message-label"));
   let toolIndex = 0;
-  for (const part of run.content) {
+  for (const part of displayRunContent(run.content)) {
     if (part.type === "text") {
       if (!part.text) continue;
       children.push(reuseChild(article, `text:${part.turn}:${part.index}`, JSON.stringify(part), () => {

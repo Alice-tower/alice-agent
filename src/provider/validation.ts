@@ -10,12 +10,14 @@ const identifier = z.string().trim().min(1).max(256);
 const toolName = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
 const text = z.strictObject({ type: z.literal("text"), text: z.string(), signature: z.string().optional() });
 const reasoning = z.strictObject({ type: z.literal("reasoning"), text: z.string(), signature: z.string().optional() });
-const toolCall = z.strictObject({ type: z.literal("tool-call"), id: identifier, name: toolName, arguments: jsonObject });
+const toolCall = z.strictObject({ type: z.literal("tool-call"), id: identifier, name: toolName, arguments: jsonObject, signature: z.string().optional() });
 const image = z.strictObject({ type: z.literal("image"), mimeType: z.string().regex(/^image\/[a-zA-Z0-9.+-]+$/), data: z.string().min(1) });
 export const ProviderMessageSchema = z.discriminatedUnion("role", [
   z.strictObject({ role: z.literal("system"), content: z.string() }),
   z.strictObject({ role: z.literal("user"), content: z.union([z.string(), z.array(z.union([text, image])).min(1)]) }),
-  z.strictObject({ role: z.literal("assistant"), content: z.array(z.union([text, reasoning, toolCall])), origin: z.strictObject({ providerId: identifier, model: identifier }).optional() }),
+  z.strictObject({ role: z.literal("assistant"), content: z.array(z.union([text, reasoning, toolCall])), origin: z.strictObject({
+    providerId: identifier, model: identifier, signatureScope: identifier.optional(),
+  }).optional() }),
   z.strictObject({ role: z.literal("tool"), toolCallId: identifier, name: toolName, content: z.string(), isError: z.boolean().optional() }),
 ]);
 const tool = z.strictObject({ name: toolName, description: z.string(), parameters: jsonObject.refine(value => value.type === "object", "Tool schema must have type object") });
@@ -28,6 +30,9 @@ const configSchema = z.strictObject({
     return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash;
   }),
   apiKey: z.string().min(1).refine(value => !/[\r\n]/.test(value)).optional(),
+  serviceAccount: z.strictObject({
+    projectId: identifier, clientEmail: z.email(), privateKey: z.string().min(1), privateKeyId: z.string().min(1).optional(),
+  }).optional(),
   timeoutMs: timeout.optional(),
   settings: jsonObject.optional(),
 });

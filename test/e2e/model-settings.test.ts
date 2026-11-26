@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createServer, request as httpRequest } from "node:http";
+import { API_VERSION } from "../../src/api/contracts.ts";
 import { BackendClient } from "../../src/desktop/backend-client.ts";
 import { _electron } from "playwright";
 import { fixture, sse, chunk } from "../provider/fixture.ts";
@@ -60,10 +61,36 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   let failInfoRefresh = false;
   let failMutation = false;
   let infoRequests = 0;
+  let mockVertexDiscovery = false;
+  let vertexProviderId: string | undefined;
+  const vertexConnectionTests: unknown[] = [];
+  const vertexModels = [
+    { id: "gemini-4-neon", name: "Gemini 4 Neon" },
+    { id: "gemini-4-argon", name: "Gemini 4 Argon" },
+  ];
+  const apiPath = `/api/v${API_VERSION}`;
+  const settingsMutation = new RegExp(`^${apiPath}/(providers|model-policies|model-usages|developer-settings)(?:/|$)`);
   const proxy = createServer((request, response) => {
-    const settingsRead = request.method === "GET" && request.url === "/api/v3/model-settings";
-    const infoRead = request.method === "GET" && request.url === "/api/v3/info";
-    const mutation = request.method !== "GET" && /^\/api\/v3\/(providers|model-policies|model-usages|developer-settings)(?:\/|$)/.test(request.url ?? "");
+    if (mockVertexDiscovery && request.method === "POST" && (request.url === `${apiPath}/providers/test` ||
+      request.url === `${apiPath}/providers/${vertexProviderId}/test`)) {
+      let body = "";
+      request.setEncoding("utf8");
+      request.on("data", (chunk: string) => { body += chunk; });
+      request.on("end", () => {
+        vertexConnectionTests.push(JSON.parse(body));
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify(vertexModels));
+      });
+      return;
+    }
+    if (mockVertexDiscovery && request.method === "GET" && request.url === `${apiPath}/providers/${vertexProviderId}/models`) {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify(vertexModels));
+      return;
+    }
+    const settingsRead = request.method === "GET" && request.url === `${apiPath}/model-settings`;
+    const infoRead = request.method === "GET" && request.url === `${apiPath}/info`;
+    const mutation = request.method !== "GET" && settingsMutation.test(request.url ?? "");
     if (infoRead) infoRequests++;
     if ((settingsRead && failSettingsRefresh) || (infoRead && failInfoRefresh) || (mutation && failMutation)) {
       if (settingsRead) failSettingsRefresh = false;
@@ -382,6 +409,16 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   assert.match(await page.getByTestId("messages").innerText(), /思考强度 high.*思考预算 16 Token.*回答详略 简洁/);
 
   await openModels(); await tab("供应商");
+  const editMainProvider = page.getByTestId("provider-list").getByRole("button", { name: "编辑 主要服务", exact: true });
+  const providerType = page.getByTestId("provider-protocol");
+  const providerTypeHint = page.locator("#provider-protocol-hint");
+  await editMainProvider.click();
+  assert.ok(await providerType.isDisabled());
+  assert.ok(await providerTypeHint.isVisible());
+  assert.equal(await providerType.getAttribute("aria-describedby"), "provider-protocol-hint");
+  assert.match(await providerTypeHint.innerText(), /策略引用/);
+  assert.ok(await page.getByTestId("save-provider").isEnabled());
+  await page.locator("#cancel-provider").click();
   await page.getByTestId("provider-list").getByRole("button", { name: "删除 主要服务", exact: true }).click();
   await page.getByTestId("confirm-model-delete").click(); await page.getByTestId("model-feedback").filter({ hasText: "仍被模型策略引用" }).waitFor();
   await tab("模型策略");
@@ -405,6 +442,11 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await refreshFailure(() => page.getByTestId("confirm-model-delete").click(), "配置已删除。");
   assert.equal(await page.getByRole("button", { name: "编辑策略 日常助手", exact: true }).count(), 0);
   await tab("供应商");
+  await editMainProvider.click();
+  assert.ok(await providerType.isEnabled());
+  assert.ok(!await providerTypeHint.isVisible());
+  assert.equal(await providerType.getAttribute("aria-describedby"), null);
+  await page.locator("#cancel-provider").click();
   await page.getByTestId("provider-list").getByRole("button", { name: "删除 主要服务", exact: true }).click();
   await refreshFailure(() => page.getByTestId("confirm-model-delete").click(), "配置已删除。");
   assert.equal(await page.getByRole("button", { name: "编辑 主要服务", exact: true }).count(), 0);
@@ -476,6 +518,94 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await page.getByTestId("usage-chat").selectOption("");
   await page.getByTestId("save-usage-chat").click(); await idle();
   assert.doesNotMatch(await readFile(resolve(directory, "model-settings.json"), "utf8"), /deepseek-e2e-key/);
+
+  // Save and reload the synthetic service account through the real backend; mock Google discovery at the proxy.
+  await tab("供应商");
+  await page.getByTestId("add-provider").click();
+  await page.getByTestId("provider-protocol").selectOption("google-vertex");
+  const credential = page.getByTestId("provider-service-account-json");
+  assert.ok(await credential.isVisible());
+  assert.equal(await page.getByTestId("provider-location").inputValue(), "global");
+  assert.ok(!await page.getByTestId("provider-url").isVisible());
+  assert.ok(!await page.getByTestId("provider-key").isVisible());
+  assert.ok(!await page.locator("#provider-compatibility").isVisible());
+  await credential.fill("{");
+  await page.getByTestId("save-provider").click(); await idle();
+  assert.match(await page.getByTestId("model-feedback").innerText(), /JSON/);
+  assert.ok(!(await state()).providers.some(provider => provider.protocol === "google-vertex"));
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    publicKeyEncoding: { type: "spki", format: "pem" },
+  });
+  const serviceAccountJson = ` \n${JSON.stringify({
+    type: "service_account", project_id: "alice-vertex-test",
+    client_email: "fixture@alice-vertex-test.iam.gserviceaccount.com", private_key: privateKey,
+    untouched: "keep me",
+  }, null, 2)}\n `;
+  await credential.fill(serviceAccountJson);
+  mockVertexDiscovery = true;
+  await page.getByTestId("test-provider").click(); await idle();
+  assert.match(await testFeedback.innerText(), /连接成功.*2 个模型/);
+  assert.deepEqual(vertexConnectionTests.at(-1), { protocol: "google-vertex", location: "global", serviceAccountJson });
+  assert.ok(!(await state()).providers.some(provider => provider.protocol === "google-vertex"));
+  failMutation = true;
+  await page.getByTestId("save-provider").click(); await idle();
+  assert.equal(await credential.inputValue(), serviceAccountJson, "a failed save must keep the full draft");
+  await refreshFailure(() => page.getByTestId("save-provider").click(), "供应商已保存。");
+  assert.equal(await credential.inputValue(), "");
+  const vertex = (await state()).providers.find(provider => provider.protocol === "google-vertex");
+  assert.ok(vertex);
+  vertexProviderId = vertex.id;
+  const modelSettingsFile = await readFile(resolve(directory, "model-settings.json"), "utf8");
+  assert.doesNotMatch(modelSettingsFile, /PRIVATE KEY|serviceAccountJson|keep me/);
+  const savedSettings: { providers: { id: string; secretRef?: string }[] } = JSON.parse(modelSettingsFile);
+  const vertexRecord = savedSettings.providers.find(provider => provider.id === vertex.id);
+  assert.ok(vertexRecord?.secretRef);
+  assert.equal(await readFile(resolve(directory, "secrets", vertexRecord.secretRef), "utf8"), serviceAccountJson);
+  assert.equal(vertex.projectId, "alice-vertex-test");
+  assert.equal(vertex.hasServiceAccountJson, true);
+  assert.ok(!Object.hasOwn(vertex, "serviceAccountJson"));
+
+  await page.getByRole("button", { name: "编辑 Google Vertex AI (Gemini)", exact: true }).click();
+  assert.equal(await page.getByTestId("provider-key-state").innerText(), "已配置");
+  assert.ok(!await credential.isVisible());
+  assert.ok(!await page.getByTestId("remove-provider-key").isVisible());
+  await page.getByTestId("test-provider").click(); await idle();
+  assert.deepEqual(vertexConnectionTests.at(-1), { protocol: "google-vertex", location: "global" });
+  await page.getByTestId("replace-provider-key").click();
+  assert.equal(await credential.inputValue(), "");
+  await credential.fill(serviceAccountJson);
+  await page.getByTestId("provider-protocol").selectOption("openai-chat");
+  assert.equal(await credential.inputValue(), "");
+  assert.equal(await page.getByTestId("provider-key").inputValue(), "");
+  await page.locator("#cancel-provider").click();
+
+  await tab("模型策略"); await page.getByTestId("add-policy").click();
+  await page.getByTestId("policy-provider").selectOption(vertex.id); await idle();
+  await page.getByTestId("policy-model").selectOption(vertexModels[0]!.id);
+  for (const field of ["policy-thinking-enabled", "policy-thinking-budget", "policy-verbosity"]) {
+    assert.ok(!await page.getByTestId(field).isVisible());
+    assert.ok(await page.getByTestId(field).isDisabled());
+  }
+  const vertexEffort = page.getByTestId("policy-reasoning-effort");
+  const visibleEfforts = () => vertexEffort.evaluate((select: HTMLSelectElement) =>
+    [...select.options].filter(option => !option.hidden && !option.disabled).map(option => option.value));
+  assert.ok(await vertexEffort.isVisible());
+  assert.deepEqual(await visibleEfforts(), ["", "low", "medium", "high", "xhigh"]);
+  await vertexEffort.selectOption("xhigh");
+  await page.getByTestId("policy-model").selectOption("gemini-4-argon");
+  assert.deepEqual(await visibleEfforts(), ["", "low", "medium", "high"]);
+  assert.equal(await vertexEffort.inputValue(), "");
+  await page.getByTestId("policy-model").selectOption("gemini-4-neon");
+  await vertexEffort.selectOption("xhigh");
+  await page.getByTestId("policy-name").fill("Gemini 4 深度思考");
+  failMutation = true;
+  await page.getByTestId("save-policy").click(); await idle();
+  assert.match(await page.getByTestId("model-feedback").textContent() ?? "", /503/);
+  assert.equal(await vertexEffort.inputValue(), "xhigh");
+  assert.ok(await page.getByTestId("policy-max-tokens").isVisible());
+  await page.locator("#cancel-policy").click();
+
   await application.close(); await backend.stop();
   const restarted = await startBackend();
   const restoredClient = new BackendClient({ baseUrl: restarted.baseUrl, token });
@@ -483,7 +613,8 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   assert.equal((await restoredClient.connect()).status, "connected");
   assert.deepEqual(await restoredClient.developerSettings(), { clientSessionTimeoutSeconds: 45 });
   const restored = await restoredClient.modelSettings();
-  assert.equal(restored.providers.length, 2); assert.equal(restored.policies.length, 2);
+  assert.equal(restored.providers.length, 3); assert.equal(restored.policies.length, 2);
+  assert.deepEqual(restored.providers.find(provider => provider.id === vertex.id), vertex);
   assert.equal(restored.providers.find(provider => provider.id === deepProvider.id)?.protocol, "deepseek");
   assert.equal(restored.policies.find(policy => policy.id === deepPolicy.id)?.parameters.reasoningEffort, "max");
   assert.equal(restored.usages.find((usage: { usage: string }) => usage.usage === "chat")?.primaryPolicyId, null);

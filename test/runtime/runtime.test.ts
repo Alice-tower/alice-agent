@@ -32,10 +32,15 @@ const call = { type: "tool-call" as const, id: "call-time", name: "get_backend_t
 
 test("Pi Agent uses Provider, executes a read-only tool, and continues with complete history", async () => {
   const requests: CompletionRequest[] = [];
+  const signedCall = { ...call, signature: "c2lnbmVkLXRvb2w=" };
+  const origin = { providerId: "fake", model: "test-model", signatureScope: "vertex-project" };
   const llm = provider(async function* (request) {
     requests.push(structuredClone(request));
     yield { type: "start" };
-    if (requests.length === 1) yield { type: "done", result: result([call], "tool-calls") };
+    if (requests.length === 1) {
+      const completion = result([signedCall], "tool-calls");
+      yield { type: "done", result: { ...completion, message: { ...completion.message, origin } } };
+    }
     else {
       yield { type: "reasoning-delta", index: 0, text: "reasoning" };
       yield { type: "text-delta", index: 1, text: "It is now." };
@@ -52,6 +57,9 @@ test("Pi Agent uses Provider, executes a read-only tool, and continues with comp
     .map(event => [event.type, event.turn, event.toolCallId]), [
     ["tool-register", 1, call.id], ["tool-start", 1, call.id], ["tool-end", 1, call.id],
   ]);
+  const signedAssistant = { role: "assistant", content: [signedCall], origin };
+  assert.deepEqual(requests[1]?.messages.find(message => message.role === "assistant"), signedAssistant);
+  assert.deepEqual(output.result.messages.find(message => message.role === "assistant"), signedAssistant);
   const toolResult = requests[1]?.messages.find(message => message.role === "tool");
   assert.equal(toolResult?.role, "tool");
   if (toolResult?.role !== "tool") throw new Error("Missing tool result");

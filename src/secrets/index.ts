@@ -31,9 +31,18 @@ export class LocalSecretStore {
   }
 
   async read(name: string): Promise<string | undefined> {
+    const value = await this.#read(name);
+    return value === undefined ? undefined : validate(value);
+  }
+
+  async readJson(name: string): Promise<string | undefined> {
+    return this.#read(name);
+  }
+
+  async #read(name: string): Promise<string | undefined> {
     const path = this.path(name);
     try {
-      const value = validate(await readFile(path, "utf8"));
+      const value = await readFile(path, "utf8");
       await chmod(path, 0o600);
       return value;
     } catch (error) {
@@ -60,6 +69,9 @@ export class LocalSecretStore {
   /** New immutable credential version; never overwrite an existing credential. */
   async write(name: string, value: string): Promise<void> {
     await writeFile(this.path(name), validate(value) + "\n", { mode: 0o600, flag: "wx" });
+  }
+  async writeJson(name: string, value: string): Promise<void> {
+    await writeFile(this.path(name), value, { mode: 0o600, flag: "wx" });
   }
   async remove(name: string): Promise<void> { await rm(this.path(name), { force: true }); }
 }

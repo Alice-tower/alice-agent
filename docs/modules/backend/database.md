@@ -57,7 +57,7 @@
 | `input` | `user_message` | `text` 保存用户输入。任务触发行的 `extra_json` 保存 `providerId`、`model`、策略快照 `policy`、轮数 `turns`，以及适用的活动 `activity`、错误 `error`（含 `code` 和 `message`）、助手消息和首个输出的时间。`pendingContent` 暂存未发布的片段，供异常结束时恢复。任务结束后写入 `outcome`。 |
 | `output` | `assistant_text` | `text` 保存助手正文。`extra_json` 保存轮内位置 `index`，以及适用的来源、签名、未完成或空消息标记。 |
 | `output` | `assistant_reasoning` | `text` 保存助手思考内容。`extra_json` 保存轮内位置 `index`，以及适用的来源、签名或未完成标记。 |
-| `output` | `tool_call` | `tool_name` 是工具名，`payload_json` 保存模型提出的参数。`extra_json.providerCallId` 保存供应商返回的调用标识。`extra_json.registeredAt` 是执行登记时间，提交登记后运行时才可调用工具。附加信息还可记录来源、跳过事实和结果状态。 |
+| `output` | `tool_call` | `tool_name` 是工具名，`payload_json` 保存模型提出的参数。`extra_json.providerCallId` 保存供应商返回的调用标识。`extra_json.registeredAt` 是执行登记时间，提交登记后运行时才可调用工具。附加信息还可记录来源、续聊签名、跳过事实和结果状态。 |
 | `input` | `tool_result` | `text` 保存工具返回文本，`ref_event_id` 指向调用行。工具是否成功记录在调用行的 `extra_json.outcome`。 |
 
 任务最终结果 `outcome` 可取 `completed`、`failed`、`cancelled`、`limited` 或 `interrupted`。工具调用的 `outcome` 可取 `completed`、`failed`、`skipped` 或 `unknown`。登记后确认取消先于实际调用时记为 `skipped`。收尾时，已登记或已开始且缺少明确结果的调用记为 `unknown`，由用户核对。仅由模型提出的调用在流水中保留提议，开始时间、结束时间和结果留空。模型续聊从 `completed` 的任务里重组用户输入、助手消息和工具结果。 [流水读写与还原源码](../../../src/storage/chat-events.ts)

@@ -1,6 +1,7 @@
 import type { LlmProvider, ProviderAdapter, ProviderConfig } from "./contracts.ts";
 import { ProviderError } from "./errors.ts";
 import { openAIChatAdapter, deepSeekChatAdapter } from "./openai-chat.ts";
+import { googleVertexAdapter } from "./google-vertex.ts";
 import { parseConfig } from "./validation.ts";
 
 /** Protocol implementations and configured connections have separate identities. */
@@ -8,7 +9,7 @@ export class ProviderRegistry {
   private readonly adapters = new Map<string, ProviderAdapter>();
   private readonly providers = new Map<string, LlmProvider>();
 
-  constructor(adapters: ProviderAdapter[] = [openAIChatAdapter, deepSeekChatAdapter]) {
+  constructor(adapters: ProviderAdapter[] = [openAIChatAdapter, deepSeekChatAdapter, googleVertexAdapter]) {
     for (const adapter of adapters) this.registerAdapter(adapter);
   }
 

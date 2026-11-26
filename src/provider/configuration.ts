@@ -1,13 +1,21 @@
-import { randomUUID } from "node:crypto";
+import { createPrivateKey, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { DeepSeekModelParametersSchema, ProviderDetailsSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelPolicySchema, ModelUsageSchema, ModelUsageDetailsSchema, ModelUsageInputSchema, type ModelSettings, type ModelPolicyInput, type ModelPolicy, type ModelUsage, type ModelUsageInput, type ProviderDetails, type ProviderInput, type ProviderTestInput } from "../api/contracts.ts";
-import type { ModelResolver, ResolvedModel } from "./contracts.ts";
+import { ChatProviderDetailsSchema, DeepSeekModelParametersSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelPolicySchema, ModelUsageSchema, ModelUsageDetailsSchema, ModelUsageInputSchema, vertexModelParametersSchema, VertexProjectIdSchema, VertexProviderDetailsSchema, type ModelSettings, type ModelPolicyInput, type ModelPolicy, type ModelUsage, type ModelUsageInput, type ProviderDetails, type ProviderInput, type ProviderTestInput } from "../api/contracts.ts";
+import type { LlmProvider, ModelResolver, ProviderConfig, ResolvedModel, VertexServiceAccount } from "./contracts.ts";
 import type { ProviderRegistry } from "./registry.ts";
 
-export const ProviderRecordSchema = ProviderDetailsSchema.omit({ hasApiKey: true }).extend({
-  secretRef: z.string().regex(/^provider-[a-f0-9-]{36}$/).optional(),
+const secretRefSchema = z.string().regex(/^provider-[a-f0-9-]{36}$/);
+const ChatProviderRecordSchema = ChatProviderDetailsSchema.omit({ hasApiKey: true }).extend({
+  secretRef: secretRefSchema.optional(),
 });
+const VertexProviderRecordSchema = VertexProviderDetailsSchema.omit({ hasServiceAccountJson: true }).extend({
+  secretRef: secretRefSchema,
+});
+export const ProviderRecordSchema = z.discriminatedUnion("protocol", [ChatProviderRecordSchema, VertexProviderRecordSchema]);
 export type ProviderRecord = z.infer<typeof ProviderRecordSchema>;
+type ChatConnection = Omit<z.infer<typeof ChatProviderRecordSchema>, "name">;
+type VertexConnection = Omit<z.infer<typeof VertexProviderRecordSchema>, "name">;
+type PreparedProvider = { provider: LlmProvider; connection: ChatConnection | VertexConnection; newSecret?: string };
 export const ModelConfigurationRecordSchema = z.strictObject({
   providers: z.array(ProviderRecordSchema), policies: z.array(ModelPolicySchema), usages: z.array(ModelUsageDetailsSchema),
 });
@@ -22,11 +30,66 @@ export function emptyModelConfiguration(): ModelConfigurationRecord {
 export interface ProviderCredentials {
   read(name: string): Promise<string | undefined>;
   write(name: string, value: string): Promise<void>;
+  readJson(name: string): Promise<string | undefined>;
+  writeJson(name: string, value: string): Promise<void>;
   remove(name: string): Promise<void>;
 }
 export class ModelConfigurationError extends Error {
   readonly status: number;
   constructor(status: number, message: string) { super(message); this.status = status; }
+}
+
+const vertexKeySchema = z.object({
+  type: z.literal("service_account"),
+  project_id: VertexProjectIdSchema,
+  client_email: z.email(),
+  private_key: z.string().min(1),
+  private_key_id: z.string().min(1).max(256).optional(),
+});
+
+function vertexServiceAccount(value: string): VertexServiceAccount {
+  let json: unknown;
+  try {
+    if (!value.isWellFormed() || value.length > 65_536) throw new Error("Invalid credential text.");
+    json = JSON.parse(value);
+  } catch {
+    throw new ModelConfigurationError(400, "服务账号 JSON 格式不正确。");
+  }
+  const parsed = vertexKeySchema.safeParse(json);
+  if (!parsed.success) throw new ModelConfigurationError(400, "需要 service_account 类型的 JSON，并填写有效的 project_id、client_email 和 private_key。");
+  try {
+    if (createPrivateKey(parsed.data.private_key).asymmetricKeyType !== "rsa") throw new Error("Expected an RSA key.");
+  } catch {
+    throw new ModelConfigurationError(400, "服务账号 JSON 的 private_key 必须是可解析的 RSA 私钥。");
+  }
+  return {
+    projectId: parsed.data.project_id, clientEmail: parsed.data.client_email,
+    privateKey: parsed.data.private_key, privateKeyId: parsed.data.private_key_id,
+  };
+}
+
+function vertexConfig(id: string, location: string, serviceAccount: VertexServiceAccount): ProviderConfig {
+  return { id, protocol: "google-vertex", baseUrl: "https://aiplatform.googleapis.com", settings: { location }, serviceAccount };
+}
+
+function chatConfig({ id, protocol, baseUrl, maxTokensField }: ChatConnection, apiKey?: string): ProviderConfig {
+  return { id, protocol, baseUrl, apiKey, settings: { maxTokensField } };
+}
+
+function details(record: ProviderRecord): ProviderDetails {
+  if (record.protocol === "google-vertex") {
+    const { secretRef, ...publicRecord } = record;
+    return { ...publicRecord, hasServiceAccountJson: true };
+  }
+  const { secretRef, ...publicRecord } = record;
+  return { ...publicRecord, hasApiKey: !!secretRef };
+}
+
+function parameterError(protocol: ProviderRecord["protocol"], policy: ModelPolicyInput): string | undefined {
+  const schema = protocol === "deepseek" ? DeepSeekModelParametersSchema
+    : protocol === "google-vertex" ? vertexModelParametersSchema(policy.model) : undefined;
+  const parsed = schema?.safeParse(policy.parameters);
+  if (parsed && !parsed.success) return parsed.error.issues[0]?.message ?? "模型参数不适用于此供应商。";
 }
 
 /** Backend-owned configuration. Credentials are write-only to callers. */
@@ -49,12 +112,17 @@ export class ModelConfiguration implements ModelResolver {
       || state.usages.some(usage => usage.primaryPolicyId && !state.policies.some(policy => policy.id === usage.primaryPolicyId))) {
       throw new Error("Invalid model configuration references.");
     }
-    if (state.policies.some(policy => state.providers.find(provider => provider.id === policy.providerId)?.protocol === "deepseek"
-      && !DeepSeekModelParametersSchema.safeParse(policy.parameters).success)) throw new Error("Invalid DeepSeek model parameters.");
+    for (const policy of state.policies) {
+      const provider = state.providers.find(record => record.id === policy.providerId);
+      if (provider && parameterError(provider.protocol, policy)) throw new Error("Invalid saved model parameters.");
+    }
     for (const record of state.providers) {
-      const apiKey = await this.#key(record);
-      this.#registry.add({ id: record.id, protocol: record.protocol, baseUrl: record.baseUrl,
-        settings: { maxTokensField: record.maxTokensField }, ...(apiKey ? { apiKey } : {}) });
+      const credential = await this.#credential(record);
+      if (record.protocol === "google-vertex") {
+        const account = vertexServiceAccount(credential ?? "");
+        if (account.projectId !== record.projectId) throw new Error("Vertex service account project does not match saved configuration.");
+        this.#registry.add(vertexConfig(record.id, record.location, account));
+      } else this.#registry.add(chatConfig(record, credential));
     }
     this.#state = state;
   }
@@ -62,57 +130,76 @@ export class ModelConfiguration implements ModelResolver {
     return { providers: this.list(), policies: structuredClone(this.#state.policies), usages: structuredClone(this.#state.usages) };
   }
   list(): ProviderDetails[] {
-    return this.#state.providers.map(({ secretRef, ...record }) => ({ ...structuredClone(record), hasApiKey: !!secretRef }));
+    return this.#state.providers.map(details);
   }
   #record(id: string): ProviderRecord {
     const record = this.#state.providers.find(record => record.id === id);
     if (!record) throw new ModelConfigurationError(404, "供应商不存在，请刷新列表。");
     return record;
   }
-  async #key(record: ProviderRecord): Promise<string | undefined> {
+  async #credential(record: ProviderRecord): Promise<string | undefined> {
     if (!record.secretRef) return undefined;
-    const key = await this.#credentials.read(record.secretRef);
-    if (!key) throw new Error("Provider credential is missing.");
-    return key;
+    const value = record.protocol === "google-vertex" ? await this.#credentials.readJson(record.secretRef)
+      : await this.#credentials.read(record.secretRef);
+    if (!value) throw new Error("Provider credential is missing.");
+    return value;
   }
   #serialize<T>(action: () => Promise<T>): Promise<T> {
     const next = this.#pending.then(action);
     this.#pending = next.catch(() => undefined);
     return next;
   }
-  async #resolve(parsed: ProviderTestInput, id?: string, maxTokensField: ProviderInput["maxTokensField"] = parsed.protocol === "deepseek" ? "max_tokens" : "both") {
-    const previous = id ? this.#record(id) : undefined;
-    if (previous?.secretRef && parsed.apiKey === undefined && (parsed.baseUrl !== previous.baseUrl || parsed.protocol !== previous.protocol)) {
+  async #prepare(parsed: ProviderInput | ProviderTestInput, previous?: ProviderRecord): Promise<PreparedProvider> {
+    const id = previous?.id ?? randomUUID();
+    if (parsed.protocol === "google-vertex") {
+      const raw = parsed.serviceAccountJson ?? (previous?.protocol === "google-vertex" ? await this.#credential(previous) : undefined);
+      if (raw === undefined) throw new ModelConfigurationError(400, "Vertex AI 需要服务账号 JSON，请粘贴后重试。");
+      const account = vertexServiceAccount(raw);
+      const secretRef = parsed.serviceAccountJson === undefined && previous?.protocol === "google-vertex"
+        ? previous.secretRef : `provider-${randomUUID()}`;
+      return {
+        connection: { id, protocol: parsed.protocol, location: parsed.location, projectId: account.projectId, secretRef },
+        provider: this.#registry.create(vertexConfig(id, parsed.location, account)),
+        newSecret: parsed.serviceAccountJson,
+      };
+    }
+    if (previous?.secretRef && parsed.apiKey === undefined
+      && (previous.protocol !== parsed.protocol || previous.baseUrl !== parsed.baseUrl)) {
       throw new ModelConfigurationError(400, "更换 API 地址或供应商类型时请更换或移除已保存的密钥。");
     }
-    const apiKey = parsed.apiKey === undefined && previous ? await this.#key(previous) : parsed.apiKey || undefined;
+    const apiKey = parsed.apiKey === undefined && previous ? await this.#credential(previous) : parsed.apiKey || undefined;
     if (parsed.protocol === "deepseek" && !apiKey) throw new ModelConfigurationError(400, "DeepSeek 需要 API 密钥，请填写后重试。");
-    const provider = this.#registry.create({ id: id ?? randomUUID(), protocol: parsed.protocol, baseUrl: parsed.baseUrl, settings: { maxTokensField }, ...(apiKey ? { apiKey } : {}) });
-    return { previous, apiKey, provider };
+    const maxTokensField = "maxTokensField" in parsed ? parsed.maxTokensField : parsed.protocol === "deepseek" ? "max_tokens" : "both";
+    const secretRef = parsed.apiKey === undefined ? previous?.secretRef : apiKey ? `provider-${randomUUID()}` : undefined;
+    const connection: ChatConnection = { id, protocol: parsed.protocol, baseUrl: parsed.baseUrl, maxTokensField, secretRef };
+    return { connection, provider: this.#registry.create(chatConfig(connection, apiKey)), newSecret: parsed.apiKey || undefined };
   }
   saveProvider(input: ProviderInput, id?: string): Promise<ProviderDetails> {
     return this.#serialize(async () => {
       const parsed = ProviderInputSchema.parse(input);
-      if (parsed.protocol === "deepseek" && parsed.maxTokensField !== "max_tokens") throw new ModelConfigurationError(400, "DeepSeek 输出上限固定使用 max_tokens。");
-      if (parsed.protocol === "deepseek" && this.#state.policies.some(policy => policy.providerId === id
-        && !DeepSeekModelParametersSchema.safeParse(policy.parameters).success)) {
-        throw new ModelConfigurationError(409, "供应商仍被不兼容 DeepSeek 参数的策略引用，请先修改相关策略，或新建供应商。");
+      const previous = id ? this.#record(id) : undefined;
+      if (previous && previous.protocol !== parsed.protocol && this.#state.policies.some(policy => policy.providerId === previous.id)) {
+        throw new ModelConfigurationError(409, "供应商仍被模型策略引用，无法更改类型。请新建供应商，再到相关策略中切换。");
       }
-      const { previous, apiKey, provider } = await this.#resolve(parsed, id, parsed.maxTokensField);
-      const { apiKey: _key, ...fields } = parsed;
-      const secretRef = parsed.apiKey === undefined ? previous?.secretRef : apiKey ? `provider-${randomUUID()}` : undefined;
-      const record: ProviderRecord = { ...fields, id: provider.id, ...(secretRef ? { secretRef } : {}) };
-      const newSecret = secretRef && secretRef !== previous?.secretRef;
-      if (newSecret && apiKey) await this.#credentials.write(secretRef, apiKey);
+      if (parsed.protocol === "deepseek" && parsed.maxTokensField !== "max_tokens") throw new ModelConfigurationError(400, "DeepSeek 输出上限固定使用 max_tokens。");
+      const { provider, connection, newSecret } = await this.#prepare(parsed, previous);
+      const record: ProviderRecord = { ...connection, name: parsed.name };
+      const secretRef = record.secretRef;
+      const newRef = newSecret === undefined ? undefined : secretRef;
+      if (newRef && newSecret !== undefined) {
+        if (record.protocol === "google-vertex") await this.#credentials.writeJson(newRef, newSecret);
+        else await this.#credentials.write(newRef, newSecret);
+      }
+      const next = { ...this.#state, providers: this.#state.providers.filter(item => item.id !== record.id).concat(record) };
       try {
-        await this.#store.save({ ...this.#state, providers: this.#state.providers.filter(item => item.id !== record.id).concat(record) });
+        await this.#store.save(next);
       } catch (error) {
-        if (newSecret) await this.#credentials.remove(secretRef);
+        if (newRef) await this.#cleanup(newRef);
         throw error;
       }
-      this.#state.providers = this.#state.providers.filter(item => item.id !== record.id).concat(record); this.#registry.set(provider);
+      this.#state = next; this.#registry.set(provider);
       if (previous?.secretRef && previous.secretRef !== secretRef) await this.#cleanup(previous.secretRef);
-      return this.list().find(item => item.id === record.id)!;
+      return details(record);
     });
   }
   removeProvider(id: string): Promise<void> {
@@ -132,7 +219,7 @@ export class ModelConfiguration implements ModelResolver {
     catch { console.warn("Unused provider credential could not be removed; check secrets directory permissions."); }
   }
   async testProvider(input: ProviderTestInput, id?: string) {
-    const { provider } = await this.#resolve(ProviderTestInputSchema.parse(input), id);
+    const { provider } = await this.#serialize(() => this.#prepare(ProviderTestInputSchema.parse(input), id ? this.#record(id) : undefined));
     return provider.listModels({ timeoutMs: 10_000 });
   }
   async models(id: string, signal?: AbortSignal) {
@@ -143,10 +230,8 @@ export class ModelConfiguration implements ModelResolver {
     return this.#serialize(async () => {
       const parsed = ModelPolicyInputSchema.parse(input);
       if (id && !this.#state.policies.some(policy => policy.id === id)) throw new ModelConfigurationError(404, "模型策略不存在。");
-      if (this.#record(parsed.providerId).protocol === "deepseek") {
-        const parameters = DeepSeekModelParametersSchema.safeParse(parsed.parameters);
-        if (!parameters.success) throw new ModelConfigurationError(400, parameters.error.issues[0]?.message ?? "无效的 DeepSeek 参数。");
-      }
+      const error = parameterError(this.#record(parsed.providerId).protocol, parsed);
+      if (error) throw new ModelConfigurationError(400, error);
       const models = await this.models(parsed.providerId);
       if (!models.some(model => model.id === parsed.model)) throw new ModelConfigurationError(400, "所选模型已不在供应商列表中，请刷新后重新选择。");
       const policy = { ...parsed, id: id ?? randomUUID() };
@@ -183,6 +268,8 @@ export class ModelConfiguration implements ModelResolver {
     const policy = this.effectivePolicy(usage);
     if (!policy) throw new ModelConfigurationError(400, "请先在“设置 → 模型服务 → 功能使用”配置主策略或该功能的首选策略。");
     const provider = this.#record(policy.providerId);
-    return { provider: this.#registry.get(provider.id), policy: { ...policy, providerName: provider.name, maxTokensField: provider.maxTokensField } };
+    return { provider: this.#registry.get(provider.id), policy: {
+      ...policy, providerName: provider.name, ...(provider.protocol !== "google-vertex" && { maxTokensField: provider.maxTokensField }),
+    } };
   }
 }

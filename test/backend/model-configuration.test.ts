@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { emptyModelConfiguration, ModelConfiguration, ModelConfigurationError, ProviderRegistry, type ModelConfigurationStore, type ProviderCredentials } from "../../src/provider/index.ts";
@@ -13,18 +13,19 @@ import { createPiRuntime, type RuntimeTool } from "../../src/runtime/index.ts";
 import { createBackendTimeTool } from "../../src/tools/index.ts";
 import { createBackendServer } from "../../src/backend/index.ts";
 import { BackendClient } from "../../src/desktop/backend-client.ts";
-import { CLIENT_SESSION_HEADER, ProviderDetailsSchema, type ProviderInput, type ProviderTestInput } from "../../src/api/contracts.ts";
+import { API_VERSION, CLIENT_SESSION_HEADER, ProviderDetailsSchema, type ProviderInput, type ProviderTestInput } from "../../src/api/contracts.ts";
 import { fixture as modelServer, chunk, sse } from "../provider/fixture.ts";
 
 const token = "provider-settings-test-access-token";
-const input = (baseUrl = "https://example.test/v1"): ProviderInput => ({ name: "My provider", protocol: "openai-chat", baseUrl, maxTokensField: "max_completion_tokens" });
-const testInput = (baseUrl: string): ProviderTestInput => ({ protocol: "openai-chat", baseUrl });
-async function fixture(t: TestContext, tools: RuntimeTool[] = []) {
+type ChatInput = Extract<ProviderInput, { protocol: "openai-chat" | "deepseek" }>;
+type ChatTestInput = Extract<ProviderTestInput, { protocol: "openai-chat" | "deepseek" }>;
+const input = (baseUrl = "https://example.test/v1"): ChatInput => ({ name: "My provider", protocol: "openai-chat", baseUrl, maxTokensField: "max_completion_tokens" });
+const testInput = (baseUrl: string): ChatTestInput => ({ protocol: "openai-chat", baseUrl });
+async function fixture(t: TestContext, tools: RuntimeTool[] = [], registry = new ProviderRegistry()) {
   const directory = resolve("tmp/provider-settings", randomUUID());
   await mkdir(directory, { recursive: true });
   const credentials = new LocalSecretStore(resolve(directory, "secrets")); await credentials.initialize();
   const metadata = new FileModelConfigurationStore(resolve(directory, "model-settings.json"));
-  const registry = new ProviderRegistry();
   const configuration = new ModelConfiguration(registry, metadata, credentials); await configuration.initialize();
   const storage = openSqliteStorage(":memory:");
   const runtime = createPiRuntime();
@@ -38,7 +39,7 @@ async function fixture(t: TestContext, tools: RuntimeTool[] = []) {
   const connected = await client.connect();
   assert.equal(connected.status, "connected");
   if (connected.status !== "connected") throw new Error("Expected connection");
-  const request = (path: string, method = "GET", body?: unknown, key = token) => fetch(`${baseUrl}/api/v3${path}`, {
+  const request = (path: string, method = "GET", body?: unknown, key = token) => fetch(`${baseUrl}/api/v${API_VERSION}${path}`, {
     method, headers: { Authorization: `Bearer ${key}`, [CLIENT_SESSION_HEADER]: connected.credential, "Content-Type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
@@ -63,6 +64,7 @@ test("provider CRUD persists metadata and write-only credentials; restored provi
   assert.deepEqual(await api.client.providers(), []);
   assert.deepEqual((await api.client.info()).chatPolicy, null);
   const provider = await api.client.saveProvider({ ...input(remote.baseUrl), maxTokensField: "both", apiKey: "remote-key" });
+  assert.ok(provider.protocol === "openai-chat");
   assert.equal(provider.hasApiKey, true);
   assert.doesNotMatch(JSON.stringify(provider), /remote-key|secretRef/);
   assert.doesNotMatch(await readFile(api.metadata.path, "utf8"), /remote-key/);
@@ -75,7 +77,9 @@ test("provider CRUD persists metadata and write-only credentials; restored provi
   const registry = new ProviderRegistry();
   const restored = new ModelConfiguration(registry, api.metadata, api.credentials); await restored.initialize();
   assert.deepEqual(restored.list(), [provider]);
-  assert.equal(restored.list()[0]?.maxTokensField, "both");
+  const [restoredProvider] = restored.list();
+  assert.ok(restoredProvider?.protocol === "openai-chat");
+  assert.equal(restoredProvider.maxTokensField, "both");
   assert.deepEqual(restored.settings().policies[0]?.parameters, parameters);
   const heldConnection = registry.get(provider.id);
   assert.equal((await heldConnection.listModels())[0]?.id, "test-model");
@@ -159,7 +163,7 @@ test("DeepSeek settings survive reload and reasoning survives a real runtime too
 test("DeepSeek rejects missing credentials and incompatible policies without writing or calling upstream", async t => {
   const remote = await modelServer(t, (_, response) => { response.end(JSON.stringify({ data: [{ id: "test-model" }] })); });
   const api = await fixture(t);
-  const settings: ProviderInput = { ...input(remote.baseUrl), protocol: "deepseek", maxTokensField: "max_tokens" };
+  const settings: ChatInput = { ...input(remote.baseUrl), protocol: "deepseek", maxTokensField: "max_tokens" };
   await assert.rejects(() => api.client.saveProvider(settings), /需要 API 密钥/);
   await assert.rejects(() => api.client.testProvider({ protocol: "deepseek", baseUrl: remote.baseUrl }), /需要 API 密钥/);
   assert.equal((await api.metadata.load()).providers.length, 0);
@@ -175,9 +179,45 @@ test("DeepSeek rejects missing credentials and incompatible policies without wri
   const generic = await api.client.saveProvider({ ...input(remote.baseUrl), apiKey: "old-key" });
   await assert.rejects(() => api.client.testProvider({ protocol: "deepseek", baseUrl: remote.baseUrl }, generic.id), /供应商类型/);
   assert.equal(remote.requests.length, 0, "changing type cannot silently reuse an existing credential");
-  await api.client.savePolicy({ name: "Generic only", providerId: generic.id, model: "test-model", parameters: { verbosity: "low" } });
-  await assert.rejects(() => api.client.saveProvider({ ...settings, apiKey: "replacement" }, generic.id), /不兼容 DeepSeek/);
-  assert.equal(api.configuration.list().find(provider => provider.id === generic.id)?.protocol, "openai-chat");
+});
+
+test("provider type is locked until all referencing policies are moved or removed", async t => {
+  const remote = await modelServer(t, (_, response) => { response.end(JSON.stringify({ data: [{ id: "test-model" }] })); });
+  const api = await fixture(t);
+  const original = await api.client.saveProvider({ ...input(remote.baseUrl), apiKey: "old-key" });
+  const replacement: ChatInput = {
+    ...input(remote.baseUrl), name: "DeepSeek", protocol: "deepseek", maxTokensField: "max_tokens", apiKey: "new-key",
+  };
+  const policyInput = { name: "Default policy", providerId: original.id, model: "test-model", parameters: {} };
+  const policy = await api.client.savePolicy(policyInput);
+  const unused = await api.client.savePolicy({ ...policyInput, name: "Unused policy" });
+  await api.client.setUsage("default", { primaryPolicyId: policy.id });
+
+  const before = await api.metadata.load();
+  const secretDirectory = resolve(api.directory, "secrets");
+  const secretFiles = await readdir(secretDirectory);
+  const originalConnection = api.registry.get(original.id);
+  const requestCount = remote.requests.length;
+  const changeType = () => api.request(`/providers/${original.id}`, "PUT", replacement);
+  const blocked = await changeType();
+  assert.equal(blocked.status, 409);
+  assert.match(await blocked.text(), /供应商仍被模型策略引用/);
+  assert.deepEqual(await api.metadata.load(), before);
+  assert.deepEqual(await readdir(secretDirectory), secretFiles);
+  assert.equal(remote.requests.length, requestCount);
+  assert.equal(api.configuration.resolve("chat").provider, originalConnection);
+  assert.deepEqual(await api.client.models(original.id), [{ id: "test-model", name: "test-model" }]);
+  assert.equal(remote.requests.at(-1)?.headers.authorization, "Bearer old-key");
+
+  const target = await api.client.saveProvider(replacement);
+  await api.client.savePolicy({ ...policyInput, providerId: target.id }, policy.id);
+  assert.deepEqual((await api.client.info()).mainPolicy, { id: policy.id, name: policy.name });
+  assert.equal(api.configuration.resolve("chat").provider.id, target.id);
+  assert.equal((await changeType()).status, 409, "an unassigned policy also locks its provider type");
+  await api.client.deletePolicy(unused.id);
+  const converted = await api.client.saveProvider(replacement, original.id);
+  assert.equal(converted.id, original.id);
+  assert.equal(converted.protocol, "deepseek");
 });
 
 test("test-and-discover never saves drafts; key edits retain, replace and clear without forwarding to a new address", async t => {
@@ -192,6 +232,7 @@ test("test-and-discover never saves drafts; key edits retain, replace and clear 
   assert.deepEqual(await readdir(resolve(api.directory, "secrets")), []);
   const saved = await api.client.saveProvider(draft);
   const kept = await api.client.saveProvider({ ...input(remote.baseUrl), name: "Renamed" }, saved.id);
+  assert.ok(kept.protocol === "openai-chat");
   assert.equal(kept.hasApiKey, true);
   await api.client.testProvider(testInput(remote.baseUrl), saved.id);
   assert.equal(remote.requests.at(-1)?.headers.authorization, "Bearer first-key");
@@ -206,6 +247,125 @@ test("test-and-discover never saves drafts; key edits retain, replace and clear 
   await api.client.testProvider(testInput(other.baseUrl), saved.id);
   assert.equal(other.requests.at(-1)?.headers.authorization, undefined);
   assert.deepEqual(await readdir(resolve(api.directory, "secrets")), []);
+});
+
+test("Vertex validates, preserves and updates the original service account JSON", async t => {
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    publicKeyEncoding: { type: "spki", format: "pem" },
+  });
+  const account = {
+    type: "service_account", project_id: "vertex-test-project",
+    client_email: "fixture@vertex-test-project.iam.gserviceaccount.com", private_key: privateKey,
+    private_key_id: "fixture-first-version", token_uri: "https://oauth2.googleapis.com/token",
+    extra: { note: "fixture-extra-field" },
+  };
+  const originalJson = "\r\n" + JSON.stringify(account, null, 2).replaceAll("\n", "\r\n") + "\r\n";
+  const replacementJson = JSON.stringify({ ...account, project_id: "new-vertex-project", private_key_id: "fixture-second-version" }, null, 2);
+  const models = [
+    { id: "gemini-4-neon", name: "Gemini 4 Neon" },
+    { id: "gemini-4-argon", name: "Gemini 4 Argon" },
+  ];
+  const discoveries: { projectId: string; location: unknown; keyId?: string }[] = [];
+  const registry = () => new ProviderRegistry([{
+    protocol: "google-vertex",
+    create({ id, protocol, settings, serviceAccount }) {
+      assert.ok(serviceAccount);
+      assert.deepEqual(Object.keys(serviceAccount).sort(), ["clientEmail", "privateKey", "privateKeyId", "projectId"]);
+      return {
+        id, protocol,
+        listModels: async () => {
+          discoveries.push({ projectId: serviceAccount.projectId, location: settings?.location, keyId: serviceAccount.privateKeyId });
+          return models;
+        },
+        complete: async () => { throw new Error("Unexpected model invocation"); },
+        stream: async function* () { throw new Error("Unexpected model invocation"); },
+      };
+    },
+  }]);
+  const api = await fixture(t, [], registry());
+  t.after(() => rm(api.directory, { recursive: true, force: true }));
+  const secretDirectory = resolve(api.directory, "secrets");
+  const draft = { protocol: "google-vertex" as const, location: "global" };
+  const providerInput = { ...draft, name: "Vertex fixture" };
+  const invalidCredentials = [
+    undefined, "{", "[]", JSON.stringify({ ...account, type: "external_account" }),
+    JSON.stringify({ ...account, project_id: undefined }), JSON.stringify({ ...account, client_email: "invalid" }),
+    JSON.stringify({ ...account, private_key: undefined }), JSON.stringify({ ...account, private_key: "not-a-private-key" }),
+  ];
+  for (const serviceAccountJson of invalidCredentials) {
+    assert.equal((await api.request("/providers", "POST", { ...providerInput, serviceAccountJson })).status, 400);
+    assert.equal((await api.request("/providers/test", "POST", { ...draft, serviceAccountJson })).status, 400);
+  }
+  assert.equal((await api.request("/providers", "POST", {
+    ...providerInput, location: "https://invalid.example", serviceAccountJson: originalJson,
+  })).status, 400);
+  assert.deepEqual(discoveries, []);
+
+  assert.deepEqual(await api.client.testProvider({ ...draft, serviceAccountJson: originalJson }), models);
+  assert.deepEqual(await api.client.providers(), []);
+  assert.deepEqual(await readdir(secretDirectory), []);
+  assert.deepEqual(discoveries, [{ projectId: account.project_id, location: "global", keyId: account.private_key_id }]);
+
+  const response = await api.request("/providers", "POST", { ...providerInput, serviceAccountJson: originalJson });
+  assert.equal(response.status, 201);
+  const saved = ProviderDetailsSchema.parse(await response.json());
+  assert.ok(saved.protocol === "google-vertex");
+  assert.deepEqual(saved, { ...providerInput, id: saved.id, projectId: account.project_id, hasServiceAccountJson: true });
+  assert.equal(discoveries.length, 1, "saving performs only local validation");
+  const [oldRef] = await readdir(secretDirectory);
+  assert.ok(oldRef);
+  const oldCredential = resolve(secretDirectory, oldRef);
+  assert.equal((await readFile(oldCredential, "utf8")) === originalJson, true);
+  if (process.platform !== "win32") assert.equal((await stat(oldCredential)).mode & 0o777, 0o600);
+  const privateFields = /PRIVATE KEY|private_key|fixture-extra-field|serviceAccountJson/;
+  assert.equal(privateFields.test(await readFile(api.metadata.path, "utf8")), false);
+  for (const route of ["/providers", "/model-settings"]) {
+    const publicResponse = await (await api.request(route)).text();
+    assert.equal(privateFields.test(publicResponse), false);
+    assert.equal(publicResponse.includes(oldRef), false);
+  }
+
+  const edited = { ...providerInput, name: "Vertex regional", location: "us-central1" };
+  await api.client.saveProvider(edited, saved.id);
+  assert.deepEqual(await readdir(secretDirectory), [oldRef]);
+  const reloaded = new ModelConfiguration(registry(), api.metadata, api.credentials);
+  await reloaded.initialize();
+  assert.deepEqual(reloaded.list(), [{ ...saved, ...edited }]);
+  assert.deepEqual(await reloaded.testProvider({ ...draft, location: edited.location }, saved.id), models);
+  assert.deepEqual(await api.client.models(saved.id), models);
+  assert.deepEqual(discoveries.at(-1), { projectId: account.project_id, location: edited.location, keyId: account.private_key_id });
+  const parameters = { maxOutputTokens: 128, reasoningEffort: "xhigh" as const };
+  const policyInput = { name: "Vertex strategy", providerId: saved.id, model: models[0]!.id, parameters };
+  await assert.rejects(() => api.client.savePolicy({ ...policyInput, parameters: { thinkingEnabled: true } }), /Vertex AI/);
+  await assert.rejects(() => api.client.savePolicy({ ...policyInput, model: models[1]!.id }), /思考强度可选 low、medium、high/);
+  const policy = await api.client.savePolicy(policyInput);
+  assert.deepEqual(policy.parameters, parameters);
+  await api.client.setUsage("default", { primaryPolicyId: policy.id });
+  const restoredPolicy = new ModelConfiguration(registry(), api.metadata, api.credentials);
+  await restoredPolicy.initialize();
+  assert.deepEqual(restoredPolicy.resolve("chat").policy.parameters, parameters);
+  assert.equal(restoredPolicy.resolve("chat").policy.maxTokensField, undefined);
+
+  const liveConnection = api.registry.get(saved.id);
+  const savedMetadata = await readFile(api.metadata.path, "utf8");
+  const commit = api.metadata.save.bind(api.metadata);
+  api.metadata.save = async () => { throw new Error("fixture metadata write failure"); };
+  try {
+    assert.equal((await api.request(`/providers/${saved.id}`, "PUT", { ...edited, serviceAccountJson: replacementJson })).status, 500);
+  } finally { api.metadata.save = commit; }
+  assert.equal(api.registry.get(saved.id), liveConnection);
+  assert.equal(await readFile(api.metadata.path, "utf8"), savedMetadata);
+  assert.deepEqual(await readdir(secretDirectory), [oldRef]);
+  assert.equal((await readFile(oldCredential, "utf8")) === originalJson, true);
+
+  const replaced = await api.client.saveProvider({ ...edited, serviceAccountJson: replacementJson }, saved.id);
+  assert.deepEqual(replaced, { ...saved, ...edited, projectId: "new-vertex-project" });
+  const [newRef, extra] = await readdir(secretDirectory);
+  assert.ok(newRef && newRef !== oldRef && extra === undefined);
+  assert.equal((await readFile(resolve(secretDirectory, newRef), "utf8")) === replacementJson, true);
+  await api.client.testProvider({ ...draft, location: edited.location }, saved.id);
+  assert.deepEqual(discoveries.at(-1), { projectId: "new-vertex-project", location: edited.location, keyId: "fixture-second-version" });
 });
 
 test("management endpoints authenticate and validate before writing or making upstream requests", async t => {
@@ -238,7 +398,9 @@ test("management endpoints authenticate and validate before writing or making up
 test("failed metadata or credential writes leave the live registry and previous credentials intact", async () => {
   const records: ModelConfigurationStore = { load: async () => emptyModelConfiguration(), save: async () => { throw new Error("disk full"); } };
   const values = new Map<string, string>();
-  const credentials: ProviderCredentials = { read: async name => values.get(name), write: async (name, value) => { values.set(name, value); }, remove: async name => { values.delete(name); } };
+  const read = async (name: string) => values.get(name);
+  const write = async (name: string, value: string) => { values.set(name, value); };
+  const credentials: ProviderCredentials = { read, write, readJson: read, writeJson: write, remove: async name => { values.delete(name); } };
   const registry = new ProviderRegistry();
   const configuration = new ModelConfiguration(registry, records, credentials); await configuration.initialize();
   await assert.rejects(() => configuration.saveProvider({ ...input(), apiKey: "secret" }), /disk full/);

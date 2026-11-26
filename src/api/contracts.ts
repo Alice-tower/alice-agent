@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const API_VERSION = 3;
+export const API_VERSION = 4;
 export const API_VERSION_MISMATCH = "version-mismatch";
 export const CLIENT_HEARTBEAT_INTERVAL_MS = 10_000;
 export const DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS = 30;
@@ -20,14 +20,31 @@ const providerUrl = z.url().refine(value => {
   const url = new URL(value);
   return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash;
 }).transform(value => value.replace(/\/+$/, ""));
-export const ProviderInputSchema = z.strictObject({
+const ChatProviderInputSchema = z.strictObject({
   name: z.string().trim().min(1).max(80), protocol: z.enum(["openai-chat", "deepseek"]), baseUrl: providerUrl,
   // Omitted on edit = retain; empty = remove; a value = replace. Never returned.
   apiKey: z.string().trim().max(8192).refine(value => !/[\r\n\0]/.test(value)).optional(),
   maxTokensField: z.enum(["both", "max_tokens", "max_completion_tokens"]),
 });
-export const ProviderDetailsSchema = ProviderInputSchema.omit({ apiKey: true }).extend({ id: z.uuid(), hasApiKey: z.boolean() });
-export const ProviderTestInputSchema = ProviderInputSchema.omit({ name: true, maxTokensField: true });
+export const DEFAULT_VERTEX_LOCATION = "global";
+export const VertexLocationSchema = z.string().trim().max(63).regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/).default(DEFAULT_VERTEX_LOCATION);
+export const VertexProjectIdSchema = z.string().regex(/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/);
+const VertexProviderInputSchema = z.strictObject({
+  name: ChatProviderInputSchema.shape.name,
+  protocol: z.literal("google-vertex"),
+  location: VertexLocationSchema,
+  // Omit to retain the existing credential. Supplied text is stored as pasted.
+  serviceAccountJson: z.string().max(65_536).optional(),
+});
+export const ChatProviderDetailsSchema = ChatProviderInputSchema.omit({ apiKey: true }).extend({ id: z.uuid(), hasApiKey: z.boolean() });
+export const VertexProviderDetailsSchema = VertexProviderInputSchema.omit({ serviceAccountJson: true }).extend({
+  id: z.uuid(), projectId: VertexProjectIdSchema, hasServiceAccountJson: z.literal(true),
+});
+export const ProviderInputSchema = z.discriminatedUnion("protocol", [ChatProviderInputSchema, VertexProviderInputSchema]);
+export const ProviderDetailsSchema = z.discriminatedUnion("protocol", [ChatProviderDetailsSchema, VertexProviderDetailsSchema]);
+export const ProviderTestInputSchema = z.discriminatedUnion("protocol", [
+  ChatProviderInputSchema.omit({ name: true, maxTokensField: true }), VertexProviderInputSchema.omit({ name: true }),
+]);
 export const ProviderListSchema = z.array(ProviderDetailsSchema);
 export type ProviderInput = z.infer<typeof ProviderInputSchema>;
 export type ProviderTestInput = z.infer<typeof ProviderTestInputSchema>;
@@ -53,6 +70,26 @@ export const DeepSeekModelParametersSchema = ModelParametersSchema.refine(value 
 }).refine(value => value.topP === undefined || value.topP > 0, {
   message: "DeepSeek 的 top_p 必须大于 0。", path: ["topP"],
 });
+const vertexStandardThinkingEfforts = ["low", "medium", "high"] as const;
+const vertexExtendedThinkingEfforts = [...vertexStandardThinkingEfforts, "xhigh"] as const;
+export type VertexThinkingEffort = (typeof vertexExtendedThinkingEfforts)[number];
+
+export function vertexThinkingEfforts(model: string): readonly VertexThinkingEffort[] {
+  return /^gemini-4-(?:hydrogen|neon(?:-cyber-permissive)?)(?:-\d+)?$/.test(model)
+    ? vertexExtendedThinkingEfforts : vertexStandardThinkingEfforts;
+}
+
+const VertexModelParametersSchema = ModelParametersSchema.refine(value =>
+  value.thinkingEnabled === undefined && value.thinkingBudgetTokens === undefined && value.verbosity === undefined, {
+  message: "Vertex AI 支持配置思考强度，请将思考开关、思考预算和回答详略留空。",
+});
+
+export function vertexModelParametersSchema(model: string) {
+  const levels = vertexThinkingEfforts(model);
+  return VertexModelParametersSchema.safeExtend({
+    reasoningEffort: z.enum(levels, { error: `所选 Vertex 模型的思考强度可选 ${levels.join("、")}。` }).optional(),
+  });
+}
 export const ModelPolicySchema = ModelPolicyInputSchema.extend({ id: z.uuid() });
 export const ModelUsageSchema = z.enum(["default", "chat", "title"]);
 export const ModelUsageInputSchema = z.strictObject({ primaryPolicyId: z.uuid().nullable() });
@@ -60,7 +97,7 @@ export const ModelUsageDetailsSchema = ModelUsageInputSchema.extend({ usage: Mod
 export const ModelSettingsSchema = z.object({
   providers: ProviderListSchema, policies: z.array(ModelPolicySchema), usages: z.array(ModelUsageDetailsSchema),
 });
-export const PolicySnapshotSchema = ModelPolicySchema.extend({ providerName: z.string(), maxTokensField: z.enum(["both", "max_tokens", "max_completion_tokens"]) });
+export const PolicySnapshotSchema = ModelPolicySchema.extend({ providerName: z.string(), maxTokensField: ChatProviderInputSchema.shape.maxTokensField.optional() });
 export type ModelParameters = z.infer<typeof ModelParametersSchema>;
 export type ModelPolicyInput = z.infer<typeof ModelPolicyInputSchema>;
 export type ModelPolicy = z.infer<typeof ModelPolicySchema>;

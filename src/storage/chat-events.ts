@@ -38,16 +38,18 @@ const EventSchema = z.object({
 });
 const eventFields = Object.keys(EventSchema.shape)
   .map(name => name === "text" ? "CAST(event.text AS BLOB) AS text" : `event.${name}`).join(", ");
+const OriginSchema = z.object({ providerId: z.string(), model: z.string(), signatureScope: z.string().optional() });
 const PartMetadataSchema = z.object({
   index: z.number().int().nonnegative(),
   signature: z.string().optional(),
-  origin: z.object({ providerId: z.string(), model: z.string() }).optional(),
+  origin: OriginSchema.optional(),
   incomplete: z.literal(true).optional(),
   empty: z.literal(true).optional(),
 });
 const ToolMetadataSchema = z.object({
   providerCallId: z.string(),
-  origin: z.object({ providerId: z.string(), model: z.string() }).optional(),
+  signature: z.string().optional(),
+  origin: OriginSchema.optional(),
   registeredAt: z.number().optional(),
   outcome: z.enum(["completed", "failed", "unknown", "skipped"]).optional(),
   skipped: z.literal(true).optional(),
@@ -149,7 +151,10 @@ function historyFromEvents(rows: EventRow[]): ProviderMessage[] {
       if (!result) throw new Error("Completed chat tool call has no result.");
       const id = part.providerCallId;
       const name = z.string().parse(row.tool_name);
-      turn.message.content.push({ type: "tool-call", id, name, arguments: ArgumentsSchema.parse(JSON.parse(String(row.payload_json))) });
+      turn.message.content.push({
+        type: "tool-call", id, name, arguments: ArgumentsSchema.parse(JSON.parse(String(row.payload_json))),
+        ...(part.signature !== undefined && { signature: part.signature }),
+      });
       turn.results.push({ role: "tool", toolCallId: id, name, content: result.text ?? result.payload_json ?? "", isError: part.outcome === "failed" });
     } else if (!part.empty && !part.incomplete) {
       turn.message.content.push({
@@ -292,7 +297,7 @@ export class SqliteChatEvents {
     for (const [index, part] of content.entries()) {
       if (part.type === "tool-call") {
         insert(Number(run.id), "tool_call", message.turn, now, now, part.name, null,
-          JSON.stringify(part.arguments), JSON.stringify({ providerCallId: part.id, origin }));
+          JSON.stringify(part.arguments), JSON.stringify({ providerCallId: part.id, signature: part.signature, origin }));
       } else {
         insert(Number(run.id), part.type === "text" ? "assistant_text" : "assistant_reasoning", message.turn, now, now, null, part.text, null,
           JSON.stringify({ index, signature: part.signature, origin }));

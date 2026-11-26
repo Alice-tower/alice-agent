@@ -73,10 +73,32 @@
             <div id="provider-list" data-testid="provider-list" class="provider-list"></div>
             <form id="provider-form" data-testid="provider-form" class="settings-card provider-form" hidden>
               <h3 id="provider-form-title">添加供应商</h3>
-              <div class="provider-field-row"><div><label for="provider-name">供应商名称</label><input id="provider-name" data-testid="provider-name" maxlength="80" placeholder="例如：我的模型服务" required autocomplete="off"></div><div><label for="provider-protocol">供应商类型</label><select id="provider-protocol" data-testid="provider-protocol"><option value="openai-chat">OpenAI 兼容 API</option><option value="deepseek">DeepSeek</option></select></div></div>
-              <label for="provider-url">API 地址</label><input id="provider-url" data-testid="provider-url" type="url" placeholder="https://api.example.com/v1" required autocomplete="off" spellcheck="false"><p class="field-hint">填写 API 基础地址，无需添加 /chat/completions。地址由后端访问。</p>
-              <div id="provider-key-status" class="provider-key-status" hidden><div><span class="settings-caption">API 密钥</span><span id="provider-key-state" data-testid="provider-key-state">已配置密钥</span></div><div class="provider-item-actions"><button id="replace-provider-key" data-testid="replace-provider-key" class="settings-secondary" type="button">更换</button><button id="remove-provider-key" data-testid="remove-provider-key" class="settings-secondary" type="button">移除</button><button id="undo-provider-key" data-testid="undo-provider-key" class="settings-secondary" type="button" hidden>取消修改</button></div></div>
-              <div id="provider-key-field"><label id="provider-key-label" for="provider-key">API 密钥</label><input id="provider-key" data-testid="provider-key" type="password" maxlength="8192" placeholder="可选；留空即不使用密钥" autocomplete="off"></div><p id="provider-key-hint" class="field-hint">密钥仅保存在后端，保存后不会回显。</p>
+              <div class="provider-field-row">
+                <div><label for="provider-name">供应商名称</label><input id="provider-name" data-testid="provider-name" maxlength="80" placeholder="例如：我的模型服务" required autocomplete="off"></div>
+                <div>
+                  <label for="provider-protocol">供应商类型</label>
+                  <select id="provider-protocol" data-testid="provider-protocol">
+                    <option value="openai-chat">OpenAI 兼容 API</option>
+                    <option value="deepseek">DeepSeek</option>
+                    <option value="google-vertex">Google Vertex AI (Gemini)</option>
+                  </select>
+                  <p id="provider-protocol-hint" class="field-hint" hidden>此供应商已有策略引用。请新建供应商，再到相关策略中切换。</p>
+                </div>
+              </div>
+              <div id="provider-url-field">
+                <label for="provider-url">API 地址</label><input id="provider-url" data-testid="provider-url" type="url" placeholder="https://api.example.com/v1" required autocomplete="off" spellcheck="false">
+                <p class="field-hint">填写 API 基础地址，无需添加 /chat/completions。地址由后端访问。</p>
+              </div>
+              <div id="provider-location-field" hidden>
+                <label for="provider-location">区域</label><input id="provider-location" data-testid="provider-location" required autocomplete="off" spellcheck="false">
+              </div>
+              <div id="provider-key-status" class="provider-key-status" hidden><div><span id="provider-key-caption" class="settings-caption">API 密钥</span><span id="provider-key-state" data-testid="provider-key-state">已配置密钥</span></div><div class="provider-item-actions"><button id="replace-provider-key" data-testid="replace-provider-key" class="settings-secondary" type="button">更换</button><button id="remove-provider-key" data-testid="remove-provider-key" class="settings-secondary" type="button">移除</button><button id="undo-provider-key" data-testid="undo-provider-key" class="settings-secondary" type="button" hidden>取消修改</button></div></div>
+              <div id="provider-key-field"><label id="provider-key-label" for="provider-key">API 密钥</label><input id="provider-key" data-testid="provider-key" type="password" maxlength="8192" placeholder="可选；留空即不使用密钥" autocomplete="off"></div>
+              <div id="provider-service-account-field" hidden>
+                <label for="provider-service-account-json">服务账号 JSON</label>
+                <textarea id="provider-service-account-json" data-testid="provider-service-account-json" rows="6" required autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="provider-key-hint"></textarea>
+              </div>
+              <p id="provider-key-hint" class="field-hint">密钥仅保存在后端，保存后不会回显。</p>
               <details id="provider-compatibility" class="provider-advanced"><summary>接口兼容设置</summary><label for="provider-token-field">输出长度参数</label><select id="provider-token-field" data-testid="provider-token-field"><option value="both">两个都传（默认）</option><option value="max_completion_tokens">max_completion_tokens</option><option value="max_tokens">max_tokens</option></select><p class="field-hint">设置了输出上限时，默认两个字段发送相同值；若供应商报错，请按接口要求改选单个字段。上限留空时均不发送，连接测试不验证此项。</p></details>
               <div class="provider-test"><div class="provider-test-action"><button id="test-provider" data-testid="test-provider" class="settings-secondary" type="button" aria-describedby="provider-test-scope" aria-busy="false">测试连接</button><p id="provider-test-feedback" data-testid="provider-test-feedback" class="provider-feedback" role="status" aria-live="polite" aria-atomic="true" hidden></p></div><p id="provider-test-scope" class="field-hint">仅验证连接和模型列表，不验证生成及输出长度参数；无需填写供应商名称，不会保存配置。</p></div><div class="provider-form-actions"><div><button id="cancel-provider" class="settings-secondary" type="button">取消</button><button id="save-provider" data-testid="save-provider" class="settings-primary" type="submit">保存供应商</button></div></div>
             </form>
@@ -96,7 +118,10 @@
                   <label for="policy-top-p">采样范围 top_p</label><input id="policy-top-p" data-testid="policy-top-p" type="number" min="0" max="1" step="any" placeholder="服务默认值（0–1）">
                   <p id="policy-sampling-hint" class="field-hint" hidden>DeepSeek 思考模式下 temperature 不生效；top_p 的有效行为取决于模型与思考模式，且必须大于 0。</p>
                   <label for="policy-max-tokens">最大输出 Token</label><input id="policy-max-tokens" data-testid="policy-max-tokens" type="number" min="1" max="2147483647" step="1" placeholder="服务默认值">
-                  <div class="provider-field-row"><div><label for="policy-thinking-enabled">思考开关</label><select id="policy-thinking-enabled" data-testid="policy-thinking-enabled"><option value="">跟随服务</option><option value="true">开启</option><option value="false">关闭</option></select></div><div><label for="policy-reasoning-effort">思考强度</label><select id="policy-reasoning-effort" data-testid="policy-reasoning-effort"><option value="">未指定</option><option value="minimal">最低 minimal</option><option value="low">低 low</option><option value="medium">中 medium</option><option value="high">高 high</option><option value="xhigh">更高 xhigh</option><option value="max">最高 max</option></select></div></div>
+                  <div class="provider-field-row">
+                    <div id="policy-thinking-enabled-field"><label for="policy-thinking-enabled">思考开关</label><select id="policy-thinking-enabled" data-testid="policy-thinking-enabled"><option value="">跟随服务</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+                    <div><label for="policy-reasoning-effort">思考强度</label><select id="policy-reasoning-effort" data-testid="policy-reasoning-effort"><option value="">未指定</option><option value="minimal">最低 minimal</option><option value="low">低 low</option><option value="medium">中 medium</option><option value="high">高 high</option><option value="xhigh">更高 xhigh</option><option value="max">最高 max</option></select></div>
+                  </div>
                   <p id="policy-thinking-hint" class="field-hint">通过 reasoning_effort 控制思考；开启但未指定强度时使用 medium，关闭时发送 none。关闭思考时，请将强度和预算留空。可用档位由模型决定。</p>
                   <div id="policy-thinking-budget-field"><label for="policy-thinking-budget">思考 Token 预算</label><input id="policy-thinking-budget" data-testid="policy-thinking-budget" type="number" min="1" max="2147483647" step="1" placeholder="服务默认值">
                   <p class="field-hint">兼容扩展 thinking_token_budget，需要服务支持；留空不发送。不自动调整预算，具体范围及其与输出上限的关系由服务校验。</p></div>

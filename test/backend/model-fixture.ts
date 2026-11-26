@@ -4,7 +4,9 @@ export async function memoryModelConfiguration(registry = new ProviderRegistry()
   let state = emptyModelConfiguration();
   const store: ModelConfigurationStore = { load: async () => structuredClone(state), save: async next => { state = structuredClone(next); } };
   const keys = new Map<string, string>();
-  const credentials: ProviderCredentials = { read: async name => keys.get(name), write: async (name, value) => { keys.set(name, value); }, remove: async name => { keys.delete(name); } };
+  const read = async (name: string) => keys.get(name);
+  const write = async (name: string, value: string) => { keys.set(name, value); };
+  const credentials: ProviderCredentials = { read, write, readJson: read, writeJson: write, remove: async name => { keys.delete(name); } };
   const models = new ModelConfiguration(registry, store, credentials); await models.initialize();
   return { models, store, credentials, keys };
 }

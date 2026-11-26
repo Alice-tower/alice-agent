@@ -77,10 +77,15 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
       yield { type: "reasoning-delta", index: 0, text: reasoning };
       const content: CompletionResult["message"]["content"] = [{ type: "reasoning", text: reasoning }];
       if (final) {
-        yield { type: "text-delta", index: 1, text: "后端时间已读取，" };
+        const lead = "后端时间已读取，";
+        const split = formattedAnswer.indexOf("重点");
+        const before = formattedAnswer.slice(0, split);
+        const after = formattedAnswer.slice(split);
+        yield { type: "text-delta", index: 1, text: lead };
         if (!answerPaused) { answerPaused = true; answerStarted.resolve(); await answerGate.promise; }
-        yield { type: "text-delta", index: 1, text: formattedAnswer.slice("后端时间已读取，".length) };
-        content.push({ type: "text", text: formattedAnswer });
+        yield { type: "text-delta", index: 1, text: before.slice(lead.length) };
+        yield { type: "text-delta", index: 2, text: after };
+        content.push({ type: "text", text: before }, { type: "text", text: after, signature: "c2lnbmVk" });
       } else {
         if (toolCount === 0) content.push({ type: "text", text: toolPreview });
         content.push({ type: "tool-call", id: `time-${calls}`, name: "get_backend_time", arguments: {} });

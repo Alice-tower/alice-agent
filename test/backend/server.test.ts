@@ -5,7 +5,7 @@ import { request as httpRequest } from "node:http";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { CLIENT_SESSION_HEADER, ClientSessionResultSchema } from "../../src/api/contracts.ts";
+import { API_VERSION, CLIENT_SESSION_HEADER, ClientSessionResultSchema } from "../../src/api/contracts.ts";
 import { ClientSessions } from "../../src/backend/client-sessions.ts";
 import { createBackendServer } from "../../src/backend/server.ts";
 import { RunService } from "../../src/runs/index.ts";
@@ -95,7 +95,7 @@ async function fixture(t: TestContext, runtime: AgentRuntime, storage = openSqli
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing address");
-  const base = `http://127.0.0.1:${address.port}/api/v3`;
+  const base = `http://127.0.0.1:${address.port}/api/v${API_VERSION}`;
   t.after(async () => {
     await Promise.all([service.stop(), persistentChat.stop()]);
     server.closeAllConnections();
@@ -131,7 +131,7 @@ test("API requires bearer authentication, reports version and validates requests
   const api = await fixture(t, controlled.runtime);
   assert.equal((await api.request("/info", undefined, "wrong-token")).status, 401);
   const info = await (await api.request("/info")).json();
-  assert.equal(info.version, 3);
+  assert.equal(info.version, 4);
   assert.deepEqual(info.chatPolicy, { id: api.policy.id, name: "Test policy" });
   assert.equal(info.mainPolicy, null);
   assert.doesNotMatch(JSON.stringify(info), /test-backend-token|baseUrl|apiKey/);
@@ -145,11 +145,11 @@ test("API requires bearer authentication, reports version and validates requests
   assert.equal(controlled.requests.length, 0);
 });
 
-test("an unsupported API version cannot acquire, renew or use a client session", async t => {
+test("API v3 cannot acquire, renew or use a client session on the v4 backend", async t => {
   let now = 0;
   const controlled = controlledRuntime();
   const api = await fixture(t, controlled.runtime, openSqliteStorage(":memory:"), new ClientSessions(() => now));
-  const oldBase = api.base.replace(/\/v3$/, "/v2");
+  const oldBase = new URL("/api/v3", api.base).toString();
   const attemptId = randomUUID();
   const occupied = api.sessions.acquire({ attemptId });
   assert.equal(occupied.status, "occupied");
@@ -480,13 +480,18 @@ test("SQLite restart preserves conversations and marks abandoned runs interrupte
     requestId: randomUUID(), providerId: run.providerId, model: run.model,
     status: "running" as const, turns: 0, content: [], createdAt: Date.now(), updatedAt: Date.now(),
   });
-  const origin = { providerId: run.providerId, model: run.model };
+  const origin = { providerId: run.providerId, model: run.model, signatureScope: "vertex-project" };
+  const toolSignature = "c2F2ZWQtdG9vbC1zaWduYXR1cmU=";
   const assistant: AssistantMessage = { role: "assistant", origin, content: [
     { type: "reasoning", text: "saved thinking", signature: "mock-reasoning-signature" },
-    { type: "tool-call", id: "completed-a", name: "read_clock", arguments: { zone: "UTC" } },
+    { type: "tool-call", id: "completed-a", name: "read_clock", arguments: { zone: "UTC" }, signature: toolSignature },
     { type: "text", text: "saved signed text", signature: "mock-text-signature" },
   ] };
-  const reply: AssistantMessage = { role: "assistant", origin, content: [{ type: "text", text: "saved reply" }] };
+  const emptyTextSignature = "ZW1wdHktdGV4dC1zaWduYXR1cmU=";
+  const reply: AssistantMessage = { role: "assistant", origin, content: [
+    { type: "text", text: "saved reply" },
+    { type: "text", text: "", signature: emptyTextSignature },
+  ] };
   const completed = storage.persistentChat.startRun(newPersistentRun(), "persistent completed input");
   const started = {
     type: "tool" as const, callId: "completed-a", name: "read_clock", status: "running" as const,
@@ -505,7 +510,10 @@ test("SQLite restart preserves conversations and marks abandoned runs interrupte
     type: "finished", turn: 1, callId: started.callId, name: started.name, status: finishedTool.status,
     output: finishedTool.output, finishedAt: finishedTool.finishedAt,
   });
-  const finalContent = [...afterTool, { type: "text" as const, turn: 2, index: 0, text: "saved reply" }];
+  const finalContent = [...afterTool,
+    { type: "text" as const, turn: 2, index: 0, text: "saved reply" },
+    { type: "text" as const, turn: 2, index: 1, text: "" },
+  ];
   storage.persistentChat.updateRun({ ...completed, turns: 2, content: finalContent }, undefined, { type: "assistant-message", turn: 2, message: reply });
   const finishedAt = completed.createdAt + 4;
   storage.persistentChat.finishRun({ ...completed, turns: 2, status: "completed", content: finalContent, finishedAt, updatedAt: finishedAt });
@@ -535,7 +543,10 @@ test("SQLite restart preserves conversations and marks abandoned runs interrupte
   assert.equal(api.service.conversation(conversation.id).messages.length, 2);
   assert.deepEqual(api.store.history(conversation.id), []);
   assert.deepEqual(await api.submit(conversation.id, submitted), recovered);
-  const persistent = PersistentChatDetailSchema.parse(await (await api.request("/persistent-chat")).json());
+  const persistentPayload: unknown = await (await api.request("/persistent-chat")).json();
+  assert.equal(JSON.stringify(persistentPayload).includes(toolSignature), false);
+  assert.equal(JSON.stringify(persistentPayload).includes(emptyTextSignature), false);
+  const persistent = PersistentChatDetailSchema.parse(persistentPayload);
   assert.equal(persistent.entries.length, 2);
   assert.equal(persistent.entries[0]?.run.status, "completed");
   const continuation: ProviderMessage[] = [

@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-已接通 Electron 对话界面、独立后端 API、Pi Agent 运行时、通用 OpenAI 兼容 Provider 和 DeepSeek Provider。支持连接认证、多供应商配置、可复用模型策略、功能首选策略、多轮对话、按条完整发布回复、执行状态展示、只读时间工具、取消与断线重连；会话和执行状态保存在 SQLite。模型供应商通过设置创建，支持通用 OpenAI 兼容 API 和 DeepSeek，不预设或绑定 Ollama。
+已接通 Electron 对话界面、独立后端 API 和 Pi Agent 运行时。模型供应商通过设置创建，支持通用 OpenAI 兼容 API、DeepSeek 和 Google Vertex AI 上的 Gemini。支持连接认证、多供应商配置、可复用模型策略、功能首选策略、多轮对话、按条完整发布回复、执行状态展示、只读时间工具、取消与断线重连；会话和执行状态保存在 SQLite。
 
 后端重启后保留历史，将未完成任务标为中断；当前不自动恢复执行。长期记忆、其他聊天平台、文件与 Shell 工具、桌面安装包和自动更新尚未实现。
 
@@ -38,15 +38,17 @@ npm run start:backend
 npm run start:desktop
 ```
 
+后端通过代理访问 Google Cloud 时，使用 `npm run start:backend:proxy`。代理环境变量和 Node.js 版本要求见 [Vertex 接入说明](docs/modules/provider/vertex.md#代理)。
+
 桌面端首次启动显示独立的后端设置对话框，填写 `http://127.0.0.1:4317` 并从本机 `secrets/access-token` 复制访问令牌，验证连接成功后进入对话主界面。主界面左下角“设置”打开分类面板，可配置后端连接和模型服务，见 [桌面客户端文档](docs/modules/desktop.md#设置面板)。客户端只保存后端连接设置，令牌经系统加密保存；下次启动自动连接，失败时返回设置对话框。会话、消息、模型配置及其他业务数据全部保存在后端。可复制 `.env.example` 为 `.env` 调整后端配置。配置项查阅 `.env.example`；模块职责和关系见 [后端文档](docs/modules/backend.md)。
 
 新后端的模型配置为空。在“设置 → 模型服务”依次完成：
 
-1. **供应商**：选择“OpenAI 兼容 API”或“DeepSeek”，保存名称、API 基础地址和密钥，可测试连接。DeepSeek 自动填入官方地址且必须填写密钥，通用接口的密钥可选。已有密钥可更换，通用接口还可移除密钥；通用接口的输出长度参数默认“两个都传”，也可指定单个字段；DeepSeek 固定使用 `max_tokens`。已有供应商保留原选择。
+1. 在 **供应商** 页选择连接类型并填写名称。OpenAI 兼容 API 使用基础地址和可选密钥，输出长度参数默认“两个都传”。DeepSeek 预填官方地址，需要密钥并使用 `max_tokens`。Google Vertex AI (Gemini) 使用整份服务账号 JSON 和区域，默认 `global`。保存与测试连接分别操作。详见 [Vertex 接入](docs/modules/provider/vertex.md)。
 2. **模型策略**：选择已保存的供应商，再从自动获取的模型列表选择具体模型，表单随选择逐步展开；按供应商类型配置可用的生成参数，最后命名并保存策略；参数留空或未指定时不发送，跟随服务默认值。思考参数的接口约定及支持限制见 [Provider 文档](docs/modules/provider.md)，DeepSeek 设置见 [接入说明](docs/modules/provider/deepseek.md)。
 3. **功能使用**：设置主策略，作为所有未单独配置功能的默认策略。普通会话和标题生成默认继承主策略，也可单独选择；清除单独选择即恢复继承。标题生成功能尚未接入；备用策略仅显示“后续开发”，不会自动切换。
 
-保存供应商或策略不会自动启用。主界面不再提供模型选择和参数控件；对话由后端按功能配置解析策略。配置变更用于后续任务，任务详情保留本次策略、模型与参数。供应商需提供模型列表接口；API 地址始终由后端访问。使用 Ollama 时可填写 `http://127.0.0.1:11434/v1`，并按该接口选择输出长度字段。
+保存供应商或策略不会自动启用。主界面不再提供模型选择和参数控件；对话由后端按功能配置解析策略。配置变更用于后续任务，任务详情保留本次策略、模型与参数。模型列表和推理由后端向对应服务请求。使用 Ollama 时可填写 `http://127.0.0.1:11434/v1`，并按该接口选择输出长度字段。
 
 模型配置只使用新的三层结构，不读取旧供应商文件或模型环境变量；旧配置需重新创建。
 
@@ -87,7 +89,7 @@ ALICE_TEST_OLLAMA=1 node --test test/e2e/desktop-ollama.test.ts
 
 ## 本地数据
 
-应用运行数据统一放在 `data/`，应用运行日志放在 `logs/`，凭据统一存放在 `secrets/`；这些目录均不进入 Git。后端访问令牌使用 `secrets/access-token`，可由 `ALICE_ACCESS_TOKEN` 覆盖。开发者选项保存在 `data/developer-settings.json`；三层模型配置保存在 `data/model-settings.json`，API 密钥分别保存在 `secrets/provider-*`，每个凭据文件只存一项值。`.env` 保存地址、端口和目录等启动配置；示例文件不含真实凭据。凭据访问逻辑见 `src/secrets/`。
+应用运行数据统一放在 `data/`，应用运行日志放在 `logs/`，凭据统一存放在 `secrets/`；这些目录均不进入 Git。后端访问令牌使用 `secrets/access-token`，可由 `ALICE_ACCESS_TOKEN` 覆盖。开发者选项保存在 `data/developer-settings.json`；三层模型配置保存在 `data/model-settings.json`，供应商的 API 密钥或服务账号 JSON 分别存于 `secrets/provider-*`。`.env` 保存地址、端口和目录等启动配置；示例文件不含真实凭据。凭据访问逻辑见 `src/secrets/`。
 
 普通会话与常驻对话各用一张流水表和一张状态表，共用 `data/alice.sqlite`。当前数据库格式为版本 5。数据库格式不受支持时会拒绝启动。经授权重置时，先停止后端，再清理该数据库及其 `-wal`、`-shm` 文件，由后端重新建表。重置会清空两类对话的历史和执行状态，模型配置、开发者选项与凭据单独保存。
 

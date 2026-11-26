@@ -1,6 +1,7 @@
-import { DeepSeekModelParametersSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, type ModelSettings as ModelSettingsData, type ModelPolicy, type ModelPolicyInput, type ModelUsage, type ProviderDetails, type ProviderInput, type ProviderTestInput } from "../api/contracts.ts";
+import { DeepSeekModelParametersSchema, ModelPolicyInputSchema, ModelUsageSchema, vertexModelParametersSchema, vertexThinkingEfforts, type ModelSettings as ModelSettingsData, type ModelPolicy, type ModelPolicyInput, type ModelUsage, type ProviderDetails } from "../api/contracts.ts";
 import type { BridgeResult, DesktopBridge } from "./bridge.ts";
 import { modelParameterSummary } from "./model-parameters.ts";
+import { ProviderForm, VERTEX_PROVIDER_LABEL } from "./provider-form.ts";
 
 const usageNames: Record<ModelUsage, string> = { default: "主策略", chat: "普通会话", title: "标题生成" };
 
@@ -19,15 +20,7 @@ async function unwrap<T>(result: Promise<BridgeResult<T>>): Promise<T> {
 export class ModelSettings {
   readonly #ui = {
     root: element<HTMLElement>("settings-models"), list: element<HTMLElement>("provider-list"),
-    form: element<HTMLFormElement>("provider-form"), title: element<HTMLElement>("provider-form-title"),
-    add: element<HTMLButtonElement>("add-provider"), cancel: element<HTMLButtonElement>("cancel-provider"),
-    name: element<HTMLInputElement>("provider-name"), url: element<HTMLInputElement>("provider-url"),
-    protocol: element<HTMLSelectElement>("provider-protocol"), compatibility: element<HTMLElement>("provider-compatibility"),
-    key: element<HTMLInputElement>("provider-key"), keyField: element<HTMLElement>("provider-key-field"),
-    keyStatus: element<HTMLElement>("provider-key-status"), keyState: element<HTMLElement>("provider-key-state"),
-    keyLabel: element<HTMLElement>("provider-key-label"), replaceKey: element<HTMLButtonElement>("replace-provider-key"),
-    removeKey: element<HTMLButtonElement>("remove-provider-key"), undoKey: element<HTMLButtonElement>("undo-provider-key"),
-    keyHint: element<HTMLElement>("provider-key-hint"), tokenField: element<HTMLSelectElement>("provider-token-field"),
+    add: element<HTMLButtonElement>("add-provider"),
     tabs: element<HTMLElement>("model-tabs"), usages: element<HTMLElement>("model-usages"),
     policyList: element<HTMLElement>("policy-list"), policyForm: element<HTMLFormElement>("policy-form"),
     policyTitle: element<HTMLElement>("policy-form-title"), policyName: element<HTMLInputElement>("policy-name"),
@@ -37,66 +30,50 @@ export class ModelSettings {
     topP: element<HTMLInputElement>("policy-top-p"), maxTokens: element<HTMLInputElement>("policy-max-tokens"),
     thinkingEnabled: element<HTMLSelectElement>("policy-thinking-enabled"), reasoningEffort: element<HTMLSelectElement>("policy-reasoning-effort"),
     thinkingBudget: element<HTMLInputElement>("policy-thinking-budget"), verbosity: element<HTMLSelectElement>("policy-verbosity"),
-    budgetField: element<HTMLElement>("policy-thinking-budget-field"), verbosityField: element<HTMLElement>("policy-verbosity-field"),
+    thinkingEnabledField: element<HTMLElement>("policy-thinking-enabled-field"), budgetField: element<HTMLElement>("policy-thinking-budget-field"),
+    verbosityField: element<HTMLElement>("policy-verbosity-field"),
     parametersHint: element<HTMLElement>("policy-parameters-hint"), thinkingHint: element<HTMLElement>("policy-thinking-hint"),
     samplingHint: element<HTMLElement>("policy-sampling-hint"),
     addPolicy: element<HTMLButtonElement>("add-policy"), cancelPolicy: element<HTMLButtonElement>("cancel-policy"),
     savePolicy: element<HTMLButtonElement>("save-policy"), refreshModels: element<HTMLButtonElement>("refresh-policy-models"),
-    save: element<HTMLButtonElement>("save-provider"), test: element<HTMLButtonElement>("test-provider"),
-    testFeedback: element<HTMLElement>("provider-test-feedback"),
     feedback: element<HTMLElement>("model-feedback"),
     deleteConfirmation: element<HTMLElement>("model-delete-confirmation"),
     deleteTitle: element<HTMLElement>("model-delete-title"),
     confirmDelete: element<HTMLButtonElement>("confirm-model-delete"), cancelDelete: element<HTMLButtonElement>("cancel-model-delete"),
   };
+  readonly #providerForm = new ProviderForm();
   readonly #bridge: DesktopBridge;
   readonly #onChanged: () => Promise<void>;
   readonly #onBusyChanged: () => void;
   #state: ModelSettingsData = { providers: [], policies: [], usages: [] };
   readonly #usageDrafts = new Map<ModelUsage, string | null>();
   #policyEditing: ModelPolicy | undefined;
-  #editing: ProviderDetails | undefined;
   #deleting: { type: "provider" | "policy"; id: string } | undefined;
   #generation = 0;
-  #keyMode: "keep" | "replace" | "remove" = "replace";
   #testing = false;
   busy = false;
   constructor(bridge: DesktopBridge, onChanged: () => Promise<void>, onBusyChanged: () => void) {
     this.#bridge = bridge; this.#onChanged = onChanged; this.#onBusyChanged = onBusyChanged;
     const ui = this.#ui;
+    const providerForm = this.#providerForm;
     ui.add.addEventListener("click", () => this.#edit());
-    ui.cancel.addEventListener("click", () => this.discardDraft());
+    providerForm.cancel.addEventListener("click", () => this.discardDraft());
     ui.cancelDelete.addEventListener("click", () => { ui.deleteConfirmation.hidden = true; this.#deleting = undefined; });
-    ui.replaceKey.addEventListener("click", () => { this.#changeKey("replace"); ui.key.focus(); });
-    ui.removeKey.addEventListener("click", () => this.#changeKey("remove"));
-    ui.undoKey.addEventListener("click", () => this.#changeKey("keep"));
-    ui.url.addEventListener("input", () => this.#keyHint());
-    ui.protocol.addEventListener("change", () => {
-      const deepSeek = ui.protocol.value === "deepseek";
-      if (!ui.url.value || ui.url.value === "https://api.deepseek.com") ui.url.value = deepSeek ? "https://api.deepseek.com" : "";
-      if (!ui.name.value && deepSeek) ui.name.value = "DeepSeek";
-      ui.tokenField.value = deepSeek ? "max_tokens" : "both";
-      // Changing provider type never silently reuses an existing credential.
-      if (this.#editing?.hasApiKey && this.#keyMode === "keep") this.#keyMode = "replace";
-      this.#renderProviderProtocol();
-    });
-    ui.form.addEventListener("input", () => this.#testFeedback());
-    ui.form.addEventListener("change", () => this.#testFeedback());
-    ui.form.addEventListener("submit", event => {
+    providerForm.form.addEventListener("submit", event => {
       event.preventDefault();
       void this.#perform(async current => {
-        const provider = await unwrap(bridge.saveProvider(this.#input(), this.#editing?.id));
+        const provider = await unwrap(bridge.saveProvider(providerForm.input(), providerForm.editingId));
         if (!current()) return;
         this.#state.providers = [...this.#state.providers.filter(item => item.id !== provider.id), provider];
         this.discardDraft();
         await this.#afterCommit(current, "供应商已保存。");
       });
     });
-    ui.test.addEventListener("click", () => {
+    providerForm.test.addEventListener("click", () => {
       void this.#perform(async current => {
-        const models = await unwrap(bridge.testProvider(this.#testInput(), this.#editing?.id));
+        const models = await unwrap(bridge.testProvider(providerForm.testInput(), providerForm.editingId));
         if (!current()) return;
-        this.#testFeedback(models.length ? `连接成功，获取到 ${models.length} 个模型。本次测试未保存配置。`
+        providerForm.testFeedback(models.length ? `连接成功，获取到 ${models.length} 个模型。本次测试未保存配置。`
           : "连接成功，但未返回可用模型，请在供应商服务中检查模型是否可用。本次测试未保存配置。");
       }, true);
     });
@@ -172,11 +149,10 @@ export class ModelSettings {
   }
   discardDraft(): void {
     this.#usageDrafts.clear();
-    this.#editing = undefined; this.#policyEditing = undefined; this.#deleting = undefined;
-    this.#keyMode = "replace";
-    this.#testFeedback();
-    this.#ui.form.reset(); this.#ui.policyForm.reset(); this.#ui.key.value = "";
-    this.#ui.form.hidden = true; this.#ui.policyForm.hidden = true; this.#ui.deleteConfirmation.hidden = true;
+    this.#policyEditing = undefined; this.#deleting = undefined;
+    this.#providerForm.discard();
+    this.#ui.policyForm.reset();
+    this.#ui.policyForm.hidden = true; this.#ui.deleteConfirmation.hidden = true;
     this.#renderUsages();
   }
   #feedback(message = "", error = false) {
@@ -184,73 +160,12 @@ export class ModelSettings {
     this.#ui.feedback.dataset.error = String(error);
     if (message && error) this.#ui.feedback.scrollIntoView({ block: "nearest" });
   }
-  #testFeedback(message = "", error = false) {
-    const feedback = this.#ui.testFeedback;
-    feedback.textContent = message; feedback.hidden = !message;
-    feedback.dataset.error = String(error);
-    if (message) feedback.scrollIntoView({ block: "nearest" });
-  }
-  #keyHint() {
-    const changed = this.#keyMode === "keep" && this.#editing?.hasApiKey && (this.#ui.url.value.trim().replace(/\/+$/, "") !== this.#editing.baseUrl || this.#ui.protocol.value !== this.#editing.protocol);
-    this.#ui.keyHint.textContent = changed ? "API 地址或供应商类型已更改，请更换或移除已保存的密钥。"
-      : this.#keyMode === "remove" ? "保存供应商后移除密钥，当前配置暂不改变。"
-      : this.#keyMode === "keep" ? "密钥已安全保存，不会回显。更换或移除后点击保存才生效。"
-      : this.#ui.protocol.value === "deepseek" ? "DeepSeek 需要 API 密钥；密钥仅保存在后端，保存后不会回显。" : "密钥仅保存在后端，保存后不会回显。";
-  }
-  #changeKey(mode: "keep" | "replace" | "remove") {
-    if (this.busy) return;
-    this.#keyMode = mode; this.#ui.key.value = "";
-    this.#testFeedback();
-    this.#renderKey(); this.#controls();
-  }
-  #renderKey() {
-    const ui = this.#ui;
-    const saved = !!this.#editing?.hasApiKey;
-    const deepSeek = ui.protocol.value === "deepseek";
-    ui.keyStatus.hidden = !saved;
-    ui.keyField.hidden = saved && this.#keyMode !== "replace";
-    ui.keyState.textContent = this.#keyMode === "remove" ? "保存后移除密钥" : this.#keyMode === "replace" ? "更换密钥" : "已配置密钥";
-    ui.replaceKey.hidden = this.#keyMode !== "keep";
-    ui.removeKey.hidden = this.#keyMode !== "keep" || deepSeek;
-    ui.undoKey.hidden = this.#keyMode === "keep";
-    ui.keyLabel.textContent = saved ? "新的 API 密钥" : "API 密钥";
-    ui.key.required = (saved || deepSeek) && this.#keyMode === "replace";
-    ui.key.placeholder = saved ? "输入新的 API 密钥" : deepSeek ? "填写 DeepSeek API 密钥" : "可选；留空即不使用密钥";
-    this.#keyHint();
-  }
-  #renderProviderProtocol() {
-    const ui = this.#ui;
-    ui.compatibility.hidden = ui.protocol.value === "deepseek";
-    ui.url.placeholder = ui.protocol.value === "deepseek" ? "https://api.deepseek.com" : "https://api.example.com/v1";
-    this.#renderKey(); this.#controls();
-  }
-  #input(): ProviderInput {
-    const input = ProviderInputSchema.safeParse({ ...this.#testInput(), name: this.#ui.name.value, maxTokensField: this.#ui.tokenField.value });
-    if (!input.success) throw new Error("请填写供应商名称（最多 80 个字符），并检查输出长度参数。");
-    return input.data;
-  }
-  #testInput(): ProviderTestInput {
-    const ui = this.#ui;
-    const input = ProviderTestInputSchema.safeParse({
-      protocol: ui.protocol.value, baseUrl: ui.url.value.trim(),
-      ...(this.#keyMode === "remove" ? { apiKey: "" } : this.#keyMode === "replace" ? { apiKey: ui.key.value } : {}),
-    });
-    if (!input.success) throw new Error("请检查 API 地址和密钥。地址仅支持 HTTP 或 HTTPS，不可包含凭据、查询参数或片段。");
-    if (input.data.protocol === "deepseek" && this.#keyMode !== "keep" && !input.data.apiKey) throw new Error("DeepSeek 需要 API 密钥，请填写后重试。");
-    if (this.#editing?.hasApiKey && this.#keyMode === "replace" && !ui.key.value.trim()) throw new Error("请填写新的 API 密钥，或取消更换。");
-    return input.data;
-  }
   #edit(provider?: ProviderDetails) {
     if (this.busy) return;
-    this.discardDraft(); this.#feedback(); this.#editing = provider;
-    const ui = this.#ui;
-    ui.title.textContent = provider ? "编辑供应商" : "添加供应商";
-    ui.name.value = provider?.name ?? ""; ui.url.value = provider?.baseUrl ?? "";
-    ui.protocol.value = provider?.protocol ?? "openai-chat";
-    this.#keyMode = provider?.hasApiKey ? "keep" : "replace";
-    ui.tokenField.value = provider?.maxTokensField ?? "both";
-    this.#renderProviderProtocol();
-    ui.form.hidden = false; this.#controls(); ui.name.focus();
+    this.discardDraft(); this.#feedback();
+    const protocolLocked = this.#state.policies.some(policy => policy.providerId === provider?.id);
+    this.#providerForm.edit(provider, protocolLocked);
+    this.#controls();
   }
   #render() {
     const ui = this.#ui;
@@ -264,8 +179,12 @@ export class ModelSettings {
       const card = document.createElement("article"); card.className = "provider-item";
       const content = document.createElement("div");
       const heading = document.createElement("h3"); heading.textContent = provider.name;
-      const address = document.createElement("p"); address.textContent = provider.baseUrl;
-      const meta = document.createElement("small"); meta.textContent = `${provider.protocol === "deepseek" ? "DeepSeek" : "OpenAI 兼容 API"} · ${provider.hasApiKey ? "已设置密钥" : "无需密钥"} · ${this.#state.policies.filter(policy => policy.providerId === provider.id).length} 个策略引用`;
+      const address = document.createElement("p");
+      address.textContent = provider.protocol === "google-vertex" ? `${provider.projectId} · ${provider.location}` : provider.baseUrl;
+      const credential = provider.protocol === "google-vertex" ? `${VERTEX_PROVIDER_LABEL} · 已配置凭据`
+        : `${provider.protocol === "deepseek" ? "DeepSeek" : "OpenAI 兼容 API"} · ${provider.hasApiKey ? "已设置密钥" : "无需密钥"}`;
+      const meta = document.createElement("small");
+      meta.textContent = `${credential} · ${this.#state.policies.filter(policy => policy.providerId === provider.id).length} 个策略引用`;
       content.append(heading, address, meta);
       const actions = document.createElement("div"); actions.className = "provider-item-actions";
       const edit = document.createElement("button"); edit.type = "button"; edit.className = "settings-secondary"; edit.textContent = "编辑"; edit.setAttribute("aria-label", `编辑 ${provider.name}`);
@@ -291,19 +210,24 @@ export class ModelSettings {
   }
   #policyInput(): ModelPolicyInput {
     const ui = this.#ui;
+    const protocol = this.#state.providers.find(provider => provider.id === ui.policyProvider.value)?.protocol;
     const parsed = ModelPolicyInputSchema.safeParse({ name: ui.policyName.value, providerId: ui.policyProvider.value, model: ui.policyModel.value, parameters: {
       ...(ui.temperature.value === "" ? {} : { temperature: Number(ui.temperature.value) }),
       ...(ui.topP.value === "" ? {} : { topP: Number(ui.topP.value) }),
       ...(ui.maxTokens.value === "" ? {} : { maxOutputTokens: Number(ui.maxTokens.value) }),
-      ...(ui.thinkingEnabled.value === "" ? {} : { thinkingEnabled: ui.thinkingEnabled.value === "true" }),
       ...(ui.reasoningEffort.value === "" ? {} : { reasoningEffort: ui.reasoningEffort.value }),
-      ...(ui.thinkingBudget.value === "" ? {} : { thinkingBudgetTokens: Number(ui.thinkingBudget.value) }),
-      ...(ui.verbosity.value === "" ? {} : { verbosity: ui.verbosity.value }),
+      ...(protocol === "google-vertex" ? {} : {
+        ...(ui.thinkingEnabled.value === "" ? {} : { thinkingEnabled: ui.thinkingEnabled.value === "true" }),
+        ...(ui.thinkingBudget.value === "" ? {} : { thinkingBudgetTokens: Number(ui.thinkingBudget.value) }),
+        ...(ui.verbosity.value === "" ? {} : { verbosity: ui.verbosity.value }),
+      }),
     } });
     if (!parsed.success) throw new Error(parsed.error.issues.find(issue => issue.code === "custom")?.message ?? "请填写策略名称，选择供应商和模型，并检查参数范围。");
-    if (this.#state.providers.find(provider => provider.id === parsed.data.providerId)?.protocol === "deepseek") {
-      const parameters = DeepSeekModelParametersSchema.safeParse(parsed.data.parameters);
-      if (!parameters.success) throw new Error(parameters.error.issues[0]?.message ?? "无效的 DeepSeek 参数。");
+    const protocolParameters = protocol === "deepseek" ? DeepSeekModelParametersSchema
+      : protocol === "google-vertex" ? vertexModelParametersSchema(parsed.data.model) : undefined;
+    if (protocolParameters) {
+      const parameters = protocolParameters.safeParse(parsed.data.parameters);
+      if (!parameters.success) throw new Error(parameters.error.issues[0]?.message ?? "请检查模型参数。");
     }
     return parsed.data;
   }
@@ -443,27 +367,33 @@ export class ModelSettings {
   #controls() {
     for (const control of this.#ui.root.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLTextAreaElement | HTMLSelectElement>("input,button,textarea,select")) control.disabled = this.busy;
     const hasModel = !!this.#ui.policyProvider.value && !!this.#ui.policyModel.value;
-    const deepSeek = this.#state.providers.find(provider => provider.id === this.#ui.policyProvider.value)?.protocol === "deepseek";
+    const protocol = this.#state.providers.find(provider => provider.id === this.#ui.policyProvider.value)?.protocol;
+    const deepSeek = protocol === "deepseek";
+    const vertex = protocol === "google-vertex";
     this.#ui.policyModelSection.hidden = !this.#ui.policyProvider.value;
     this.#ui.policyConfiguration.hidden = !hasModel;
     for (const control of this.#ui.policyConfiguration.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input,select")) control.disabled = this.busy || !hasModel;
-    this.#ui.budgetField.hidden = this.#ui.verbosityField.hidden = deepSeek;
-    this.#ui.thinkingBudget.disabled = this.#ui.verbosity.disabled = this.busy || !hasModel || deepSeek;
+    this.#ui.thinkingEnabledField.hidden = this.#ui.thinkingHint.hidden = vertex;
+    this.#ui.thinkingEnabled.disabled = this.busy || !hasModel || vertex;
+    this.#ui.budgetField.hidden = this.#ui.verbosityField.hidden = deepSeek || vertex;
+    this.#ui.thinkingBudget.disabled = this.#ui.verbosity.disabled = this.busy || !hasModel || deepSeek || vertex;
+    const efforts = deepSeek ? ["low", "high", "max"]
+      : vertex ? vertexThinkingEfforts(this.#ui.policyModel.value) : undefined;
     for (const option of this.#ui.reasoningEffort.options) {
-      option.hidden = option.disabled = deepSeek && !!option.value && !["low", "high", "max"].includes(option.value);
+      if (!option.value) option.textContent = vertex ? "跟随模型" : "未指定";
+      option.hidden = option.disabled = !!option.value && efforts?.every(effort => effort !== option.value) === true;
     }
+    if (vertex && hasModel && this.#ui.reasoningEffort.selectedOptions[0]?.disabled) this.#ui.reasoningEffort.value = "";
     this.#ui.parametersHint.textContent = deepSeek ? "DeepSeek 参数；留空跟随服务默认值，填写后才发送。"
+      : vertex ? "生成参数留空时使用 Gemini 默认值。"
       : "当前 OpenAI 兼容接口的模型均显示以下参数；留空使用服务默认值，填写后才发送。";
     this.#ui.thinkingHint.textContent = deepSeek ? "通过 thinking.type 开关思考；开启但未指定强度时跟随服务默认值。关闭思考时请将强度留空。"
       : "通过 reasoning_effort 控制思考；开启但未指定强度时使用 medium，关闭时发送 none。关闭思考时，请将强度和预算留空。可用档位由模型决定。";
     this.#ui.samplingHint.hidden = !deepSeek;
     this.#ui.savePolicy.hidden = !hasModel;
     this.#ui.savePolicy.disabled = this.busy || !hasModel;
-    this.#ui.key.disabled = this.busy || this.#keyMode === "remove" || this.#keyMode === "keep";
-    this.#ui.save.textContent = this.busy && !this.#testing ? "处理中…" : "保存供应商";
+    this.#providerForm.controls(this.busy, this.#testing);
     this.#ui.savePolicy.textContent = this.busy && !this.#testing ? "处理中…" : "保存策略";
-    this.#ui.test.textContent = this.#testing ? "测试中…" : "测试连接";
-    this.#ui.test.setAttribute("aria-busy", String(this.#testing));
     this.#ui.refreshModels.disabled = this.busy || !this.#ui.policyProvider.value;
     this.#ui.policyModel.disabled = this.busy || this.#ui.policyModel.options.length <= 1;
     this.#ui.addPolicy.disabled = this.busy || !this.#state.providers.length;
@@ -475,12 +405,12 @@ export class ModelSettings {
     const generation = this.#generation;
     const current = () => generation === this.#generation;
     this.busy = true; this.#testing = testing; this.#feedback(); this.#controls();
-    if (testing) this.#testFeedback("正在获取模型列表，供应商响应最多等待 10 秒。");
+    if (testing) this.#providerForm.testFeedback("正在获取模型列表，供应商响应最多等待 10 秒。");
     try { await action(current); }
     catch (error) {
       if (current()) {
         const message = error instanceof Error ? error.message : "无法完成模型配置操作。";
-        if (testing) this.#testFeedback(`连接测试失败：${message}`, true);
+        if (testing) this.#providerForm.testFeedback(`连接测试失败：${message}`, true);
         else this.#feedback(message, true);
       }
     }
