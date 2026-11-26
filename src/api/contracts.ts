@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const API_VERSION = 4;
+export const API_VERSION = 5;
 export const API_VERSION_MISMATCH = "version-mismatch";
 export const CLIENT_HEARTBEAT_INTERVAL_MS = 10_000;
 export const DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS = 30;
@@ -50,8 +50,6 @@ export type ProviderInput = z.infer<typeof ProviderInputSchema>;
 export type ProviderTestInput = z.infer<typeof ProviderTestInputSchema>;
 export type ProviderDetails = z.infer<typeof ProviderDetailsSchema>;
 export const ModelParametersSchema = z.strictObject({
-  temperature: z.number().min(0).max(2).optional(),
-  topP: z.number().min(0).max(1).optional(),
   maxOutputTokens: z.number().int().min(1).max(2_147_483_647).optional(),
   thinkingEnabled: z.boolean().optional(),
   reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
@@ -67,8 +65,6 @@ export const DeepSeekModelParametersSchema = ModelParametersSchema.refine(value 
   message: "DeepSeek 不支持配置思考 Token 预算和回答详略，请将它们留空。",
 }).refine(value => value.reasoningEffort === undefined || ["low", "high", "max"].includes(value.reasoningEffort), {
   message: "DeepSeek 思考强度请选择 low、high 或 max。", path: ["reasoningEffort"],
-}).refine(value => value.topP === undefined || value.topP > 0, {
-  message: "DeepSeek 的 top_p 必须大于 0。", path: ["topP"],
 });
 const vertexStandardThinkingEfforts = ["low", "medium", "high"] as const;
 const vertexExtendedThinkingEfforts = [...vertexStandardThinkingEfforts, "xhigh"] as const;

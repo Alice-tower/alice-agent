@@ -42,8 +42,6 @@ const requestSchema = z.strictObject({
   tools: z.array(tool).optional(),
   toolChoice: z.union([z.enum(["auto", "none", "required"]), z.strictObject({ name: toolName })]).optional(),
   maxOutputTokens: z.number().int().positive().optional(),
-  temperature: z.number().min(0).max(2).optional(),
-  topP: z.number().min(0).max(1).optional(),
   thinkingEnabled: z.boolean().optional(),
   reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
   thinkingBudgetTokens: z.number().int().min(1).max(2_147_483_647).optional(),

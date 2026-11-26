@@ -53,7 +53,7 @@ test("DeepSeek rejects unsupported parameters before any upstream call", async t
   const provider = new ProviderRegistry().add({ id: "deepseek-service", protocol: "deepseek", baseUrl: server.baseUrl, apiKey: "deepseek-test-key" });
   for (const parameters of [
     { verbosity: "low" as const }, { thinkingBudgetTokens: 1024 }, { reasoningEffort: "medium" as const },
-    { reasoningEffort: "minimal" as const }, { reasoningEffort: "xhigh" as const }, { topP: 0 },
+    { reasoningEffort: "minimal" as const }, { reasoningEffort: "xhigh" as const },
   ]) {
     await assert.rejects(() => provider.complete({ ...request, ...parameters }), error => error instanceof ProviderError && error.code === "invalid-request");
   }

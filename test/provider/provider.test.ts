@@ -26,7 +26,7 @@ test("streams text and reasoning with fragmented UTF-8, reports actual usage and
   ]));
   const provider = new ProviderRegistry().add({ id: "local", protocol: "openai-chat", baseUrl: server.baseUrl });
   const events: ProviderEvent[] = [];
-  for await (const event of provider.stream({ ...request, maxOutputTokens: 80, temperature: 0.2 })) events.push(event);
+  for await (const event of provider.stream({ ...request, maxOutputTokens: 80 })) events.push(event);
   assert.equal(events[0]?.type, "start");
   assert.equal(events.filter(event => event.type === "text-delta").map(event => event.text).join(""), "你好！");
   assert.equal(events.filter(event => event.type === "reasoning-delta").map(event => event.text).join(""), "想一下");
@@ -37,7 +37,6 @@ test("streams text and reasoning with fragmented UTF-8, reports actual usage and
   assert.equal(last.result.finishReason, "stop");
   assert.equal(server.requests[0]?.body.max_tokens, 80);
   assert.equal(server.requests[0]?.body.max_completion_tokens, 80);
-  assert.equal(server.requests[0]?.body.temperature, 0.2);
   assert.equal(server.requests[0]?.headers.authorization, undefined);
   assert.deepEqual(server.requests[0]?.body.stream_options, { include_usage: true });
 });
@@ -57,18 +56,13 @@ for (const field of ["both", "max_tokens", "max_completion_tokens"] as const) {
   test(`output limit mode ${field} sends only the selected fields and omits limits when unset`, async t => {
     const server = await fixture(t, (_, response) => sse(response, [chunk({ content: "OK" }, "stop")]));
     const provider = new ProviderRegistry().add({ id: "local", protocol: "openai-chat", baseUrl: server.baseUrl, settings: { maxTokensField: field } });
-    await provider.complete({ ...request, maxOutputTokens: 23, topP: 0.7 });
+    await provider.complete({ ...request, maxOutputTokens: 23 });
     const body = server.requests[0]?.body;
     assert.equal(body?.max_tokens, field === "max_completion_tokens" ? undefined : 23);
     assert.equal(body?.max_completion_tokens, field === "max_tokens" ? undefined : 23);
-    assert.equal(body?.top_p, 0.7);
     await provider.complete(request);
-    await provider.complete({ ...request, topP: 0.8 });
-    for (const call of server.requests.slice(1)) {
-      assert.equal(call.body.max_tokens, undefined);
-      assert.equal(call.body.max_completion_tokens, undefined);
-    }
-    assert.equal(server.requests[2]?.body.top_p, 0.8);
+    assert.equal(server.requests[1]?.body.max_tokens, undefined);
+    assert.equal(server.requests[1]?.body.max_completion_tokens, undefined);
   });
 }
 
@@ -263,7 +257,7 @@ test("checks invalid input and tool history before making network requests", asy
     { ...request, thinkingEnabled: false, reasoningEffort: "high" as const },
     { ...request, thinkingEnabled: false, thinkingBudgetTokens: 100 },
     { ...request, thinkingBudgetTokens: 0 }, { ...request, thinkingBudgetTokens: 1.5 },
-    { ...request, model: "" }, { ...request, temperature: NaN }, { ...request, maxOutputTokens: 0 },
+    { ...request, model: "" }, { ...request, maxOutputTokens: 0 },
     { ...request, toolChoice: "required" as const },
     { ...request, tools: [tool, tool] },
     { ...request, messages: [{ role: "tool" as const, toolCallId: "unknown", name: tool.name, content: "result" }] },

@@ -54,8 +54,6 @@ export interface CompletionRequest {
   tools?: ToolDefinition[];
   toolChoice?: "auto" | "none" | "required" | { name: string };
   maxOutputTokens?: number;
-  temperature?: number;
-  topP?: number;
   thinkingEnabled?: boolean;
   reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   /** Optional OpenAI-compatible extension; not a standard Chat Completions field. */

@@ -126,7 +126,7 @@ class OpenAIChatProvider implements LlmProvider {
       const streamOptions: OpenAICompletionsOptions = {
         apiKey: this.#config.apiKey ?? "local-no-key",
         signal: life.signal, maxRetries: 0, cacheRetention: "none",
-        maxTokens: request.maxOutputTokens, temperature: request.temperature,
+        maxTokens: request.maxOutputTokens,
         toolChoice: typeof request.toolChoice === "object"
           ? { type: "function", function: { name: request.toolChoice.name } } : request.toolChoice,
         identity: { userAgent: { custom: "alice-agent/0.1" }, attribution: null },
@@ -171,10 +171,9 @@ class OpenAIChatProvider implements LlmProvider {
           const both = this.#settings.maxTokensField === "both" && request.maxOutputTokens !== undefined;
           const effort = deepSeek ? request.reasoningEffort : request.thinkingEnabled === false ? "none" : request.reasoningEffort ?? (request.thinkingEnabled === true ? "medium" : undefined);
           const thinking = deepSeek && request.thinkingEnabled !== undefined ? { type: request.thinkingEnabled ? "enabled" : "disabled" } : undefined;
-          if (request.topP === undefined && !both && effort === undefined && thinking === undefined && request.thinkingBudgetTokens === undefined && request.verbosity === undefined) return;
+          if (!both && effort === undefined && thinking === undefined && request.thinkingBudgetTokens === undefined && request.verbosity === undefined) return;
           if (typeof payload !== "object" || payload === null || Array.isArray(payload)) throw new ProviderError("protocol", this.id, "Invalid completion payload.");
           return { ...payload,
-            ...(request.topP !== undefined ? { top_p: request.topP } : {}),
             ...(both ? { max_tokens: request.maxOutputTokens, max_completion_tokens: request.maxOutputTokens } : {}),
             // Keep explicit settings exact: Pi's thinking presets infer budgets
             // and toggle values, whereas unconfigured product fields must be omitted.

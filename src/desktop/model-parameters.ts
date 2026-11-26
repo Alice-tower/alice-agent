@@ -4,8 +4,6 @@ import type { ModelParameters } from "../api/contracts.ts";
 export function modelParameterSummary(parameters: ModelParameters): string {
   const verbosity = { low: "简洁", medium: "适中", high: "详细" };
   return [
-    parameters.temperature === undefined ? "" : `temperature ${parameters.temperature}`,
-    parameters.topP === undefined ? "" : `top_p ${parameters.topP}`,
     parameters.maxOutputTokens === undefined ? "" : `输出上限 ${parameters.maxOutputTokens} Token`,
     parameters.thinkingEnabled === undefined ? "" : parameters.thinkingEnabled ? "思考 开启" : "思考 关闭",
     parameters.reasoningEffort === undefined ? "" : `思考强度 ${parameters.reasoningEffort}`,

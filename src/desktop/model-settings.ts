@@ -26,14 +26,12 @@ export class ModelSettings {
     policyTitle: element<HTMLElement>("policy-form-title"), policyName: element<HTMLInputElement>("policy-name"),
     policyProvider: element<HTMLSelectElement>("policy-provider"), policyModel: element<HTMLSelectElement>("policy-model"),
     policyModelSection: element<HTMLElement>("policy-model-section"), policyConfiguration: element<HTMLElement>("policy-configuration"),
-    policyHint: element<HTMLElement>("policy-model-hint"), temperature: element<HTMLInputElement>("policy-temperature"),
-    topP: element<HTMLInputElement>("policy-top-p"), maxTokens: element<HTMLInputElement>("policy-max-tokens"),
+    policyHint: element<HTMLElement>("policy-model-hint"), maxTokens: element<HTMLInputElement>("policy-max-tokens"),
     thinkingEnabled: element<HTMLSelectElement>("policy-thinking-enabled"), reasoningEffort: element<HTMLSelectElement>("policy-reasoning-effort"),
     thinkingBudget: element<HTMLInputElement>("policy-thinking-budget"), verbosity: element<HTMLSelectElement>("policy-verbosity"),
     thinkingEnabledField: element<HTMLElement>("policy-thinking-enabled-field"), budgetField: element<HTMLElement>("policy-thinking-budget-field"),
     verbosityField: element<HTMLElement>("policy-verbosity-field"),
     parametersHint: element<HTMLElement>("policy-parameters-hint"), thinkingHint: element<HTMLElement>("policy-thinking-hint"),
-    samplingHint: element<HTMLElement>("policy-sampling-hint"),
     addPolicy: element<HTMLButtonElement>("add-policy"), cancelPolicy: element<HTMLButtonElement>("cancel-policy"),
     savePolicy: element<HTMLButtonElement>("save-policy"), refreshModels: element<HTMLButtonElement>("refresh-policy-models"),
     feedback: element<HTMLElement>("model-feedback"),
@@ -93,7 +91,7 @@ export class ModelSettings {
     ui.cancelPolicy.addEventListener("click", () => this.discardDraft());
     ui.refreshModels.addEventListener("click", () => { void this.#discoverModels(ui.policyModel.value); });
     ui.policyProvider.addEventListener("change", () => {
-      ui.temperature.value = ui.topP.value = ui.maxTokens.value = "";
+      ui.maxTokens.value = "";
       ui.thinkingEnabled.value = ui.reasoningEffort.value = ui.thinkingBudget.value = ui.verbosity.value = "";
       void this.#discoverModels();
     });
@@ -212,8 +210,6 @@ export class ModelSettings {
     const ui = this.#ui;
     const protocol = this.#state.providers.find(provider => provider.id === ui.policyProvider.value)?.protocol;
     const parsed = ModelPolicyInputSchema.safeParse({ name: ui.policyName.value, providerId: ui.policyProvider.value, model: ui.policyModel.value, parameters: {
-      ...(ui.temperature.value === "" ? {} : { temperature: Number(ui.temperature.value) }),
-      ...(ui.topP.value === "" ? {} : { topP: Number(ui.topP.value) }),
       ...(ui.maxTokens.value === "" ? {} : { maxOutputTokens: Number(ui.maxTokens.value) }),
       ...(ui.reasoningEffort.value === "" ? {} : { reasoningEffort: ui.reasoningEffort.value }),
       ...(protocol === "google-vertex" ? {} : {
@@ -243,8 +239,6 @@ export class ModelSettings {
       const option = document.createElement("option"); option.value = provider.id; option.textContent = provider.name; ui.policyProvider.append(option);
     }
     ui.policyProvider.value = policy?.providerId ?? "";
-    ui.temperature.value = policy?.parameters.temperature?.toString() ?? "";
-    ui.topP.value = policy?.parameters.topP?.toString() ?? "";
     ui.maxTokens.value = policy?.parameters.maxOutputTokens?.toString() ?? "";
     ui.thinkingEnabled.value = policy?.parameters.thinkingEnabled?.toString() ?? "";
     ui.reasoningEffort.value = policy?.parameters.reasoningEffort ?? "";
@@ -389,7 +383,6 @@ export class ModelSettings {
       : "当前 OpenAI 兼容接口的模型均显示以下参数；留空使用服务默认值，填写后才发送。";
     this.#ui.thinkingHint.textContent = deepSeek ? "通过 thinking.type 开关思考；开启但未指定强度时跟随服务默认值。关闭思考时请将强度留空。"
       : "通过 reasoning_effort 控制思考；开启但未指定强度时使用 medium，关闭时发送 none。关闭思考时，请将强度和预算留空。可用档位由模型决定。";
-    this.#ui.samplingHint.hidden = !deepSeek;
     this.#ui.savePolicy.hidden = !hasModel;
     this.#ui.savePolicy.disabled = this.busy || !hasModel;
     this.#providerForm.controls(this.busy, this.#testing);

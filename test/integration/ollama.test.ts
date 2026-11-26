@@ -17,7 +17,7 @@ test("Ollama OpenAI-compatible model discovery, streaming and tool round trip", 
   t.diagnostic(`Testing model: ${model}`);
   let text = "";
   let finished = false;
-  for await (const event of provider.stream({ model, messages: [{ role: "user", content: "Reply with only the word READY. /no_think" }], maxOutputTokens: 128, temperature: 0 })) {
+  for await (const event of provider.stream({ model, messages: [{ role: "user", content: "Reply with only the word READY. /no_think" }], maxOutputTokens: 128 })) {
     if (event.type === "text-delta") text += event.text;
     if (event.type === "done") { finished = true; assert.equal(event.result.finishReason, "stop"); }
   }
@@ -26,13 +26,13 @@ test("Ollama OpenAI-compatible model discovery, streaming and tool round trip", 
 
   const messages = [{ role: "user" as const, content: "Use the get_test_value tool to obtain the value, then report that value. Do not guess. /no_think" }];
   const tools = [{ name: "get_test_value", description: "Returns the test value; call with an empty object.", parameters: { type: "object", properties: {}, additionalProperties: false } }];
-  const first = await provider.complete({ model, messages, tools, toolChoice: { name: "get_test_value" }, maxOutputTokens: 256, temperature: 0 });
+  const first = await provider.complete({ model, messages, tools, toolChoice: { name: "get_test_value" }, maxOutputTokens: 256 });
   assert.equal(first.finishReason, "tool-calls");
   const calls = first.message.content.filter(part => part.type === "tool-call");
   assert.ok(calls.length > 0);
   assert.ok(calls.every(call => call.name === "get_test_value"));
   const final = await provider.complete({
-    model, tools, toolChoice: "none", maxOutputTokens: 1024, temperature: 0,
+    model, tools, toolChoice: "none", maxOutputTokens: 1024,
     messages: [
       ...messages, first.message,
       ...calls.map(call => ({ role: "tool" as const, toolCallId: call.id, name: call.name, content: "ALICE-TEST-42" })),

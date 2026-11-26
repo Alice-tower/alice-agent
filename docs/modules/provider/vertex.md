@@ -9,7 +9,7 @@ Google Vertex AI (Gemini) 供应商使用 Google Cloud Gemini Enterprise Agent P
 3. 点击「测试连接」可以用草稿凭据验证 Google 认证和模型目录访问。目录发现使用指定区域的 Google 发布者模型，单个模型的推理权限由实际调用验证。
 4. 创建一个模型策略并设为主策略。在对话中请求使用后端时间工具，确认模型调用工具后能继续生成答案。
 
-模型策略可配置输出 Token 上限和思考强度。Gemini 4 的思考强度可选低、中、高，Neon 和 Hydrogen 还提供更高档。留空时使用模型默认值。选定档位后，后端发送 Gemini 的 `generationConfig.thinkingConfig.thinkingLevel`。Gemini 4 会忽略策略中填写的温度和采样范围。 [Google 思考档位](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking) · [Gemini 4 采样规则](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/start/get-started-with-gemini-4)
+模型策略可配置输出 Token 上限和思考强度。Gemini 4 的思考强度可选低、中、高，Neon 和 Hydrogen 还提供更高档。留空时使用模型默认值。选定档位后，后端发送 Gemini 的 `generationConfig.thinkingConfig.thinkingLevel`。 [Google 思考档位](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking)
 
 Gemini 返回的思考签名随其所在的正文、思考或工具调用片段保存。在同一供应商、模型和 Google Cloud 项目下续接时，后端按原片段回传签名，包括带签名的空文本。 [Google 思考签名规范](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking/thought-signatures)
 

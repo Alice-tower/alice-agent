@@ -113,7 +113,7 @@ class GoogleVertexProvider implements LlmProvider {
   async *stream(input: CompletionRequest, options?: RequestOptions): AsyncIterable<ProviderEvent> {
     const request = parseRequest(input, this.id);
     const parameters = vertexModelParametersSchema(request.model).safeParse({
-      temperature: request.temperature, topP: request.topP, maxOutputTokens: request.maxOutputTokens,
+      maxOutputTokens: request.maxOutputTokens,
       thinkingEnabled: request.thinkingEnabled, reasoningEffort: request.reasoningEffort,
       thinkingBudgetTokens: request.thinkingBudgetTokens, verbosity: request.verbosity,
     });
@@ -151,8 +151,6 @@ class GoogleVertexProvider implements LlmProvider {
         maxRetries: 0,
         includeThoughts: true,
         ...(effort !== undefined && { thinking: { enabled: true, level: thinkingLevels[effort] } }),
-        temperature: request.temperature,
-        topP: request.topP,
         maxTokens: request.maxOutputTokens,
         toolChoice: request.toolChoice === "required" ? "any" : request.toolChoice,
         onHttpError: status => { failure = httpError(this.id, status); },

@@ -68,7 +68,7 @@ test("provider CRUD persists metadata and write-only credentials; restored provi
   assert.equal(provider.hasApiKey, true);
   assert.doesNotMatch(JSON.stringify(provider), /remote-key|secretRef/);
   assert.doesNotMatch(await readFile(api.metadata.path, "utf8"), /remote-key/);
-  const parameters = { temperature: 0.2, topP: 0.8, maxOutputTokens: 37, thinkingEnabled: true,
+  const parameters = { maxOutputTokens: 37, thinkingEnabled: true,
     reasoningEffort: "high" as const, thinkingBudgetTokens: 12, verbosity: "low" as const };
   const policy = await api.client.savePolicy({ name: "Chat policy", providerId: provider.id, model: "test-model", parameters });
   await api.client.setUsage("chat", { primaryPolicyId: policy.id });
@@ -87,7 +87,7 @@ test("provider CRUD persists metadata and write-only credentials; restored provi
   const run = await api.client.submit(conversation.id, { requestId: randomUUID(), text: "hello" });
   for (let attempt = 0; attempt < 100 && !api.service.run(run.id).content.some(part => part.type === "text" && part.text); attempt++) await delay(10);
   assert.equal(api.service.run(run.id).status, "running");
-  await api.client.savePolicy({ name: "Edited policy", providerId: provider.id, model: "test-model", parameters: { temperature: 0.9 } }, policy.id);
+  await api.client.savePolicy({ name: "Edited policy", providerId: provider.id, model: "test-model", parameters: { maxOutputTokens: 64 } }, policy.id);
   await api.client.saveProvider({ ...input(remote.baseUrl), apiKey: "replacement-key" }, provider.id);
   await assert.rejects(() => api.client.deleteProvider(provider.id), /仍被模型策略引用/);
   await assert.rejects(() => api.client.deletePolicy(policy.id), /策略仍被功能使用/);
@@ -102,7 +102,9 @@ test("provider CRUD persists metadata and write-only credentials; restored provi
   assert.equal(api.service.run(run.id).policy?.name, "Chat policy");
   assert.equal(api.service.run(run.id).policy?.maxTokensField, "both");
   const completion = remote.requests.find(request => request.path.endsWith("/chat/completions"));
-  assert.equal(completion?.body.temperature, 0.2); assert.equal(completion?.body.top_p, 0.8); assert.equal(completion?.body.max_completion_tokens, 37);
+  assert.equal(completion?.body.temperature, undefined);
+  assert.equal(completion?.body.top_p, undefined);
+  assert.equal(completion?.body.max_completion_tokens, 37);
   assert.equal(completion?.body.max_tokens, 37);
   assert.equal(completion?.body.reasoning_effort, "high");
   assert.equal(completion?.body.thinking_token_budget, 12);
@@ -156,7 +158,7 @@ test("DeepSeek settings survive reload and reasoning survives a real runtime too
     assert.deepEqual(call.body.thinking, { type: "enabled" });
     assert.equal(call.body.reasoning_effort, "high");
     assert.equal(call.body.max_tokens, 128);
-    for (const field of ["max_completion_tokens", "thinking_token_budget", "verbosity"]) assert.equal(call.body[field], undefined);
+    for (const field of ["temperature", "top_p", "max_completion_tokens", "thinking_token_budget", "verbosity"]) assert.equal(call.body[field], undefined);
   }
 });
 
@@ -170,7 +172,7 @@ test("DeepSeek rejects missing credentials and incompatible policies without wri
   assert.deepEqual(await readdir(resolve(api.directory, "secrets")), []);
   await assert.rejects(() => api.client.saveProvider({ ...settings, maxTokensField: "both", apiKey: "test-key" }), /max_tokens/);
   const provider = await api.client.saveProvider({ ...settings, apiKey: "test-key" });
-  for (const parameters of [{ verbosity: "high" as const }, { thinkingBudgetTokens: 1024 }, { reasoningEffort: "medium" as const }, { topP: 0 }]) {
+  for (const parameters of [{ verbosity: "high" as const }, { thinkingBudgetTokens: 1024 }, { reasoningEffort: "medium" as const }]) {
     await assert.rejects(() => api.client.savePolicy({ name: "Invalid", providerId: provider.id, model: "test-model", parameters }), /DeepSeek/);
   }
   assert.equal(remote.requests.length, 0);
@@ -452,7 +454,7 @@ test("three layers are independent, validate references, and reject unavailable 
   assert.equal(api.configuration.resolve("title").policy.id, title.id);
   const invalid = [
     { ...policyInput, providerId: randomUUID() }, { ...policyInput, model: "missing" },
-    { ...policyInput, parameters: { temperature: 3 } }, { ...policyInput, parameters: { topP: -1 } },
+    { ...policyInput, parameters: { temperature: 0.2 } }, { ...policyInput, parameters: { topP: 0.8 } },
     { ...policyInput, parameters: { maxOutputTokens: 1.2 } }, { ...policyInput, parameters: { unsupported: true } },
     { ...policyInput, parameters: { thinkingEnabled: "true" } },
     { ...policyInput, parameters: { reasoningEffort: "invalid" } },
@@ -484,7 +486,7 @@ test("service defaults are omitted on the wire and provider failures never invok
   const api = await fixture(t);
   const provider = await api.client.saveProvider(input(remote.baseUrl));
   const policy = await api.client.savePolicy({ name: "Default parameters", providerId: provider.id, model: "test-model", parameters: {} });
-  const unused = await api.client.savePolicy({ name: "Other policy", providerId: provider.id, model: "test-model", parameters: { temperature: 0.9 } });
+  const unused = await api.client.savePolicy({ name: "Other policy", providerId: provider.id, model: "test-model", parameters: { maxOutputTokens: 64 } });
   await api.client.setUsage("chat", { primaryPolicyId: policy.id });
   await api.client.setUsage("default", { primaryPolicyId: unused.id });
   await api.client.setUsage("title", { primaryPolicyId: unused.id });
@@ -508,8 +510,8 @@ test("main policy is inherited by unset features, explicit choices override it, 
   });
   const api = await fixture(t);
   const provider = await api.client.saveProvider(input(remote.baseUrl));
-  const first = await api.client.savePolicy({ name: "Main one", providerId: provider.id, model: "one", parameters: { temperature: 0.2 } });
-  const second = await api.client.savePolicy({ name: "Main two", providerId: provider.id, model: "two", parameters: { temperature: 0.8 } });
+  const first = await api.client.savePolicy({ name: "Main one", providerId: provider.id, model: "one", parameters: { maxOutputTokens: 64 } });
+  const second = await api.client.savePolicy({ name: "Main two", providerId: provider.id, model: "two", parameters: { maxOutputTokens: 128 } });
   await api.client.setUsage("default", { primaryPolicyId: first.id });
   assert.equal(api.configuration.resolve("chat").policy.id, first.id);
   assert.equal(api.configuration.resolve("title").policy.id, first.id);
@@ -529,7 +531,7 @@ test("main policy is inherited by unset features, explicit choices override it, 
   assert.equal(next.policy?.id, second.id);
   assert.equal(api.service.run(run.id).policy?.id, first.id);
   const calls = remote.requests.filter(request => request.path.endsWith("/chat/completions"));
-  assert.deepEqual(calls.map(call => [call.body.model, call.body.temperature]), [["one", 0.2], ["two", 0.8]]);
+  assert.deepEqual(calls.map(call => [call.body.model, call.body.max_completion_tokens]), [["one", 64], ["two", 128]]);
   await api.client.setUsage("title", { primaryPolicyId: null });
   assert.equal(api.configuration.resolve("title").policy.id, second.id);
   await api.client.setUsage("chat", { primaryPolicyId: first.id });

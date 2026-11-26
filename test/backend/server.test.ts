@@ -131,7 +131,7 @@ test("API requires bearer authentication, reports version and validates requests
   const api = await fixture(t, controlled.runtime);
   assert.equal((await api.request("/info", undefined, "wrong-token")).status, 401);
   const info = await (await api.request("/info")).json();
-  assert.equal(info.version, 4);
+  assert.equal(info.version, API_VERSION);
   assert.deepEqual(info.chatPolicy, { id: api.policy.id, name: "Test policy" });
   assert.equal(info.mainPolicy, null);
   assert.doesNotMatch(JSON.stringify(info), /test-backend-token|baseUrl|apiKey/);
@@ -145,11 +145,11 @@ test("API requires bearer authentication, reports version and validates requests
   assert.equal(controlled.requests.length, 0);
 });
 
-test("API v3 cannot acquire, renew or use a client session on the v4 backend", async t => {
+test("the previous API version cannot acquire, renew or use a client session", async t => {
   let now = 0;
   const controlled = controlledRuntime();
   const api = await fixture(t, controlled.runtime, openSqliteStorage(":memory:"), new ClientSessions(() => now));
-  const oldBase = new URL("/api/v3", api.base).toString();
+  const oldBase = new URL(`/api/v${API_VERSION - 1}`, api.base).toString();
   const attemptId = randomUUID();
   const occupied = api.sessions.acquire({ attemptId });
   assert.equal(occupied.status, "occupied");
@@ -233,7 +233,7 @@ test("persistent chat uses the main policy and keeps its requests, tasks and con
   assert.equal((await api.request(chat + "/messages", body)).status, 400, "a regular chat override does not enable the persistent chat");
   assert.equal(controlled.requests.length, 0);
 
-  const main = await api.models.savePolicy({ name: "Main", providerId: api.provider.id, model: api.policy.model, parameters: { temperature: 0.2 } });
+  const main = await api.models.savePolicy({ name: "Main", providerId: api.provider.id, model: api.policy.model, parameters: { maxOutputTokens: 64 } });
   await api.models.setUsage("default", { primaryPolicyId: main.id });
   const submit = async (message: typeof body) => {
     const response = await api.request(chat + "/messages", message);
@@ -287,7 +287,7 @@ test("persistent chat uses the main policy and keeps its requests, tasks and con
   assert.deepEqual((await detail()).entries.map(entry => entry.text), [body.text, "persistent second", "persistent third"]);
   assert.deepEqual(controlled.requests[2]?.messages.map(message => message.role), ["system", "user"]);
   const followed = controlled.requests[3];
-  assert.equal(followed?.temperature, 0.2);
+  assert.equal(followed?.maxOutputTokens, 64);
   assert.deepEqual(followed?.messages.map(message => message.role), ["system", "user", "assistant", "user"]);
   assert.deepEqual(followed?.messages.flatMap(message => message.role === "user" ? [message.content] : []), ["persistent second", "persistent third"]);
 });
@@ -297,21 +297,21 @@ test("chat resolves its policy on the backend and freezes parameters across edit
   const api = await fixture(t, controlled.runtime);
   await api.models.setUsage("default", { primaryPolicyId: api.policy.id });
   await api.models.setUsage("chat", { primaryPolicyId: null });
-  await api.models.savePolicy({ name: "First", providerId: api.provider.id, model: "test-model", parameters: { temperature: 0, topP: 0.8, maxOutputTokens: 50 } }, api.policy.id);
+  await api.models.savePolicy({ name: "First", providerId: api.provider.id, model: "test-model", parameters: { maxOutputTokens: 50, verbosity: "high" } }, api.policy.id);
   const conversation = await api.create();
   const body = input();
   const first = await api.submit(conversation.id, body);
-  await api.models.savePolicy({ name: "Edited", providerId: api.provider.id, model: "test-model", parameters: { temperature: 0.7 } }, api.policy.id);
+  await api.models.savePolicy({ name: "Edited", providerId: api.provider.id, model: "test-model", parameters: { verbosity: "low" } }, api.policy.id);
   const retry = await api.submit(conversation.id, body);
   assert.equal(retry.id, first.id);
   assert.equal(retry.policy?.name, "First");
-  assert.deepEqual(retry.policy?.parameters, { temperature: 0, topP: 0.8, maxOutputTokens: 50 });
+  assert.deepEqual(retry.policy?.parameters, { maxOutputTokens: 50, verbosity: "high" });
   controlled.gate.resolve(); await api.wait(first.id, "completed");
   const second = await api.submit(conversation.id); await api.wait(second.id, "completed");
   assert.equal(second.policy?.name, "Edited");
-  assert.deepEqual(second.policy?.parameters, { temperature: 0.7 });
-  assert.equal(controlled.requests[0]?.temperature, 0);
-  assert.equal(controlled.requests[0]?.topP, 0.8);
+  assert.deepEqual(second.policy?.parameters, { verbosity: "low" });
+  assert.equal(controlled.requests[0]?.verbosity, "high");
+  assert.equal(controlled.requests[1]?.verbosity, "low");
   assert.equal(controlled.requests[0]?.maxOutputTokens, 50);
   assert.equal(controlled.requests[1]?.maxOutputTokens, undefined);
   assert.equal((await api.request(`/conversations/${conversation.id}/messages`, { ...input(), providerId: api.provider.id, model: "override" })).status, 400);
@@ -324,7 +324,7 @@ test("failed policy and usage persistence leaves the entire reference graph unch
   const unused = await models.savePolicy({ name: "Unused", providerId: provider.id, model: "test-model", parameters: {} });
   const before = models.settings();
   store.save = async () => { throw new Error("disk full"); };
-  await assert.rejects(() => models.savePolicy({ name: "Changed", providerId: provider.id, model: "test-model", parameters: { temperature: 1 } }, policy.id), /disk full/);
+  await assert.rejects(() => models.savePolicy({ name: "Changed", providerId: provider.id, model: "test-model", parameters: { maxOutputTokens: 64 } }, policy.id), /disk full/);
   await assert.rejects(() => models.setUsage("chat", { primaryPolicyId: unused.id }), /disk full/);
   await assert.rejects(() => models.setUsage("default", { primaryPolicyId: unused.id }), /disk full/);
   await assert.rejects(() => models.removePolicy(unused.id), /disk full/);

@@ -124,7 +124,7 @@ test("Vertex streams native tool calls and replays their signatures while reusin
     assert.equal(url.searchParams.get("alt"), "sse");
     const body = JSON.parse(String(init.body));
     if (++requests === 1) {
-      assert.deepEqual(body.generationConfig, { maxOutputTokens: 64, temperature: 0.2, topP: 0.8, thinkingConfig: { includeThoughts: true } });
+      assert.deepEqual(body.generationConfig, { maxOutputTokens: 64, thinkingConfig: { includeThoughts: true } });
       assert.deepEqual(body.toolConfig, { functionCallingConfig: { mode: "ANY", allowedFunctionNames: ["time"] } });
       return sse({ candidates: [{ content: { parts: [{ text: "I need the time.", thought: true }] } }] }, {
         responseId: "response-1", candidates: [{ finishReason: "STOP", content: { parts: [
@@ -142,7 +142,7 @@ test("Vertex streams native tool calls and replays their signatures while reusin
   });
   const provider = googleVertexAdapter.create(fixture);
   const events: ProviderEvent[] = [];
-  for await (const event of provider.stream({ ...request, toolChoice: { name: "time" }, maxOutputTokens: 64, temperature: 0.2, topP: 0.8 })) events.push(event);
+  for await (const event of provider.stream({ ...request, toolChoice: { name: "time" }, maxOutputTokens: 64 })) events.push(event);
   assert.deepEqual(events.map(event => event.type), ["start", "reasoning-delta", "tool-call-delta", "tool-call", "done"]);
   const tail = events.at(-1);
   assert.ok(tail?.type === "done");

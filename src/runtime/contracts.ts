@@ -9,8 +9,6 @@ export interface RuntimeRequest {
   model: string;
   maxTurns?: number;
   maxOutputTokens?: number;
-  temperature?: number;
-  topP?: number;
   thinkingEnabled?: boolean;
   reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   thinkingBudgetTokens?: number;

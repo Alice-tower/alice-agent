@@ -114,9 +114,6 @@
               </div>
               <div id="policy-configuration" data-testid="policy-configuration" hidden>
                 <div class="policy-parameters"><h4>生成参数</h4><p id="policy-parameters-hint" class="field-hint">当前 OpenAI 兼容接口的模型均显示以下参数；留空使用服务默认值，填写后才发送。</p>
-                  <label for="policy-temperature">温度 temperature</label><input id="policy-temperature" data-testid="policy-temperature" type="number" min="0" max="2" step="any" placeholder="服务默认值（0–2）">
-                  <label for="policy-top-p">采样范围 top_p</label><input id="policy-top-p" data-testid="policy-top-p" type="number" min="0" max="1" step="any" placeholder="服务默认值（0–1）">
-                  <p id="policy-sampling-hint" class="field-hint" hidden>DeepSeek 思考模式下 temperature 不生效；top_p 的有效行为取决于模型与思考模式，且必须大于 0。</p>
                   <label for="policy-max-tokens">最大输出 Token</label><input id="policy-max-tokens" data-testid="policy-max-tokens" type="number" min="1" max="2147483647" step="1" placeholder="服务默认值">
                   <div class="provider-field-row">
                     <div id="policy-thinking-enabled-field"><label for="policy-thinking-enabled">思考开关</label><select id="policy-thinking-enabled" data-testid="policy-thinking-enabled"><option value="">跟随服务</option><option value="true">开启</option><option value="false">关闭</option></select></div>

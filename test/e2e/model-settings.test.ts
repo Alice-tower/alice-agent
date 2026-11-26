@@ -302,7 +302,8 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   for (const field of ["policy-thinking-enabled", "policy-reasoning-effort", "policy-thinking-budget", "policy-verbosity"]) {
     assert.equal(await page.getByTestId(field).inputValue(), "");
   }
-  await page.getByTestId("policy-temperature").fill("0"); await page.getByTestId("policy-top-p").fill("0.8"); await page.getByTestId("policy-max-tokens").fill("64");
+  assert.equal(await page.locator("#policy-temperature, #policy-top-p").count(), 0);
+  await page.getByTestId("policy-max-tokens").fill("64");
   await page.getByTestId("policy-thinking-enabled").selectOption("false");
   await page.getByTestId("policy-reasoning-effort").selectOption("high");
   await page.getByTestId("policy-thinking-budget").fill("16");
@@ -313,7 +314,7 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   assert.equal((await state()).policies.length, 0);
   await page.getByTestId("policy-thinking-enabled").selectOption("true");
   await page.getByTestId("policy-model").selectOption("analysis-model");
-  assert.equal(await page.getByTestId("policy-temperature").inputValue(), "0");
+  assert.equal(await page.getByTestId("policy-max-tokens").inputValue(), "64");
   assert.equal(await page.getByTestId("policy-reasoning-effort").inputValue(), "high");
   assert.equal(await page.getByTestId("policy-thinking-budget").inputValue(), "16");
   await page.getByTestId("policy-model").selectOption("");
@@ -398,7 +399,8 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
   const call = remote.requests.find(request => request.path.endsWith("/chat/completions"));
   assert.equal(call?.headers.authorization, "Bearer model-secret-e2e");
-  assert.equal(call?.body.model, "chat-model"); assert.equal(call?.body.temperature, 0); assert.equal(call?.body.top_p, 0.8); assert.equal(call?.body.max_completion_tokens, 64);
+  assert.equal(call?.body.model, "chat-model");
+  assert.equal(call?.body.max_completion_tokens, 64);
   assert.equal(call?.body.max_tokens, 64);
   assert.equal(call?.body.reasoning_effort, "high");
   assert.equal(call?.body.thinking_token_budget, 16);
@@ -435,7 +437,7 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await page.getByTestId("messages").getByText("轻量策略已生效。", { exact: true }).waitFor();
   await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
   assert.equal(cheap.requests.at(-1)?.headers.authorization, undefined);
-  for (const field of ["temperature", "top_p", "max_tokens", "max_completion_tokens", "reasoning_effort", "thinking_token_budget", "verbosity"]) assert.equal(cheap.requests.at(-1)?.body[field], undefined);
+  for (const field of ["max_tokens", "max_completion_tokens", "reasoning_effort", "thinking_token_budget", "verbosity"]) assert.equal(cheap.requests.at(-1)?.body[field], undefined);
   assert.match(await page.getByTestId("messages").innerText(), /模型策略 · 日常助手/);
   await openModels(); await tab("模型策略");
   await page.getByTestId("policy-list").getByRole("button", { name: "删除策略 日常助手", exact: true }).click();
@@ -493,11 +495,7 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await page.getByTestId("policy-thinking-enabled").selectOption("true");
   await page.getByTestId("policy-reasoning-effort").selectOption("max");
   await page.getByTestId("policy-max-tokens").fill("128");
-  await page.getByTestId("policy-top-p").fill("0");
   await page.getByTestId("policy-name").fill("DeepSeek 推理");
-  await page.getByTestId("save-policy").click(); await idle();
-  assert.match(await page.getByTestId("model-feedback").innerText(), /top_p 必须大于 0/);
-  await page.getByTestId("policy-top-p").fill("0.98");
   await page.screenshot({ path: resolve(directory, "deepseek-policy.png") });
   await page.getByTestId("save-policy").click(); await idle();
   const deepPolicy = (await state()).policies.find((policy: { name: string }) => policy.name === "DeepSeek 推理");
