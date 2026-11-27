@@ -1,6 +1,6 @@
 import { createPrivateKey, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { ChatProviderDetailsSchema, DeepSeekModelParametersSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelPolicySchema, ModelUsageSchema, ModelUsageDetailsSchema, ModelUsageInputSchema, vertexModelParametersSchema, VertexProjectIdSchema, VertexProviderDetailsSchema, type ModelSettings, type ModelPolicyInput, type ModelPolicy, type ModelUsage, type ModelUsageInput, type ProviderDetails, type ProviderInput, type ProviderTestInput } from "../api/contracts.ts";
+import { ChatModelParametersSchema, ChatProviderDetailsSchema, DeepSeekModelParametersSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelPolicySchema, ModelUsageSchema, ModelUsageDetailsSchema, ModelUsageInputSchema, vertexModelParametersSchema, VertexProjectIdSchema, VertexProviderDetailsSchema, type ModelSettings, type ModelPolicyInput, type ModelPolicy, type ModelUsage, type ModelUsageInput, type ProviderDetails, type ProviderInput, type ProviderTestInput } from "../api/contracts.ts";
 import type { LlmProvider, ModelResolver, ProviderConfig, ResolvedModel, VertexServiceAccount } from "./contracts.ts";
 import type { ProviderRegistry } from "./registry.ts";
 
@@ -87,9 +87,9 @@ function details(record: ProviderRecord): ProviderDetails {
 
 function parameterError(protocol: ProviderRecord["protocol"], policy: ModelPolicyInput): string | undefined {
   const schema = protocol === "deepseek" ? DeepSeekModelParametersSchema
-    : protocol === "google-vertex" ? vertexModelParametersSchema(policy.model) : undefined;
-  const parsed = schema?.safeParse(policy.parameters);
-  if (parsed && !parsed.success) return parsed.error.issues[0]?.message ?? "模型参数不适用于此供应商。";
+    : protocol === "google-vertex" ? vertexModelParametersSchema(policy.model) : ChatModelParametersSchema;
+  const parsed = schema.safeParse(policy.parameters);
+  if (!parsed.success) return parsed.error.issues[0]?.message ?? "模型参数不适用于此供应商。";
 }
 
 /** Backend-owned configuration. Credentials are write-only to callers. */

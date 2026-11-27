@@ -118,12 +118,17 @@
                   <div class="provider-field-row">
                     <div id="policy-thinking-enabled-field"><label for="policy-thinking-enabled">思考开关</label><select id="policy-thinking-enabled" data-testid="policy-thinking-enabled"><option value="">跟随服务</option><option value="true">开启</option><option value="false">关闭</option></select></div>
                     <div><label for="policy-reasoning-effort">思考强度</label><select id="policy-reasoning-effort" data-testid="policy-reasoning-effort"><option value="">未指定</option><option value="minimal">最低 minimal</option><option value="low">低 low</option><option value="medium">中 medium</option><option value="high">高 high</option><option value="xhigh">更高 xhigh</option><option value="max">最高 max</option></select></div>
+                    <div id="policy-include-thoughts-field" hidden><label for="policy-include-thoughts">返回思考摘要</label><select id="policy-include-thoughts" data-testid="policy-include-thoughts"><option value="">跟随服务</option><option value="true">开启</option><option value="false">关闭</option></select></div>
                   </div>
                   <p id="policy-thinking-hint" class="field-hint">通过 reasoning_effort 控制思考；开启但未指定强度时使用 medium，关闭时发送 none。关闭思考时，请将强度和预算留空。可用档位由模型决定。</p>
                   <div id="policy-thinking-budget-field"><label for="policy-thinking-budget">思考 Token 预算</label><input id="policy-thinking-budget" data-testid="policy-thinking-budget" type="number" min="1" max="2147483647" step="1" placeholder="服务默认值">
                   <p class="field-hint">兼容扩展 thinking_token_budget，需要服务支持；留空不发送。不自动调整预算，具体范围及其与输出上限的关系由服务校验。</p></div>
                   <div id="policy-verbosity-field"><label for="policy-verbosity">回答详略 verbosity</label><select id="policy-verbosity" data-testid="policy-verbosity"><option value="">跟随服务</option><option value="low">简洁 low</option><option value="medium">适中 medium</option><option value="high">详细 high</option></select>
                   <p class="field-hint">控制回答的详细程度，不是 Token 上限。只在明确选择后发送，需要服务及模型支持。</p></div>
+                  <details id="policy-vertex-safety" data-testid="policy-vertex-safety" class="vertex-safety" hidden>
+                    <summary>内容安全过滤</summary>
+                    <p class="field-hint">各类别默认跟随服务。Vertex 的内置安全规则仍然生效。</p>
+                  </details>
               </div>
               <label for="policy-name">策略名称</label><input id="policy-name" data-testid="policy-name" maxlength="80" placeholder="例如：日常助手、轻量标题" required autocomplete="off">
               </div>

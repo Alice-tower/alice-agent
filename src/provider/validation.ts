@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { VertexSafetySettingsSchema } from "../api/contracts.ts";
 import type { CompletionRequest, JsonValue, ProviderConfig, RequestOptions } from "./contracts.ts";
 import { ProviderError } from "./errors.ts";
 
@@ -44,6 +45,8 @@ const requestSchema = z.strictObject({
   maxOutputTokens: z.number().int().positive().optional(),
   thinkingEnabled: z.boolean().optional(),
   reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
+  includeThoughts: z.boolean().optional(),
+  vertexSafetySettings: VertexSafetySettingsSchema.optional(),
   thinkingBudgetTokens: z.number().int().min(1).max(2_147_483_647).optional(),
   verbosity: z.enum(["low", "medium", "high"]).optional(),
 }).refine(value => value.thinkingEnabled !== false || (value.reasoningEffort === undefined && value.thinkingBudgetTokens === undefined));

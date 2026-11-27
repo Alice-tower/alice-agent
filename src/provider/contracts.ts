@@ -56,6 +56,9 @@ export interface CompletionRequest {
   maxOutputTokens?: number;
   thinkingEnabled?: boolean;
   reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+  /** Requests thought summaries where the model protocol supports them. */
+  includeThoughts?: boolean;
+  vertexSafetySettings?: import("../api/contracts.ts").VertexSafetySetting[];
   /** Optional OpenAI-compatible extension; not a standard Chat Completions field. */
   thinkingBudgetTokens?: number;
   verbosity?: "low" | "medium" | "high";

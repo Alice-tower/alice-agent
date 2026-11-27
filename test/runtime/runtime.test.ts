@@ -47,7 +47,7 @@ test("Pi Agent uses Provider, executes a read-only tool, and continues with comp
       yield { type: "done", result: result([{ type: "reasoning", text: "reasoning", signature: "reasoning_content" }, { type: "text", text: "It is now." }]) };
     }
   });
-  const parameters = { thinkingEnabled: true, reasoningEffort: "high" as const, thinkingBudgetTokens: 4096, verbosity: "low" as const };
+  const parameters = { thinkingEnabled: true, reasoningEffort: "high" as const, includeThoughts: false, thinkingBudgetTokens: 4096, verbosity: "low" as const };
   const output = await collect(createPiRuntime().run({ ...input, ...parameters }, { provider: llm, tools: [createBackendTimeTool()], allowedTools: [call.name] }));
   assert.equal(output.result.status, "completed");
   assert.equal(output.result.turns, 2);
@@ -66,7 +66,7 @@ test("Pi Agent uses Provider, executes a read-only tool, and continues with comp
   assert.equal(JSON.parse(toolResult.content).timezone, Intl.DateTimeFormat().resolvedOptions().timeZone);
   assert.equal(requests[0]?.tools?.[0]?.name, call.name);
   for (const request of requests) {
-    assert.deepEqual({ thinkingEnabled: request.thinkingEnabled, reasoningEffort: request.reasoningEffort,
+    assert.deepEqual({ thinkingEnabled: request.thinkingEnabled, reasoningEffort: request.reasoningEffort, includeThoughts: request.includeThoughts,
       thinkingBudgetTokens: request.thinkingBudgetTokens, verbosity: request.verbosity }, parameters);
   }
   const last = output.result.messages.at(-1);

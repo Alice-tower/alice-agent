@@ -256,6 +256,8 @@ test("checks invalid input and tool history before making network requests", asy
   for (const input of [
     { ...request, thinkingEnabled: false, reasoningEffort: "high" as const },
     { ...request, thinkingEnabled: false, thinkingBudgetTokens: 100 },
+    { ...request, includeThoughts: false },
+    { ...request, vertexSafetySettings: [{ category: "HARM_CATEGORY_HARASSMENT" as const, threshold: "BLOCK_ONLY_HIGH" as const }] },
     { ...request, thinkingBudgetTokens: 0 }, { ...request, thinkingBudgetTokens: 1.5 },
     { ...request, model: "" }, { ...request, maxOutputTokens: 0 },
     { ...request, toolChoice: "required" as const },

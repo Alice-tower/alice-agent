@@ -4,7 +4,7 @@ import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { emptyModelConfiguration, ModelConfiguration, ModelConfigurationError, ProviderRegistry, type ModelConfigurationStore, type ProviderCredentials } from "../../src/provider/index.ts";
+import { emptyModelConfiguration, ModelConfiguration, ModelConfigurationError, ProviderRegistry, type CompletionRequest, type ModelConfigurationStore, type ProviderCredentials } from "../../src/provider/index.ts";
 import { FileModelConfigurationStore, openSqliteStorage } from "../../src/storage/index.ts";
 import { LocalSecretStore } from "../../src/secrets/index.ts";
 import { RunService } from "../../src/runs/index.ts";
@@ -175,6 +175,7 @@ test("DeepSeek rejects missing credentials and incompatible policies without wri
   for (const parameters of [{ verbosity: "high" as const }, { thinkingBudgetTokens: 1024 }, { reasoningEffort: "medium" as const }]) {
     await assert.rejects(() => api.client.savePolicy({ name: "Invalid", providerId: provider.id, model: "test-model", parameters }), /DeepSeek/);
   }
+  await assert.rejects(() => api.client.savePolicy({ name: "Invalid", providerId: provider.id, model: "test-model", parameters: { vertexSafetySettings: [] } }), /仅 Google Vertex AI/);
   assert.equal(remote.requests.length, 0);
   assert.equal((await api.metadata.load()).policies.length, 0);
 
@@ -251,7 +252,7 @@ test("test-and-discover never saves drafts; key edits retain, replace and clear 
   assert.deepEqual(await readdir(resolve(api.directory, "secrets")), []);
 });
 
-test("Vertex validates, preserves and updates the original service account JSON", async t => {
+test("Vertex persists service account JSON and applies the saved model strategy to runs", async t => {
   const { privateKey } = generateKeyPairSync("rsa", {
     modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" },
     publicKeyEncoding: { type: "spki", format: "pem" },
@@ -269,6 +270,7 @@ test("Vertex validates, preserves and updates the original service account JSON"
     { id: "gemini-4-argon", name: "Gemini 4 Argon" },
   ];
   const discoveries: { projectId: string; location: unknown; keyId?: string }[] = [];
+  const completions: CompletionRequest[] = [];
   const registry = () => new ProviderRegistry([{
     protocol: "google-vertex",
     create({ id, protocol, settings, serviceAccount }) {
@@ -281,7 +283,13 @@ test("Vertex validates, preserves and updates the original service account JSON"
           return models;
         },
         complete: async () => { throw new Error("Unexpected model invocation"); },
-        stream: async function* () { throw new Error("Unexpected model invocation"); },
+        stream: async function* (request) {
+          completions.push(request);
+          yield { type: "done", result: {
+            providerId: id, model: request.model, finishReason: "stop",
+            message: { role: "assistant", content: [{ type: "text", text: "Fixture reply." }] },
+          } };
+        },
       };
     },
   }]);
@@ -343,11 +351,33 @@ test("Vertex validates, preserves and updates the original service account JSON"
   await assert.rejects(() => api.client.savePolicy({ ...policyInput, model: models[1]!.id }), /思考强度可选 low、medium、high/);
   const policy = await api.client.savePolicy(policyInput);
   assert.deepEqual(policy.parameters, parameters);
+  const filter = { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_ONLY_HIGH", method: "PROBABILITY" } as const;
+  for (const vertexSafetySettings of [
+    [filter, filter], [{ ...filter, category: "unknown" }],
+    [{ ...filter, threshold: "DEFAULT" }], [{ ...filter, method: "unknown" }],
+  ]) {
+    const response = await api.request(`/model-policies/${policy.id}`, "PUT", {
+      ...policyInput, parameters: { ...parameters, vertexSafetySettings },
+    });
+    assert.equal(response.status, 400);
+  }
+  assert.deepEqual((await api.client.modelSettings()).policies.find(item => item.id === policy.id)?.parameters, parameters);
+  const explicitParameters = { ...parameters, includeThoughts: false, vertexSafetySettings: [filter] };
+  const updatedPolicy = await api.client.savePolicy({ ...policyInput, parameters: explicitParameters }, policy.id);
+  assert.deepEqual(updatedPolicy.parameters, explicitParameters);
   await api.client.setUsage("default", { primaryPolicyId: policy.id });
   const restoredPolicy = new ModelConfiguration(registry(), api.metadata, api.credentials);
   await restoredPolicy.initialize();
-  assert.deepEqual(restoredPolicy.resolve("chat").policy.parameters, parameters);
+  assert.deepEqual(restoredPolicy.resolve("chat").policy.parameters, explicitParameters);
   assert.equal(restoredPolicy.resolve("chat").policy.maxTokensField, undefined);
+  const conversation = await api.client.createConversation();
+  const submitted = await api.client.submit(conversation.id, { requestId: randomUUID(), text: "Hello." });
+  await api.client.follow({ scope: "conversation", id: submitted.id }, AbortSignal.timeout(3_000), () => {});
+  const run = api.service.run(submitted.id);
+  assert.equal(run.status, "completed");
+  assert.deepEqual(run.policy?.parameters, explicitParameters);
+  assert.equal(completions.length, 1);
+  assert.deepEqual(completions[0]?.vertexSafetySettings, [filter]);
 
   const liveConnection = api.registry.get(saved.id);
   const savedMetadata = await readFile(api.metadata.path, "utf8");
@@ -457,6 +487,8 @@ test("three layers are independent, validate references, and reject unavailable 
     { ...policyInput, parameters: { temperature: 0.2 } }, { ...policyInput, parameters: { topP: 0.8 } },
     { ...policyInput, parameters: { maxOutputTokens: 1.2 } }, { ...policyInput, parameters: { unsupported: true } },
     { ...policyInput, parameters: { thinkingEnabled: "true" } },
+    { ...policyInput, parameters: { includeThoughts: false } },
+    { ...policyInput, parameters: { vertexSafetySettings: [{ category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_ONLY_HIGH" }] } },
     { ...policyInput, parameters: { reasoningEffort: "invalid" } },
     { ...policyInput, parameters: { thinkingBudgetTokens: 0 } },
     { ...policyInput, parameters: { thinkingBudgetTokens: 1.2 } },

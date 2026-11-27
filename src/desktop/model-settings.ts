@@ -2,6 +2,7 @@ import { DeepSeekModelParametersSchema, ModelPolicyInputSchema, ModelUsageSchema
 import type { BridgeResult, DesktopBridge } from "./bridge.ts";
 import { modelParameterSummary } from "./model-parameters.ts";
 import { ProviderForm, VERTEX_PROVIDER_LABEL } from "./provider-form.ts";
+import { VertexSafetyForm } from "./vertex-safety-form.ts";
 
 const usageNames: Record<ModelUsage, string> = { default: "主策略", chat: "普通会话", title: "标题生成" };
 
@@ -28,6 +29,7 @@ export class ModelSettings {
     policyModelSection: element<HTMLElement>("policy-model-section"), policyConfiguration: element<HTMLElement>("policy-configuration"),
     policyHint: element<HTMLElement>("policy-model-hint"), maxTokens: element<HTMLInputElement>("policy-max-tokens"),
     thinkingEnabled: element<HTMLSelectElement>("policy-thinking-enabled"), reasoningEffort: element<HTMLSelectElement>("policy-reasoning-effort"),
+    includeThoughts: element<HTMLSelectElement>("policy-include-thoughts"), includeThoughtsField: element<HTMLElement>("policy-include-thoughts-field"),
     thinkingBudget: element<HTMLInputElement>("policy-thinking-budget"), verbosity: element<HTMLSelectElement>("policy-verbosity"),
     thinkingEnabledField: element<HTMLElement>("policy-thinking-enabled-field"), budgetField: element<HTMLElement>("policy-thinking-budget-field"),
     verbosityField: element<HTMLElement>("policy-verbosity-field"),
@@ -40,6 +42,7 @@ export class ModelSettings {
     confirmDelete: element<HTMLButtonElement>("confirm-model-delete"), cancelDelete: element<HTMLButtonElement>("cancel-model-delete"),
   };
   readonly #providerForm = new ProviderForm();
+  readonly #vertexSafetyForm = new VertexSafetyForm(element<HTMLDetailsElement>("policy-vertex-safety"));
   readonly #bridge: DesktopBridge;
   readonly #onChanged: () => Promise<void>;
   readonly #onBusyChanged: () => void;
@@ -93,6 +96,8 @@ export class ModelSettings {
     ui.policyProvider.addEventListener("change", () => {
       ui.maxTokens.value = "";
       ui.thinkingEnabled.value = ui.reasoningEffort.value = ui.thinkingBudget.value = ui.verbosity.value = "";
+      ui.includeThoughts.value = "";
+      this.#vertexSafetyForm.restore();
       void this.#discoverModels();
     });
     ui.policyModel.addEventListener("change", () => { this.#feedback(); this.#controls(); });
@@ -150,6 +155,7 @@ export class ModelSettings {
     this.#policyEditing = undefined; this.#deleting = undefined;
     this.#providerForm.discard();
     this.#ui.policyForm.reset();
+    this.#vertexSafetyForm.restore();
     this.#ui.policyForm.hidden = true; this.#ui.deleteConfirmation.hidden = true;
     this.#renderUsages();
   }
@@ -212,7 +218,10 @@ export class ModelSettings {
     const parsed = ModelPolicyInputSchema.safeParse({ name: ui.policyName.value, providerId: ui.policyProvider.value, model: ui.policyModel.value, parameters: {
       ...(ui.maxTokens.value === "" ? {} : { maxOutputTokens: Number(ui.maxTokens.value) }),
       ...(ui.reasoningEffort.value === "" ? {} : { reasoningEffort: ui.reasoningEffort.value }),
-      ...(protocol === "google-vertex" ? {} : {
+      ...(protocol === "google-vertex" ? {
+        ...(ui.includeThoughts.value === "" ? {} : { includeThoughts: ui.includeThoughts.value === "true" }),
+        ...this.#vertexSafetyForm.input(),
+      } : {
         ...(ui.thinkingEnabled.value === "" ? {} : { thinkingEnabled: ui.thinkingEnabled.value === "true" }),
         ...(ui.thinkingBudget.value === "" ? {} : { thinkingBudgetTokens: Number(ui.thinkingBudget.value) }),
         ...(ui.verbosity.value === "" ? {} : { verbosity: ui.verbosity.value }),
@@ -242,8 +251,10 @@ export class ModelSettings {
     ui.maxTokens.value = policy?.parameters.maxOutputTokens?.toString() ?? "";
     ui.thinkingEnabled.value = policy?.parameters.thinkingEnabled?.toString() ?? "";
     ui.reasoningEffort.value = policy?.parameters.reasoningEffort ?? "";
+    ui.includeThoughts.value = policy?.parameters.includeThoughts?.toString() ?? "";
     ui.thinkingBudget.value = policy?.parameters.thinkingBudgetTokens?.toString() ?? "";
     ui.verbosity.value = policy?.parameters.verbosity ?? "";
+    this.#vertexSafetyForm.restore(policy?.parameters.vertexSafetySettings);
     this.#modelOptions([]); ui.policyForm.hidden = false; this.#controls(); ui.policyProvider.focus();
     if (policy) void this.#discoverModels(policy.model);
   }
@@ -369,6 +380,9 @@ export class ModelSettings {
     for (const control of this.#ui.policyConfiguration.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input,select")) control.disabled = this.busy || !hasModel;
     this.#ui.thinkingEnabledField.hidden = this.#ui.thinkingHint.hidden = vertex;
     this.#ui.thinkingEnabled.disabled = this.busy || !hasModel || vertex;
+    this.#ui.includeThoughtsField.hidden = !vertex;
+    this.#ui.includeThoughts.disabled = this.busy || !hasModel || !vertex;
+    this.#vertexSafetyForm.controls(vertex && hasModel, this.busy);
     this.#ui.budgetField.hidden = this.#ui.verbosityField.hidden = deepSeek || vertex;
     this.#ui.thinkingBudget.disabled = this.#ui.verbosity.disabled = this.busy || !hasModel || deepSeek || vertex;
     const efforts = deepSeek ? ["low", "high", "max"]

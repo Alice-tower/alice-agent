@@ -2,6 +2,9 @@ import {
 	type GenerateContentConfig,
 	type GenerateContentParameters,
 	GoogleGenAI,
+	HarmBlockMethod,
+	HarmBlockThreshold,
+	HarmCategory,
 	type HttpOptions,
 	ResourceScope,
 	type ThinkingConfig,
@@ -50,7 +53,13 @@ import { buildBaseOptions } from "./simple-options.ts";
 export interface GoogleVertexOptions extends StreamOptions {
 	toolChoice?: "auto" | "none" | "any" | { name: string };
 	topP?: number;
+	/** Controls thought summaries. Omit to use the service default. */
 	includeThoughts?: boolean;
+	safetySettings?: readonly {
+		category: keyof typeof HarmCategory;
+		threshold: keyof typeof HarmBlockThreshold;
+		method?: keyof typeof HarmBlockMethod;
+	}[];
 	thinking?: {
 		enabled: boolean;
 		budgetTokens?: number; // -1 for dynamic, 0 to disable
@@ -349,6 +358,7 @@ export const streamSimple: StreamFunction<"google-vertex", SimpleStreamOptions> 
 	if (usesGoogleThinkingLevel(model)) {
 		return stream(model, context, {
 			...base,
+			includeThoughts: true,
 			thinking: {
 				enabled: true,
 				level: toGoogleThinkingLevel(resolvedLevel),
@@ -358,6 +368,7 @@ export const streamSimple: StreamFunction<"google-vertex", SimpleStreamOptions> 
 
 	return stream(model, context, {
 		...base,
+		includeThoughts: true,
 		thinking: {
 			enabled: true,
 			budgetTokens: getGoogleBudget(model, resolvedLevel, options.thinkingBudgets),
@@ -507,6 +518,13 @@ function buildParams(
 	const config: GenerateContentConfig = {
 		automaticContinuation: false, // The adapter uses v1 and returns one stream segment.
 		...(Object.keys(generationConfig).length > 0 && generationConfig),
+		...(options.safetySettings?.length && {
+			safetySettings: options.safetySettings.map(({ category, threshold, method }) => ({
+				category: HarmCategory[category],
+				threshold: HarmBlockThreshold[threshold],
+				...(method !== undefined && { method: HarmBlockMethod[method] }),
+			})),
+		}),
 		...(systemInstruction && { systemInstruction: sanitizeSurrogates(systemInstruction) }),
 		...(currentTools.length > 0 && {
 			tools: convertTools(currentTools, false, supportsStrictMode),
@@ -520,7 +538,8 @@ function buildParams(
 	};
 
 	if (options.thinking?.enabled && model.reasoning) {
-		const thinkingConfig: ThinkingConfig = { includeThoughts: true };
+		const thinkingConfig: ThinkingConfig = {};
+		if (options.includeThoughts !== undefined) thinkingConfig.includeThoughts = options.includeThoughts;
 		if (options.thinking.level !== undefined) {
 			thinkingConfig.thinkingLevel = toGoogleSdkThinkingLevel(options.thinking.level);
 		} else if (options.thinking.budgetTokens !== undefined) {
@@ -529,8 +548,8 @@ function buildParams(
 		config.thinkingConfig = thinkingConfig;
 	} else if (model.reasoning && options.thinking && !options.thinking.enabled) {
 		config.thinkingConfig = getDisabledGoogleThinkingConfig(model);
-	} else if (model.reasoning && options.includeThoughts) {
-		config.thinkingConfig = { includeThoughts: true };
+	} else if (model.reasoning && options.includeThoughts !== undefined) {
+		config.thinkingConfig = { includeThoughts: options.includeThoughts };
 	}
 
 	if (options.signal) {

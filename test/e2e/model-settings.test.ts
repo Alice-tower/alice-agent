@@ -34,7 +34,8 @@ test("desktop manages backend developer options, suppliers, reusable model polic
     else sse(response, [chunk({ reasoning_content: "先分析。" }), chunk({ content: "DeepSeek 策略已生效。" }, "stop")]);
   });
   const startBackend = async () => {
-    const processHandle = spawn(process.execPath, [resolve("dist/backend/main.js")], {
+    const vertexCatalog = new URL("./fixtures/vertex-catalog.ts", import.meta.url).href;
+    const processHandle = spawn(process.execPath, ["--import", vertexCatalog, resolve("dist/backend/main.js")], {
       env: { ...process.env, ALICE_HOST: "127.0.0.1", ALICE_PORT: "0", ALICE_ACCESS_TOKEN: token, ALICE_DATA_DIR: directory, ALICE_SECRETS_DIR: resolve(directory, "secrets") },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -81,11 +82,6 @@ test("desktop manages backend developer options, suppliers, reusable model polic
         response.writeHead(200, { "content-type": "application/json" });
         response.end(JSON.stringify(vertexModels));
       });
-      return;
-    }
-    if (mockVertexDiscovery && request.method === "GET" && request.url === `${apiPath}/providers/${vertexProviderId}/models`) {
-      response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify(vertexModels));
       return;
     }
     const settingsRead = request.method === "GET" && request.url === `${apiPath}/model-settings`;
@@ -517,7 +513,7 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await page.getByTestId("save-usage-chat").click(); await idle();
   assert.doesNotMatch(await readFile(resolve(directory, "model-settings.json"), "utf8"), /deepseek-e2e-key/);
 
-  // Save and reload the synthetic service account through the real backend; mock Google discovery at the proxy.
+  // Save and reload the synthetic service account through the real backend and fixture catalog.
   await tab("供应商");
   await page.getByTestId("add-provider").click();
   await page.getByTestId("provider-protocol").selectOption("google-vertex");
@@ -586,6 +582,27 @@ test("desktop manages backend developer options, suppliers, reusable model polic
     assert.ok(await page.getByTestId(field).isDisabled());
   }
   const vertexEffort = page.getByTestId("policy-reasoning-effort");
+  const thoughtSummaries = page.getByTestId("policy-include-thoughts");
+  assert.ok(await thoughtSummaries.isVisible());
+  assert.equal(await thoughtSummaries.inputValue(), "");
+  assert.deepEqual(await thoughtSummaries.locator("option").allTextContents(), ["跟随服务", "开启", "关闭"]);
+  await thoughtSummaries.selectOption("false");
+  const safetyForm = page.getByTestId("policy-vertex-safety");
+  const safetySummary = safetyForm.locator("summary");
+  assert.ok(await safetySummary.isVisible());
+  assert.equal(await safetyForm.getAttribute("open"), null);
+  await safetySummary.click();
+  assert.deepEqual(await safetyForm.locator("legend").allTextContents(), ["骚扰", "仇恨言论", "露骨色情", "危险内容"]);
+  const harassment = safetyForm.getByRole("group", { name: "骚扰" });
+  const dangerousContent = safetyForm.getByRole("group", { name: "危险内容" });
+  const harassmentThreshold = harassment.getByLabel("拦截阈值");
+  const harassmentMethod = harassment.getByLabel("评分方式");
+  const dangerousThreshold = dangerousContent.getByLabel("拦截阈值");
+  assert.equal(await harassmentThreshold.inputValue(), "");
+  assert.ok(await harassmentMethod.isDisabled());
+  await harassmentThreshold.selectOption("BLOCK_ONLY_HIGH");
+  await harassmentMethod.selectOption("SEVERITY");
+  await dangerousThreshold.selectOption("BLOCK_MEDIUM_AND_ABOVE");
   const visibleEfforts = () => vertexEffort.evaluate((select: HTMLSelectElement) =>
     [...select.options].filter(option => !option.hidden && !option.disabled).map(option => option.value));
   assert.ok(await vertexEffort.isVisible());
@@ -594,6 +611,8 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await page.getByTestId("policy-model").selectOption("gemini-4-argon");
   assert.deepEqual(await visibleEfforts(), ["", "low", "medium", "high"]);
   assert.equal(await vertexEffort.inputValue(), "");
+  assert.equal(await thoughtSummaries.inputValue(), "false");
+  assert.equal(await harassmentThreshold.inputValue(), "BLOCK_ONLY_HIGH");
   await page.getByTestId("policy-model").selectOption("gemini-4-neon");
   await vertexEffort.selectOption("xhigh");
   await page.getByTestId("policy-name").fill("Gemini 4 深度思考");
@@ -601,7 +620,50 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await page.getByTestId("save-policy").click(); await idle();
   assert.match(await page.getByTestId("model-feedback").textContent() ?? "", /503/);
   assert.equal(await vertexEffort.inputValue(), "xhigh");
+  assert.equal(await thoughtSummaries.inputValue(), "false");
+  assert.equal(await harassmentMethod.inputValue(), "SEVERITY");
   assert.ok(await page.getByTestId("policy-max-tokens").isVisible());
+  await page.getByTestId("save-policy").click(); await idle();
+  await page.getByTestId("policy-form").waitFor({ state: "hidden" });
+  const vertexPolicy = (await state()).policies.find(policy => policy.providerId === vertex.id);
+  assert.ok(vertexPolicy);
+  assert.deepEqual(vertexPolicy.parameters.vertexSafetySettings, [
+    { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_ONLY_HIGH", method: "SEVERITY" },
+    { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_MEDIUM_AND_ABOVE" },
+  ]);
+  assert.match(await page.getByTestId("policy-list").innerText(), /内容安全过滤.*骚扰.*危险内容/);
+
+  const editVertexPolicy = page.getByRole("button", { name: "编辑策略 Gemini 4 深度思考", exact: true });
+  await editVertexPolicy.click(); await idle();
+  assert.equal(await safetyForm.getAttribute("open"), null);
+  await safetySummary.click();
+  assert.equal(await harassmentThreshold.inputValue(), "BLOCK_ONLY_HIGH");
+  assert.equal(await harassmentMethod.inputValue(), "SEVERITY");
+  assert.equal(await dangerousThreshold.inputValue(), "BLOCK_MEDIUM_AND_ABOVE");
+  assert.equal(await dangerousContent.getByLabel("评分方式").inputValue(), "");
+  await harassmentThreshold.selectOption("");
+  assert.ok(await harassmentMethod.isDisabled());
+  assert.equal(await harassmentMethod.inputValue(), "");
+  await dangerousThreshold.selectOption("");
+  await page.getByTestId("save-policy").click(); await idle();
+  await page.getByTestId("policy-form").waitFor({ state: "hidden" });
+  assert.deepEqual((await state()).policies.find(policy => policy.id === vertexPolicy.id)?.parameters,
+    { reasoningEffort: "xhigh", includeThoughts: false });
+
+  await editVertexPolicy.click(); await idle();
+  await safetySummary.click();
+  await harassmentThreshold.selectOption("BLOCK_LOW_AND_ABOVE");
+  await page.getByTestId("policy-provider").selectOption(deepProvider.id); await idle();
+  await page.getByTestId("policy-model").selectOption("deepseek-v4-pro");
+  assert.ok(!await thoughtSummaries.isVisible());
+  assert.ok(await thoughtSummaries.isDisabled());
+  assert.ok(!await safetyForm.isVisible());
+  assert.ok(await safetyForm.locator("select").first().isDisabled());
+  await page.getByTestId("policy-provider").selectOption(vertex.id); await idle();
+  await page.getByTestId("policy-model").selectOption(vertexModels[0]!.id);
+  assert.equal(await thoughtSummaries.inputValue(), "");
+  await safetySummary.click();
+  assert.equal(await harassmentThreshold.inputValue(), "");
   await page.locator("#cancel-policy").click();
 
   await application.close(); await backend.stop();
@@ -611,8 +673,10 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   assert.equal((await restoredClient.connect()).status, "connected");
   assert.deepEqual(await restoredClient.developerSettings(), { clientSessionTimeoutSeconds: 45 });
   const restored = await restoredClient.modelSettings();
-  assert.equal(restored.providers.length, 3); assert.equal(restored.policies.length, 2);
+  assert.equal(restored.providers.length, 3); assert.equal(restored.policies.length, 3);
   assert.deepEqual(restored.providers.find(provider => provider.id === vertex.id), vertex);
+  assert.deepEqual(restored.policies.find(policy => policy.id === vertexPolicy.id)?.parameters,
+    { reasoningEffort: "xhigh", includeThoughts: false });
   assert.equal(restored.providers.find(provider => provider.id === deepProvider.id)?.protocol, "deepseek");
   assert.equal(restored.policies.find(policy => policy.id === deepPolicy.id)?.parameters.reasoningEffort, "max");
   assert.equal(restored.usages.find((usage: { usage: string }) => usage.usage === "chat")?.primaryPolicyId, null);

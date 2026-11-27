@@ -20,6 +20,8 @@ export function providerBridge(request: RuntimeRequest, services: RuntimeService
           tools: declaredTools(getCurrentTools(context.messages)),
           maxOutputTokens: request.maxOutputTokens,
           thinkingEnabled: request.thinkingEnabled, reasoningEffort: request.reasoningEffort,
+          includeThoughts: request.includeThoughts,
+          ...(request.vertexSafetySettings !== undefined && { vertexSafetySettings: request.vertexSafetySettings }),
           thinkingBudgetTokens: request.thinkingBudgetTokens, verbosity: request.verbosity,
         }, { signal, timeoutMs: request.timeoutMs ?? 120_000 })[Symbol.asyncIterator]();
         let started = false;

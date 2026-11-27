@@ -115,12 +115,14 @@ class GoogleVertexProvider implements LlmProvider {
     const parameters = vertexModelParametersSchema(request.model).safeParse({
       maxOutputTokens: request.maxOutputTokens,
       thinkingEnabled: request.thinkingEnabled, reasoningEffort: request.reasoningEffort,
+      includeThoughts: request.includeThoughts,
+      vertexSafetySettings: request.vertexSafetySettings,
       thinkingBudgetTokens: request.thinkingBudgetTokens, verbosity: request.verbosity,
     });
     if (!parameters.success || !modelId.safeParse(request.model).success) {
       throw new ProviderError("invalid-request", this.id, "Unsupported Gemini model ID or generation parameters.");
     }
-    const effort = parameters.data.reasoningEffort;
+    const { reasoningEffort: effort, includeThoughts, vertexSafetySettings } = parameters.data;
 
     const life = operation(this.id, this.#timeoutMs, options);
     const toolNames = new Set(request.tools?.map(tool => tool.name));
@@ -139,7 +141,7 @@ class GoogleVertexProvider implements LlmProvider {
         contextWindow: Number.MAX_SAFE_INTEGER, maxTokens: Number.MAX_SAFE_INTEGER,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         ...knownModel, provider: this.id,
-        reasoning: effort !== undefined || supportsThinking,
+        reasoning: effort !== undefined || includeThoughts !== undefined || supportsThinking,
       };
       const context = normalizeContext({
         messages: toPiMessages(request.messages, model, this.#projectId),
@@ -149,7 +151,8 @@ class GoogleVertexProvider implements LlmProvider {
         client: this.#client,
         signal: life.signal,
         maxRetries: 0,
-        includeThoughts: true,
+        includeThoughts,
+        safetySettings: vertexSafetySettings,
         ...(effort !== undefined && { thinking: { enabled: true, level: thinkingLevels[effort] } }),
         maxTokens: request.maxOutputTokens,
         toolChoice: request.toolChoice === "required" ? "any" : request.toolChoice,

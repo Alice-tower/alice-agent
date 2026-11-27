@@ -121,6 +121,11 @@
 .provider-advanced summary{cursor:pointer}
 .policy-parameters{border-top:1px solid #e3e9db;margin:22px 0;padding-top:18px}
 .policy-parameters h4{font-size:13px;font-weight:500;color:#5d7250;margin:0 0 7px}
+.vertex-safety{margin-top:16px;padding:12px 14px;border:1px solid #e0e6d8;border-radius:9px}
+.vertex-safety>summary{cursor:pointer;color:#5d7250;font-size:13px}
+.vertex-safety-row{min-width:0;margin:12px 0 0;padding:0;border:0}
+.vertex-safety-row legend{padding:0;color:#5a6b4e;font-size:12px;font-weight:600}
+.vertex-safety-row select{min-width:0}
 .model-section-description{font-size:12px;line-height:1.9;color:#8b997e;margin:0 0 20px}
 .model-usages{display:grid;gap:10px}
 .usage-card{padding:14px 16px}

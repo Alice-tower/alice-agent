@@ -11,9 +11,17 @@ Google Vertex AI (Gemini) 供应商使用 Google Cloud Gemini Enterprise Agent P
 
 模型策略可配置输出 Token 上限和思考强度。Gemini 4 的思考强度可选低、中、高，Neon 和 Hydrogen 还提供更高档。留空时使用模型默认值。选定档位后，后端发送 Gemini 的 `generationConfig.thinkingConfig.thinkingLevel`。 [Google 思考档位](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking)
 
+「返回思考摘要」默认跟随 Gemini，推理请求省略 `generationConfig.thinkingConfig.includeThoughts`。明确选择开启或关闭时发送对应的布尔值。选项只控制返回的摘要，思考强度独立配置。Gemini 返回的摘要在对话的「思考过程」折叠区展示。 [Google 思考摘要](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking#view-thought-summaries)
+
 Gemini 返回的思考签名随其所在的正文、思考或工具调用片段保存。在同一供应商、模型和 Google Cloud 项目下续接时，后端按原片段回传签名，包括带签名的空文本。 [Google 思考签名规范](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking/thought-signatures)
 
 目录按 Google 发布者路径获取模型，从资源名中提取 ID 并去重。模型 ID 须包含 `gemini`，专用型号仍按名称片段排除。ID 中 `gemini` 或 `gemini-` 后紧跟数字时，以该数字作为主版本，要求至少为 4。无版本号的别名继续适用其余规则。目录和推理入口复用同一模型 ID 校验，旧版策略可编辑并重新选择模型。
+
+## 内容安全过滤
+
+Vertex 策略可为骚扰、仇恨言论、露骨色情和危险内容分别配置拦截阈值及评分方式。各类别默认跟随服务，后端仅将手动配置的类别写入流式请求顶层的 `safetySettings`。评分方式也可独立跟随服务。
+
+阈值支持低、中、高三档最低拦截等级。`BLOCK_NONE` 保留评分而不执行该类可配置拦截，`OFF` 关闭该类可配置过滤并省略其元数据。Vertex 的内置安全规则仍然生效。实际请求由 Vertex 按所选模型和项目校验。 [Google 安全过滤说明](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/capabilities/configure-safety-filters)
 
 ## 代理
 

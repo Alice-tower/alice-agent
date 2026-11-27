@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const API_VERSION = 5;
+export const API_VERSION = 7;
 export const API_VERSION_MISMATCH = "version-mismatch";
 export const CLIENT_HEARTBEAT_INTERVAL_MS = 10_000;
 export const DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS = 30;
@@ -49,10 +49,26 @@ export const ProviderListSchema = z.array(ProviderDetailsSchema);
 export type ProviderInput = z.infer<typeof ProviderInputSchema>;
 export type ProviderTestInput = z.infer<typeof ProviderTestInputSchema>;
 export type ProviderDetails = z.infer<typeof ProviderDetailsSchema>;
+
+const VertexSafetySettingSchema = z.strictObject({
+  category: z.enum([
+    "HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH",
+    "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT",
+  ]),
+  threshold: z.enum(["BLOCK_LOW_AND_ABOVE", "BLOCK_MEDIUM_AND_ABOVE", "BLOCK_ONLY_HIGH", "BLOCK_NONE", "OFF"]),
+  method: z.enum(["PROBABILITY", "SEVERITY"]).optional(),
+});
+export type VertexSafetySetting = z.infer<typeof VertexSafetySettingSchema>;
+export const VertexSafetySettingsSchema = z.array(VertexSafetySettingSchema)
+  .max(VertexSafetySettingSchema.shape.category.options.length)
+  .refine(settings => new Set(settings.map(setting => setting.category)).size === settings.length, "内容安全过滤类别不能重复。");
+
 export const ModelParametersSchema = z.strictObject({
   maxOutputTokens: z.number().int().min(1).max(2_147_483_647).optional(),
   thinkingEnabled: z.boolean().optional(),
   reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
+  includeThoughts: z.boolean().optional(),
+  vertexSafetySettings: VertexSafetySettingsSchema.optional(),
   thinkingBudgetTokens: z.number().int().min(1).max(2_147_483_647).optional(),
   verbosity: z.enum(["low", "medium", "high"]).optional(),
 }).refine(value => value.thinkingEnabled !== false || (value.reasoningEffort === undefined && value.thinkingBudgetTokens === undefined), {
@@ -61,7 +77,12 @@ export const ModelParametersSchema = z.strictObject({
 export const ModelPolicyInputSchema = z.strictObject({
   name: z.string().trim().min(1).max(80), providerId: z.uuid(), model: z.string().trim().min(1).max(256), parameters: ModelParametersSchema,
 });
-export const DeepSeekModelParametersSchema = ModelParametersSchema.refine(value => value.thinkingBudgetTokens === undefined && value.verbosity === undefined, {
+export const ChatModelParametersSchema = ModelParametersSchema.refine(value => value.includeThoughts === undefined, {
+  message: "仅 Google Vertex AI 支持配置返回思考摘要。", path: ["includeThoughts"],
+}).refine(value => value.vertexSafetySettings === undefined, {
+  message: "仅 Google Vertex AI 支持配置内容安全过滤。", path: ["vertexSafetySettings"],
+});
+export const DeepSeekModelParametersSchema = ChatModelParametersSchema.refine(value => value.thinkingBudgetTokens === undefined && value.verbosity === undefined, {
   message: "DeepSeek 不支持配置思考 Token 预算和回答详略，请将它们留空。",
 }).refine(value => value.reasoningEffort === undefined || ["low", "high", "max"].includes(value.reasoningEffort), {
   message: "DeepSeek 思考强度请选择 low、high 或 max。", path: ["reasoningEffort"],

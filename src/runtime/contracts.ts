@@ -1,4 +1,4 @@
-import type { AssistantMessage, JsonObject, LlmProvider, ProviderMessage, ToolDefinition } from "../provider/index.ts";
+import type { AssistantMessage, CompletionRequest, JsonObject, LlmProvider, ProviderMessage, ToolDefinition } from "../provider/index.ts";
 
 export interface RuntimeTool extends ToolDefinition {
   execute(args: JsonObject, signal: AbortSignal): Promise<string>;
@@ -11,6 +11,8 @@ export interface RuntimeRequest {
   maxOutputTokens?: number;
   thinkingEnabled?: boolean;
   reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+  includeThoughts?: boolean;
+  vertexSafetySettings?: CompletionRequest["vertexSafetySettings"];
   thinkingBudgetTokens?: number;
   verbosity?: "low" | "medium" | "high";
   timeoutMs?: number;

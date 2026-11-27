@@ -54,6 +54,7 @@ test("DeepSeek rejects unsupported parameters before any upstream call", async t
   for (const parameters of [
     { verbosity: "low" as const }, { thinkingBudgetTokens: 1024 }, { reasoningEffort: "medium" as const },
     { reasoningEffort: "minimal" as const }, { reasoningEffort: "xhigh" as const },
+    { vertexSafetySettings: [{ category: "HARM_CATEGORY_HARASSMENT" as const, threshold: "BLOCK_ONLY_HIGH" as const }] },
   ]) {
     await assert.rejects(() => provider.complete({ ...request, ...parameters }), error => error instanceof ProviderError && error.code === "invalid-request");
   }

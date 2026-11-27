@@ -92,6 +92,12 @@ class OpenAIChatProvider implements LlmProvider {
 
   async *stream(input: CompletionRequest, options?: RequestOptions): AsyncGenerator<ProviderEvent> {
     const request = parseRequest(input, this.id);
+    if (request.includeThoughts !== undefined) {
+      throw new ProviderError("invalid-request", this.id, "Chat Completions does not support configuring thought summaries.");
+    }
+    if (request.vertexSafetySettings !== undefined) {
+      throw new ProviderError("invalid-request", this.id, "Vertex safety settings are only supported with Google Vertex AI.");
+    }
     const deepSeek = this.protocol === "deepseek";
     if (deepSeek) {
       const { model: _model, messages: _messages, tools: _tools, toolChoice: _choice, ...parameters } = request;

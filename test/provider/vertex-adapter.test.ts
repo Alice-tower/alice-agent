@@ -18,6 +18,12 @@ const request: CompletionRequest = {
   model: "gemini-4-neon", messages: [{ role: "user", content: "What time is it?" }],
   tools: [{ name: "time", description: "Get the time", parameters: { type: "object" } }],
 };
+const safetySettings = [
+  { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_MEDIUM_AND_ABOVE", method: "SEVERITY" },
+  { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_ONLY_HIGH", method: "PROBABILITY" },
+  { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
+  { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "OFF" },
+] satisfies CompletionRequest["vertexSafetySettings"];
 const toolSignature = "dG9vbC1zaWduYXR1cmU=";
 const reply = (content: unknown) => Response.json(content);
 const sse = (...chunks: unknown[]) => new Response(chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join(""), {
@@ -132,7 +138,7 @@ test("Vertex streams native tool calls and replays their signatures while reusin
         ] } }], usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 2, thoughtsTokenCount: 3, totalTokenCount: 17 },
       });
     }
-    assert.equal(body.generationConfig.thinkingBudget, undefined);
+    assert.equal(body.generationConfig?.thinkingConfig, undefined);
     assert.deepEqual(body.contents[1], { role: "model", parts: [
       { text: "I need the time.", thought: true },
       { functionCall: { id: "call-1", name: "time", args: {} }, thoughtSignature: toolSignature },
@@ -142,7 +148,7 @@ test("Vertex streams native tool calls and replays their signatures while reusin
   });
   const provider = googleVertexAdapter.create(fixture);
   const events: ProviderEvent[] = [];
-  for await (const event of provider.stream({ ...request, toolChoice: { name: "time" }, maxOutputTokens: 64 })) events.push(event);
+  for await (const event of provider.stream({ ...request, toolChoice: { name: "time" }, maxOutputTokens: 64, includeThoughts: true })) events.push(event);
   assert.deepEqual(events.map(event => event.type), ["start", "reasoning-delta", "tool-call-delta", "tool-call", "done"]);
   const tail = events.at(-1);
   assert.ok(tail?.type === "done");
@@ -191,9 +197,8 @@ test("Vertex replays thought signatures on their original text parts, including 
   assert.equal(requests, 2);
 });
 
-test("Vertex sends explicit thinking levels for eligible Gemini 4 models", async t => {
-  const defaults = { includeThoughts: true };
-  const payloads: { generationConfig: unknown }[] = [];
+test("Vertex sends thinking levels and thought summary preferences independently", async t => {
+  const payloads: { generationConfig?: { thinkingConfig?: unknown } }[] = [];
   mockGoogle(t, (_url, init) => {
     payloads.push(JSON.parse(String(init.body)));
     return sse({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Done." }] } }] });
@@ -207,14 +212,63 @@ test("Vertex sends explicit thinking levels for eligible Gemini 4 models", async
     { model: "gemini-4-neon", reasoningEffort: "xhigh" },
     { model: "gemini-4-hydrogen", reasoningEffort: "xhigh" },
     { model: "gemini-flash-001", reasoningEffort: "low" },
+    { model: "gemini-4-neon", includeThoughts: true },
+    { model: "gemini-4-neon", includeThoughts: false },
+    { model: "gemini-4-neon", reasoningEffort: "xhigh", includeThoughts: true },
+    { model: "gemini-4-argon", reasoningEffort: "medium", includeThoughts: false },
   ] as const;
   for (const selection of selections) await provider.complete({ ...request, ...selection });
-  assert.deepEqual(payloads.map(payload => payload.generationConfig), [
-    { thinkingConfig: defaults },
-    ...["LOW", "MEDIUM", "HIGH", "XHIGH", "XHIGH", "LOW"].map(thinkingLevel => ({
-      thinkingConfig: { ...defaults, thinkingLevel },
-    })),
+  assert.deepEqual(payloads.map(payload => payload.generationConfig?.thinkingConfig), [
+    undefined,
+    ...["LOW", "MEDIUM", "HIGH", "XHIGH", "XHIGH", "LOW"].map(thinkingLevel => ({ thinkingLevel })),
+    { includeThoughts: true },
+    { includeThoughts: false },
+    { thinkingLevel: "XHIGH", includeThoughts: true },
+    { thinkingLevel: "MEDIUM", includeThoughts: false },
   ]);
+});
+
+test("Vertex sends only explicit safety settings alongside generationConfig", async t => {
+  const payloads: Record<string, unknown>[] = [];
+  mockGoogle(t, (_url, init) => {
+    payloads.push(JSON.parse(String(init.body)));
+    return sse({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Done." }] } }] });
+  });
+  const provider = googleVertexAdapter.create(fixture);
+  for (const vertexSafetySettings of [undefined, [], safetySettings.slice(0, 3), safetySettings]) {
+    await provider.complete({ ...request, reasoningEffort: "medium", vertexSafetySettings });
+  }
+  assert.deepEqual(payloads.map(payload => Object.hasOwn(payload, "safetySettings")), [false, false, true, true]);
+  assert.deepEqual(payloads.map(payload => payload.safetySettings), [undefined, undefined, safetySettings.slice(0, 3), safetySettings]);
+  assert.deepEqual(payloads[3]?.generationConfig, { thinkingConfig: { thinkingLevel: "MEDIUM" } });
+});
+
+test("Vertex safety settings leave standard response errors unchanged", async t => {
+  const cases = [
+    {
+      reply: () => sse({ promptFeedback: { blockReason: "PROHIBITED_CONTENT", blockReasonMessage: "private upstream details" } }),
+      error: { code: "protocol", message: "Google Vertex completion failed." },
+    },
+    {
+      reply: () => sse({ candidates: [{ finishReason: "SAFETY" }] }),
+      error: { code: "protocol", message: "Google Vertex completion failed." },
+    },
+    {
+      reply: () => Response.json({ error: { code: 400, status: "INVALID_ARGUMENT", message: "private upstream details" } }, { status: 400 }),
+      error: { code: "http", status: 400, message: "Provider request failed (HTTP 400)." },
+    },
+  ];
+  const responses = cases.flatMap(({ reply }) => [reply(), reply()]);
+  mockGoogle(t, () => {
+    const response = responses.shift();
+    assert.ok(response, "Unexpected Vertex request");
+    return response;
+  });
+  const provider = googleVertexAdapter.create(fixture);
+  for (const { error } of cases) {
+    await assert.rejects(provider.complete(request), error);
+    await assert.rejects(provider.complete({ ...request, vertexSafetySettings: safetySettings }), error);
+  }
 });
 
 test("Vertex cancels catalog requests while OAuth token acquisition is pending", async t => {
@@ -273,6 +327,8 @@ test("Vertex rejects unsupported models and settings and reports cloud errors wi
   await assert.rejects(provider.complete({ ...request, model: "gemini-4-argon", reasoningEffort: "xhigh" }), { code: "invalid-request" });
   await assert.rejects(provider.complete({ ...request, reasoningEffort: "minimal" }), { code: "invalid-request" });
   await assert.rejects(provider.complete({ ...request, reasoningEffort: "max" }), { code: "invalid-request" });
+  const repeatedSetting = safetySettings[0]!;
+  await assert.rejects(provider.complete({ ...request, vertexSafetySettings: [repeatedSetting, repeatedSetting] }), { code: "invalid-request" });
   assert.equal(tokenRequests(), 0);
   for (const operation of [() => provider.listModels(), () => provider.complete(request)]) {
     await assert.rejects(operation(), (error: unknown) => error instanceof ProviderError
