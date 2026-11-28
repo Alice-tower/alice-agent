@@ -12,6 +12,7 @@ import type { AgentRuntime } from "../../src/runtime/index.ts";
 import { ProviderRegistry } from "../../src/provider/index.ts";
 import { BackendClient } from "../../src/desktop/backend-client.ts";
 import { API_VERSION, CLIENT_SESSION_HEADER } from "../../src/api/contracts.ts";
+import { mockContext } from "./context-fixture.ts";
 import { memoryModelConfiguration } from "./model-fixture.ts";
 
 const token = "developer-settings-test-token-0123456789";
@@ -22,10 +23,11 @@ async function fixture(t: TestContext) {
   const sessions = new ClientSessions(() => now, new FileDeveloperSettingsStore(path)); await sessions.initialize();
   const { models } = await memoryModelConfiguration(new ProviderRegistry());
   const storage = openSqliteStorage(":memory:");
+  const context = await mockContext(storage.contextCatalog);
   const runtime: AgentRuntime = { async *run() { yield { type: "done", result: { status: "completed", messages: [], turns: 0 } }; } };
-  const service = new RunService({ store: storage.chat, models, tools: [], runtime });
-  const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, tools: [], runtime });
-  const server = createBackendServer({ token, sessions, service, persistentChat, models, toolNames: [] });
+  const service = new RunService({ store: storage.chat, models, context, runtime });
+  const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, context, runtime });
+  const server = createBackendServer({ token, sessions, service, persistentChat, models, context });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
   const baseUrl = `http://127.0.0.1:${address.port}`;

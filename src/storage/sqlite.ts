@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { ConversationSchema, RunIdSchema, RunSchema, type ChatMessage, type Conversation, type SubmitMessage } from "../api/contracts.ts";
+import type { UserMessagePrefix } from "../context/index.ts";
 import type { AssistantEvent, ToolInvocationUpdate } from "../run-execution/index.ts";
 import type { ToolInvocation } from "../runtime/index.ts";
-import { SqliteChatEvents, SqliteTextSchema } from "./chat-events.ts";
+import { SqliteChatEvents } from "./chat-events.ts";
 import type { ChatStore, RunRecord } from "./contracts.ts";
+import { SqliteTextSchema } from "./sqlite-text.ts";
 
 const newTitle = "新对话";
 const conversationFields = "session_id AS id, CAST(title AS BLOB) AS title, created_at AS createdAt, updated_at AS updatedAt";
@@ -72,9 +74,9 @@ export class SqliteChatStore implements ChatStore {
     return existing && { run: { ...existing.run, conversationId }, input: { requestId, text: existing.text } };
   }
 
-  startRun(run: Omit<RunRecord, "id">, input: SubmitMessage): RunRecord {
+  startRun(run: Omit<RunRecord, "id">, input: SubmitMessage, prefix?: UserMessagePrefix): RunRecord {
     const { conversationId } = run;
-    const started = this.#events(conversationId).startRun(run, input.text, () => {
+    const started = this.#events(conversationId).startRun(run, input.text, prefix, () => {
       this.#db.prepare("UPDATE session_chat_state SET title=? WHERE session_id=? AND title=?")
         .run(input.text.slice(0, 40), conversationId, newTitle);
     });

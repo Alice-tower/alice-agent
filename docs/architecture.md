@@ -12,14 +12,15 @@
 | `api` | 前后端共享的数据契约、协议版本与公共应用错误 | 业务逻辑、存储结构和第三方 SDK 类型留在所属模块 |
 | `backend` | 网络接入、连接认证、单端会话心跳与应用组装 | 模型循环、SQL 读写和对话续接由所属模块实现 |
 | `runs` | 普通多会话管理、任务编排、请求去重和历史续接 | 通过注入的类型端口访问存储和模型策略 |
-| `persistent-chat` | 单后端唯一的常驻对话入口、去重与上下文组装 | 多会话列表归 `runs`，存储和模型策略由启动入口注入 |
+| `persistent-chat` | 单后端唯一的常驻对话入口、去重与历史续接 | 多会话列表归 `runs`，存储和模型策略由启动入口注入 |
+| `context` | 管理系统提示词、会话历史、用户消息前置与工具目录，按用途组装初始消息并选择工具 | 对话入口提供用途和读取所属会话历史的入口，目录与用途配置由注入的存储端口持久化 |
 | `run-execution` | 两类对话复用的任务跟踪、执行事件处理、取消与公开快照 | 由对话入口决定会话归属和使用的模型策略 |
 | `runtime` | 单次任务的模型与工具循环、预算与超时控制、授权与工具登记握手 | 范围限于本次任务执行，持久会话和客户端连接由上层管理 |
 | `provider` | 三层模型配置管理、模型发现、单轮流式推理与协议差异隔离 | 多轮业务编排和工具执行由上层处理，凭据读取经注入端口完成 |
 | `tools` | 后端实际可执行能力（当前提供只读时间工具） | 工具执行经运行时授权，默认使用后端本地资源 |
-| `storage` | 持久化三层模型配置、开发者选项及两类对话的 SQLite 流水与状态 | 通过存储接口封装 SQLite，模型与工具调用由执行模块负责 |
+| `storage` | 持久化三层模型配置、开发者选项、上下文配置及两类对话的 SQLite 流水与状态 | 通过存储接口封装 SQLite 和配置文件，模型与工具调用由执行模块负责 |
 | `secrets` | 集中读写后端本地凭据并约束文件权限 | 模型协议和业务配置由调用方处理，凭据值仅供后端使用 |
-| `conversations`、`context`、`memory` | 规划中的平台无关会话领域、每轮上下文裁剪组装与长期记忆 | 当前基础由 `runs`、`persistent-chat` 与 `runtime` 钩子承接，按实际需求拆出 |
+| `conversations`、`memory` | 规划中的平台无关会话领域与长期记忆 | 按实际需求从现有对话入口演进 |
 | `channels`、`delivery` | 规划中的外部聊天平台接入与异步消息投递状态管理 | 独立于桌面单客户端在线限制，具备真实接入场景时再建立 |
 
 对话请求经 `api` 的 HTTP 契约进入后端，执行过程由以下模块接续处理。
@@ -30,9 +31,11 @@ desktop ── HTTP ──▶ backend ──▶ runs / persistent-chat ──▶
 
 供应商保存连接，模型策略保存具体模型和生成参数，功能使用配置设置主策略，各功能默认继承，也可单独引用策略。三层配置均由后端保存，备用策略尚未实现。两类对话通过注入的 `ChatStore` 或 `PersistentChatStore` 保存状态，通过 `run-execution` 跟踪任务。运行时控制循环并调用单轮推理和工具端口。模型配置所需的存储和凭据也从应用启动入口注入。相关实现见 [backend/main.ts](../src/backend/main.ts)。
 
+对话入口选择用途，再向 `context` 获取本次任务的初始消息、用户消息前置快照和工具。`context` 按用途配置决定是否通过对话入口读取会话历史。前置快照随原始用户消息保存，`run-execution` 经运行时契约传递组装后的消息和工具。应用启动入口注入上下文存储和已注册工具，运行时另提供可选的每轮消息准备回调。 [上下文模块](modules/context.md)
+
 开发者选项的 `DeveloperSettingsStore` 端口归 `backend` 的连接模块。`storage` 仅以类型引用该端口，由 `FileDeveloperSettingsStore` 实现文件读写，启动入口将实例注入 `ClientSessions`。见 [端口声明](../src/backend/client-sessions.ts)、[文件存储](../src/storage/developer-settings.ts)及[单客户端连接](modules/backend/client-sessions.md)。
 
-各模块的核心类与入口导航见 [Provider](modules/provider.md)、[运行时](modules/runtime.md)、[后端与存储](modules/backend.md)、[桌面客户端](modules/desktop.md)。具体接口、字段和实现直接查阅源码。
+各模块的核心类与入口导航见 [Provider](modules/provider.md)、[运行时](modules/runtime.md)、[上下文](modules/context.md)、[后端与存储](modules/backend.md)、[桌面客户端](modules/desktop.md)。具体接口、字段和实现直接查阅源码。
 
 ## 接驳原则
 

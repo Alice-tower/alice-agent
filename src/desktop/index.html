@@ -46,6 +46,7 @@
         <button type="button" data-section="backend" aria-controls="settings-backend" aria-current="page">后端连接</button>
         <span class="settings-nav-label">助手</span>
         <button type="button" data-section="models" aria-controls="settings-models">模型服务</button>
+        <button type="button" data-section="context" aria-controls="settings-context">上下文目录</button>
         <button type="button" data-section="tools" aria-controls="settings-tools">工具与权限 <small>待开放</small></button>
         <button type="button" data-section="memory" aria-controls="settings-memory">记忆 <small>待开放</small></button>
         <span class="settings-nav-label">接入</span>
@@ -142,6 +143,11 @@
           <div id="model-delete-confirmation" class="settings-card provider-delete-confirmation" role="group" aria-labelledby="model-delete-title" hidden><h3 id="model-delete-title">确认删除？</h3><p>被策略或功能引用的配置需要先解除引用。已有会话历史和任务记录会保留。</p><div class="dialog-actions"><button id="cancel-model-delete" type="button" class="settings-secondary">取消</button><button id="confirm-model-delete" data-testid="confirm-model-delete" type="button" class="settings-danger">确认删除</button></div></div>
           <div class="settings-note"><p>供应商、模型策略和功能使用配置均保存在当前后端。密钥不会回显。</p></div>
         </section>
+        <section id="settings-context" aria-labelledby="settings-context-title" hidden>
+          <div class="settings-section-heading"><h2 id="settings-context-title" tabindex="-1">上下文目录</h2><p>显示名称和排序适用于普通对话和常驻对话。每组内可排序的项目按排序值从小到大排列。</p></div>
+          <p id="context-catalog-feedback" class="provider-feedback" role="status" hidden></p>
+          <div id="context-catalog" class="context-catalog" data-testid="context-catalog"></div>
+        </section>
         <section id="settings-tools" aria-labelledby="settings-tools-title" hidden>
           <div class="settings-section-heading"><h2 id="settings-tools-title" tabindex="-1">工具与权限</h2><p>了解并管理 Alice 可以执行的操作。</p></div>
           <div class="settings-card settings-planned"><span class="planned-badge">待开放</span><h3>按需开放工具能力</h3><p>计划在这里展示可用工具，并配置工具的使用权限。</p><p>当前工具由后端提供，默认操作后端所在的机器。</p></div>
@@ -182,7 +188,7 @@
     </div>
   </aside>
   <main>
-    <header class="main-header"><div><div class="eyebrow">WORKSPACE</div><h2 id="conversation-title">新的灵感，从这里开始</h2></div><span class="local-badge">你的后端 · 你的数据</span></header>
+    <header class="main-header"><div class="chat-heading"><div class="eyebrow">WORKSPACE</div><h2 id="conversation-title">新的灵感，从这里开始</h2></div><div class="chat-header-actions"><span class="local-badge">你的后端 · 你的数据</span><button id="open-context" data-testid="open-context" class="settings-secondary" type="button" aria-expanded="false" aria-controls="context-sidebar">上下文</button></div></header>
     <div id="error" data-testid="error" role="alert" hidden></div>
     <section id="messages" data-testid="messages" class="messages" aria-label="对话消息" aria-live="polite"></section>
     <footer class="composer-area">
@@ -194,6 +200,25 @@
       <p class="footer-note">工具默认操作后端所在的机器。关闭窗口不会停止后端任务。</p>
     </footer>
   </main>
+  <aside id="context-sidebar" class="context-sidebar" aria-label="对话右侧栏" hidden>
+    <div class="context-sidebar-header">
+      <div role="tablist" aria-label="对话右侧栏"><button id="context-tab" type="button" class="context-tab" role="tab" aria-selected="true" aria-controls="context-pane">上下文</button></div>
+      <button id="close-context" type="button" class="close-settings" aria-label="关闭上下文侧栏">×</button>
+    </div>
+    <div id="context-pane" class="context-pane" role="tabpanel" aria-labelledby="context-tab">
+      <p id="context-scope" data-testid="context-scope" class="context-scope"></p>
+      <div class="context-included">
+        <h3>自动包含</h3>
+        <p>本次用户消息。调用工具后，续轮会带上本次任务的工具请求和结果。</p>
+      </div>
+      <form id="context-profile-form">
+        <div id="context-choices"></div>
+        <p id="context-profile-feedback" data-testid="context-profile-feedback" class="provider-feedback" role="status" hidden></p>
+        <button id="save-context-profile" data-testid="save-context-profile" class="settings-primary" type="submit" disabled>保存配置</button>
+      </form>
+      <p class="context-model-note">模型和生成参数在「设置 → 模型服务」中配置。</p>
+    </div>
+  </aside>
   </div>
   <script src="renderer.js"></script>
 </body>

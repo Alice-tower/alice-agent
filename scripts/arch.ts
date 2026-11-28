@@ -85,20 +85,26 @@ export const MODULE_SPECS: Readonly<Record<string, ModuleSpec>> = {
   backend: {
     layer: "entry",
     publicEntries: ["index.ts"],
-    allowValueDeps: ["api", "provider", "runtime", "tools", "storage", "runs", "persistent-chat", "secrets"],
+    allowValueDeps: ["api", "context", "provider", "runtime", "tools", "storage", "runs", "persistent-chat", "secrets"],
     allowTypeDeps: [],
   },
   runs: {
     layer: "orchestration",
     publicEntries: ["index.ts"],
     allowValueDeps: ["api", "run-execution"],
-    allowTypeDeps: ["provider", "storage"],
+    allowTypeDeps: ["context", "provider", "storage"],
   },
   "persistent-chat": {
     layer: "orchestration",
     publicEntries: ["index.ts"],
     allowValueDeps: ["api", "run-execution"],
-    allowTypeDeps: ["provider", "storage"],
+    allowTypeDeps: ["context", "provider", "storage"],
+  },
+  context: {
+    layer: "orchestration",
+    publicEntries: ["index.ts"],
+    allowValueDeps: [],
+    allowTypeDeps: ["provider", "runtime"],
   },
   "run-execution": {
     layer: "orchestration",
@@ -127,7 +133,7 @@ export const MODULE_SPECS: Readonly<Record<string, ModuleSpec>> = {
   storage: {
     layer: "infra",
     publicEntries: ["index.ts"],
-    allowValueDeps: ["api", "provider", "run-execution"],
+    allowValueDeps: ["api", "context", "provider", "run-execution"],
     allowTypeDeps: ["runtime", "backend"],
   },
   secrets: {

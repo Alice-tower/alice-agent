@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { RunIdSchema } from "../api/contracts.ts";
 import type { DeveloperSettings, ModelSettings, ModelPolicyInput, ModelPolicy, ModelUsage, ModelUsageInput, Conversation, ConversationDetail, ExecutionSnapshot, PersistentChatDetail, ProviderDetails, ProviderInput, ProviderTestInput, RunSnapshot, ServerInfo, SubmitMessage } from "../api/contracts.ts";
+import type { ContextCatalogEdit, ContextCatalogItem, ContextProfile, ContextSelection, ContextUsage } from "../api/contracts.ts";
 
 export interface ConnectionInput { baseUrl: string; token: string }
 export interface ConnectionState { state: "connected" | "disconnected" | "reconnecting"; message?: string }
@@ -24,6 +25,10 @@ export interface DesktopBridge {
   info(): Promise<BridgeResult<ServerInfo>>;
   developerSettings(): Promise<BridgeResult<DeveloperSettings>>;
   saveDeveloperSettings(input: DeveloperSettings): Promise<BridgeResult<DeveloperSettings>>;
+  contextCatalog(): Promise<BridgeResult<ContextCatalogItem[]>>;
+  saveContextCatalogItem(id: string, input: ContextCatalogEdit): Promise<BridgeResult<ContextCatalogItem>>;
+  contextProfile(usage: ContextUsage): Promise<BridgeResult<ContextProfile>>;
+  saveContextProfile(usage: ContextUsage, input: ContextSelection): Promise<BridgeResult<ContextProfile>>;
   modelSettings(): Promise<BridgeResult<ModelSettings>>;
   savePolicy(input: ModelPolicyInput, id?: string): Promise<BridgeResult<ModelPolicy>>;
   deletePolicy(id: string): Promise<BridgeResult<Record<string, never>>>;

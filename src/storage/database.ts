@@ -1,9 +1,14 @@
 import { DatabaseSync } from "node:sqlite";
+import type { ContextCatalogStore } from "../context/index.ts";
 import { SqliteChatEvents } from "./chat-events.ts";
+import { SqliteContextCatalogStore } from "./context-catalog.ts";
 import type { ChatStore, PersistentChatStore } from "./contracts.ts";
 import { SqliteChatStore } from "./sqlite.ts";
 
-const schemaVersion = 5;
+const schemaVersion = 8;
+const chatSchemaVersion = 5;
+const firstCatalogSchemaVersion = 6;
+const phasedCatalogSchemaVersion = 7;
 const chatEventFields = `
   direction TEXT NOT NULL,
   kind TEXT NOT NULL,
@@ -30,15 +35,22 @@ const chatEventFields = `
 const runStatusField = "run_status TEXT NOT NULL CHECK (run_status IN ('idle', 'running', 'cancelling'))";
 const activeRunCheck = "CHECK ((run_status = 'idle') = (active_run_id IS NULL))";
 
-function initialize(db: DatabaseSync): void {
+function supportedVersion(db: DatabaseSync) {
   const version = db.prepare("PRAGMA user_version").get()?.user_version;
-  if (version !== 0 && version !== schemaVersion) {
+  if (version !== 0 && version !== chatSchemaVersion && version !== firstCatalogSchemaVersion
+    && version !== phasedCatalogSchemaVersion && version !== schemaVersion) {
     throw new Error("Unsupported database version; refusing to modify user data.");
   }
+  return version;
+}
+
+function initialize(db: DatabaseSync): void {
+  supportedVersion(db);
   // Take ownership before changing the schema or letting either service recover runs.
   db.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=1000; PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL;");
   db.exec("BEGIN EXCLUSIVE");
   try {
+    const version = supportedVersion(db);
     if (version === 0) db.exec(`
         CREATE TABLE session_chat_state (
           session_id TEXT PRIMARY KEY NOT NULL,
@@ -85,22 +97,52 @@ function initialize(db: DatabaseSync): void {
           ${activeRunCheck}
         );
         INSERT INTO persistent_chat_state (id, run_status, updated_at) VALUES (1, 'idle', 0);
-        PRAGMA user_version=${schemaVersion};
     `);
+    if (version < schemaVersion) {
+      const hasLegacyCatalog = version === firstCatalogSchemaVersion || version === phasedCatalogSchemaVersion;
+      if (hasLegacyCatalog) db.exec("ALTER TABLE context_items RENAME TO legacy_context_items");
+      db.exec(`
+        CREATE TABLE context_items (
+          id TEXT PRIMARY KEY NOT NULL,
+          kind TEXT NOT NULL CHECK (kind IN ('system-prompt', 'conversation-history', 'user-prefix', 'tool')),
+          config_type TEXT NOT NULL CHECK (config_type IN ('boolean', 'integer', 'string')),
+          display_name TEXT NOT NULL,
+          sort_order INTEGER NOT NULL
+        ) STRICT;
+      `);
+      if (hasLegacyCatalog) db.exec(`
+        INSERT INTO context_items (id, kind, config_type, display_name, sort_order)
+          SELECT id, CASE
+            WHEN kind = 'tool' THEN 'tool'
+            WHEN id = 'rule.history' THEN 'conversation-history'
+            WHEN kind IN ('rule', 'run-rule', 'inference-rule') THEN 'system-prompt'
+            ELSE kind
+          END, 'boolean', display_name, sort_order
+          FROM legacy_context_items;
+        DROP TABLE legacy_context_items;
+      `);
+      db.exec(`PRAGMA user_version=${schemaVersion}`);
+    }
     db.exec("COMMIT");
   } catch (error) {
-    db.exec("ROLLBACK");
+    if (db.isTransaction) db.exec("ROLLBACK");
     throw error;
   }
 }
 
-export function openSqliteStorage(path: string): { chat: ChatStore; persistentChat: PersistentChatStore; close(): void } {
+export function openSqliteStorage(path: string): {
+  chat: ChatStore;
+  persistentChat: PersistentChatStore;
+  contextCatalog: ContextCatalogStore;
+  close(): void;
+} {
   const db = new DatabaseSync(path);
   try {
     initialize(db);
     return {
       chat: new SqliteChatStore(db),
       persistentChat: new SqliteChatEvents(db),
+      contextCatalog: new SqliteContextCatalogStore(db),
       close: () => db.close(),
     };
   } catch (error) {

@@ -15,6 +15,7 @@ import { ProviderRegistry, type AssistantMessage, type LlmProvider, type Provide
 import type { AgentRuntime, RuntimeRequest, RuntimeServices } from "../../src/runtime/index.ts";
 import { ConversationSchema, ExecutionSnapshotSchema, PersistentChatDetailSchema, RunSchema, type ExecutionSnapshot, type RunSnapshot } from "../../src/api/contracts.ts";
 
+import { mockContext } from "./context-fixture.ts";
 import { memoryModelConfiguration, configureChat } from "./model-fixture.ts";
 
 const token = "test-backend-token-0123456789";
@@ -68,7 +69,8 @@ function controlledRuntime(afterCancel?: Promise<void>) {
   let cancellations = 0;
   const runtime: AgentRuntime = {
     async *run(request, services) {
-      requests.push(structuredClone(request));
+      const messages = await services.prepareContext?.(request.messages, services.signal ?? new AbortController().signal) ?? request.messages;
+      requests.push(structuredClone({ ...request, messages }));
       yield { type: "text-delta", text: "回复", index: 0, turn: 1 };
       await new Promise<void>(resolve => {
         const done = () => { services.signal?.removeEventListener("abort", aborted); resolve(); };
@@ -89,9 +91,10 @@ async function fixture(t: TestContext, runtime: AgentRuntime, storage = openSqli
   const providers = mockProviders();
   const { models } = await memoryModelConfiguration(providers);
   const { provider, policy } = await configureChat(models);
-  const service = new RunService({ store: storage.chat, models, runtime, tools: [] });
-  const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, tools: [] });
-  const server = createBackendServer({ token, service, persistentChat, models, toolNames: [], sessions });
+  const context = await mockContext(storage.contextCatalog);
+  const service = new RunService({ store: storage.chat, models, runtime, context });
+  const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, context });
+  const server = createBackendServer({ token, service, persistentChat, models, context, sessions });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing address");

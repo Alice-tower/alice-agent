@@ -1,9 +1,12 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { z } from "zod";
-import { ExecutionSnapshotSchema, RunIdSchema, RunStatusSchema } from "../api/contracts.ts";
+import { ContextItemIdSchema, ExecutionSnapshotSchema, RunIdSchema, RunStatusSchema } from "../api/contracts.ts";
+import { formatUserMessage } from "../context/index.ts";
+import type { UserMessagePrefix } from "../context/index.ts";
 import { ProviderMessageSchema, type AssistantMessage, type ProviderMessage } from "../provider/index.ts";
 import { markRunInterrupted, PendingRunContentSchema, type AssistantEvent, type ExecutionRecord, type ToolInvocationUpdate } from "../run-execution/index.ts";
 import type { ToolInvocation } from "../runtime/index.ts";
+import { SqliteTextSchema } from "./sqlite-text.ts";
 import { writeTransaction } from "./transaction.ts";
 
 const RecordSchema = ExecutionSnapshotSchema.extend({ pendingContent: PendingRunContentSchema.optional() });
@@ -18,8 +21,6 @@ const StateSchema = z.object({
   run_status: z.enum(["idle", "running", "cancelling"]),
   active_run_id: z.number().int().positive().nullable(),
 });
-// Read SQLite text via BLOB so node:sqlite preserves bytes after an embedded NUL.
-export const SqliteTextSchema = z.instanceof(Uint8Array).transform(bytes => Buffer.from(bytes).toString("utf8"));
 const EventSchema = z.object({
   id: z.number().int().positive(),
   run_id: z.number().int().positive().nullable(),
@@ -56,6 +57,12 @@ const ToolMetadataSchema = z.object({
 });
 const ToolRowSchema = EventSchema.pick({ id: true, extra_json: true, started_at: true, finished_at: true });
 const ArgumentsSchema = z.record(z.string(), z.json());
+const UserPrefixPartSchema = z.strictObject({
+  ruleId: ContextItemIdSchema,
+  position: z.number().int().nonnegative(),
+  data: z.record(z.string(), z.json()),
+});
+const UserPrefixSchema = z.strictObject({ temporary: z.array(UserPrefixPartSchema), permanent: z.array(UserPrefixPartSchema) });
 type EventRow = z.infer<typeof EventSchema>;
 type State = z.infer<typeof StateSchema>;
 type RunContent = ExecutionRecord["content"][number];
@@ -135,7 +142,9 @@ function historyFromEvents(rows: EventRow[]): ProviderMessage[] {
   const results = toolResults(rows);
   for (const row of rows) {
     if (row.kind === "user_message") {
-      messages.push({ role: "user", content: z.string().parse(row.text) });
+      const text = z.string().parse(row.text);
+      const parts = row.payload_json === null ? [] : UserPrefixSchema.parse(JSON.parse(row.payload_json)).permanent;
+      messages.push({ role: "user", content: formatUserMessage(text, parts) });
       continue;
     }
     if (row.kind === "tool_result") continue;
@@ -253,11 +262,13 @@ export class SqliteChatEvents {
     return root ? { run: runFromEvents(this.#runEvents(Number(root.id)), this.#state()), text: SqliteTextSchema.parse(root.text) } : undefined;
   }
 
-  startRun(run: Omit<ExecutionRecord, "id">, text: string, registerStart?: () => void): ExecutionRecord {
+  startRun(run: Omit<ExecutionRecord, "id">, text: string, prefix?: UserMessagePrefix, registerStart?: () => void): ExecutionRecord {
+    const parts = UserPrefixSchema.optional().parse(prefix);
+    const payload = parts && (parts.temporary.length || parts.permanent.length) ? JSON.stringify(parts) : null;
     let id = 0;
     writeTransaction(this.#db, () => {
-      const inserted = this.#prepareInsert("request_id, direction, kind, created_at, updated_at, text, extra_json",
-        "?, 'input', 'user_message', ?, ?, ?, ?")(run.requestId, run.createdAt, run.updatedAt, text, JSON.stringify(metadata(run)));
+      const inserted = this.#prepareInsert("request_id, direction, kind, created_at, updated_at, text, payload_json, extra_json",
+        "?, 'input', 'user_message', ?, ?, ?, ?, ?")(run.requestId, run.createdAt, run.updatedAt, text, payload, JSON.stringify(metadata(run)));
       id = z.number().int().positive().parse(Number(inserted.lastInsertRowid));
       this.#db.prepare(`UPDATE ${this.#eventTable} SET run_id=id WHERE id=?`).run(id);
       const { changes } = this.#db.prepare(`

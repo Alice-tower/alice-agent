@@ -1,0 +1,20 @@
+import { ContextService } from "../../src/context/index.ts";
+import type { ContextCatalogStore, StoredContextProfile } from "../../src/context/index.ts";
+import type { RuntimeTool } from "../../src/runtime/index.ts";
+import { registerBackendTimeTool } from "../../src/tools/index.ts";
+
+export async function mockContext(catalog?: ContextCatalogStore, tools: RuntimeTool[] = []) {
+  let profiles: StoredContextProfile[] | undefined;
+  const context = new ContextService({
+    catalog: catalog ?? { initialize: items => [...items], update: () => {} },
+    profiles: {
+      load: async () => profiles,
+      save: async next => { profiles = structuredClone(next.map(profile => ({ ...profile, version: 2 }))); },
+    },
+    tools: tools.map((tool, index) => tool.name === "get_backend_time" ? { ...registerBackendTimeTool(), tool } : {
+      id: `tool.${index + 1}`, displayName: tool.name, sortOrder: index, tool, enabledByDefault: true,
+    }),
+  });
+  await context.initialize();
+  return context;
+}

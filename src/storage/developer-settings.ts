@@ -1,8 +1,7 @@
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
-import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS, DeveloperSettingsSchema, type DeveloperSettings } from "../api/contracts.ts";
 import type { DeveloperSettingsStore } from "../backend/index.ts";
+import { writeJsonAtomically } from "./json-file.ts";
 
 export class FileDeveloperSettingsStore implements DeveloperSettingsStore {
   readonly #path: string;
@@ -20,11 +19,6 @@ export class FileDeveloperSettingsStore implements DeveloperSettingsStore {
 
   async save(settings: DeveloperSettings): Promise<void> {
     const parsed = DeveloperSettingsSchema.parse(settings);
-    const temporary = `${this.#path}.${randomUUID()}.tmp`;
-    await mkdir(dirname(this.#path), { recursive: true, mode: 0o700 });
-    try {
-      await writeFile(temporary, JSON.stringify(parsed, null, 2) + "\n", { mode: 0o600, flag: "wx" });
-      await rename(temporary, this.#path);
-    } finally { await rm(temporary, { force: true }); }
+    await writeJsonAtomically(this.#path, parsed);
   }
 }

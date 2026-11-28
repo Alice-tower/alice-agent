@@ -5,6 +5,7 @@ import { z } from "zod";
 import { BackendClient, ClientError, validateConnection } from "./backend-client.ts";
 import { RunReferenceSchema, type BridgeResult, type ConnectionInput, type ConnectionState, type ConnectResult, type RunReference, type RunUpdate } from "./bridge.ts";
 import { DeveloperSettingsSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
+import { ContextCatalogEditSchema, ContextItemIdSchema, ContextSelectionSchema, ContextUsageSchema } from "../api/contracts.ts";
 import { ConnectionSettings, type PreparedConnectionSettings } from "./settings.ts";
 import { externalUrl } from "./external-url.ts";
 
@@ -177,6 +178,10 @@ handle("models", input => requireClient().models(idSchema.parse(input)));
 handle("info", () => requireClient().info());
 handle("developerSettings", () => requireClient().developerSettings());
 handle("saveDeveloperSettings", input => requireClient().saveDeveloperSettings(DeveloperSettingsSchema.parse(input)));
+handle("contextCatalog", () => requireClient().contextCatalog());
+handle("saveContextCatalogItem", (id, input) => requireClient().saveContextCatalogItem(ContextItemIdSchema.parse(id), ContextCatalogEditSchema.parse(input)));
+handle("contextProfile", usage => requireClient().contextProfile(ContextUsageSchema.parse(usage)));
+handle("saveContextProfile", (usage, input) => requireClient().saveContextProfile(ContextUsageSchema.parse(usage), ContextSelectionSchema.parse(input)));
 handle("modelSettings", () => requireClient().modelSettings());
 handle("savePolicy", (input, id) => requireClient().savePolicy(ModelPolicyInputSchema.parse(input), idSchema.optional().parse(id)));
 handle("deletePolicy", id => requireClient().deletePolicy(idSchema.parse(id)));

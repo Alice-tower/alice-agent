@@ -2,7 +2,9 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { ApplicationError } from "../api/application-error.ts";
+import { ContextCatalogEditSchema, ContextItemIdSchema, ContextSelectionSchema, ContextUsageSchema } from "../api/contracts.ts";
 import { API_VERSION, API_VERSION_MISMATCH, CLIENT_SESSION_HEADER, ClientSessionInputSchema, DeveloperSettingsSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
+import { ContextConfigurationError, type ContextService } from "../context/index.ts";
 import { ClientSessions, ClientSessionError } from "./client-sessions.ts";
 import { ProviderError, ModelConfigurationError, type ModelConfiguration } from "../provider/index.ts";
 import type { PersistentChatService } from "../persistent-chat/index.ts";
@@ -29,10 +31,10 @@ async function body(request: IncomingMessage): Promise<unknown> {
 }
 
 export function createBackendServer(options: {
-  token: string; service: RunService; persistentChat: PersistentChatService; models: ModelConfiguration; toolNames: string[]; sessions?: ClientSessions;
+  token: string; service: RunService; persistentChat: PersistentChatService; models: ModelConfiguration; context: ContextService; sessions?: ClientSessions;
 }) {
   if (options.token.length < 24) throw new Error("Backend token must contain at least 24 characters");
-  const { service, persistentChat, models } = options;
+  const { service, persistentChat, models, context } = options;
   const sessions = options.sessions ?? new ClientSessions();
   const server = createServer((request, response) => {
     const json = (status: number, value: unknown) => {
@@ -77,8 +79,21 @@ export function createBackendServer(options: {
           version: API_VERSION,
           chatPolicy: policy ? { id: policy.id, name: policy.name } : null,
           mainPolicy: primary ? { id: primary.id, name: primary.name } : null,
-          tools: options.toolNames,
+          tools: context.toolNames(),
         });
+      }
+      if (parts[2] === "context") {
+        if (parts[3] === "catalog") {
+          if (parts.length === 4 && method === "GET") return json(200, context.catalog());
+          if (parts.length === 5 && method === "PUT") {
+            return json(200, context.editCatalogItem(ContextItemIdSchema.parse(parts[4]), ContextCatalogEditSchema.parse(await readBody())));
+          }
+        }
+        if (parts[3] === "profiles" && parts.length === 5) {
+          const usage = ContextUsageSchema.parse(parts[4]);
+          if (method === "GET") return json(200, context.profile(usage));
+          if (method === "PUT") return json(200, await context.saveProfile(usage, ContextSelectionSchema.parse(await readBody())));
+        }
       }
       if (parts.length === 3 && parts[2] === "model-settings" && method === "GET") return json(200, models.settings());
       if (parts[2] === "providers") {
@@ -149,6 +164,7 @@ export function createBackendServer(options: {
       if (error instanceof ApplicationError) return json(error.status, { error: { code: error.code, message: error.message } });
       if (error instanceof ClientSessionError) return json(error.status, { error: { code: error.code, message: error.message } });
       if (error instanceof ModelConfigurationError) return json(error.status, { error: { code: "model-configuration", message: error.message } });
+      if (error instanceof ContextConfigurationError) return json(error.status, { error: { code: "context-configuration", message: error.message } });
       if (error instanceof z.ZodError || error instanceof URIError) return json(400, { error: { code: "invalid-request", message: "请求参数不正确。" } });
       if (error instanceof ProviderError) return json(502, { error: { code: error.code, message: error.message } });
       json(500, { error: { code: "internal", message: "后端暂时无法完成请求。" } });

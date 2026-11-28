@@ -48,9 +48,9 @@ test("fresh databases store assistant content once and keep only current tables"
   } finally { storage.close(); }
   const db = new DatabaseSync(path, { readOnly: true });
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 5);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 8);
     assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => row.name),
-      ["persistent_chat_events", "persistent_chat_state", "session_chat_events", "session_chat_state"]);
+      ["context_items", "persistent_chat_events", "persistent_chat_state", "session_chat_events", "session_chat_state"]);
     const eventColumns = [
       "id", "run_id", "ref_event_id", "request_id", "direction", "kind", "turn", "created_at", "updated_at",
       "started_at", "finished_at", "tool_name", "text", "payload_json", "extra_json",
@@ -73,7 +73,76 @@ test("fresh databases store assistant content once and keep only current tables"
   } finally { db.close(); }
 });
 
-test("old databases are rejected without migration or automatic deletion", async t => {
+for (const version of [5, 6, 7]) {
+  test(`version ${version} databases gain the new context catalog and preserve both chat histories`, async t => {
+    const path = await databasePath(t);
+    const storage = openSqliteStorage(path);
+    let conversationId: string;
+    try {
+      conversationId = storage.chat.createConversation().id;
+      const runFields = { providerId: "mock", model: "mock", status: "running" as const, turns: 0, createdAt: 1, updatedAt: 1, content: [] };
+      const input = { requestId: randomUUID(), text: "session history" };
+      const session = storage.chat.startRun({ ...runFields, conversationId, requestId: input.requestId }, input);
+      const persistent = storage.persistentChat.startRun({ ...runFields, requestId: randomUUID() }, "persistent history");
+      const completed = { status: "completed" as const, finishedAt: 2, updatedAt: 2 };
+      storage.chat.finishRun({ ...session, ...completed });
+      storage.persistentChat.finishRun({ ...persistent, ...completed });
+    } finally { storage.close(); }
+
+    const history = { id: "rule.history", kind: "conversation-history", configType: "integer", displayName: "History", sortOrder: 100 } as const;
+    const clock = { id: "tool.backend-time", kind: "tool", configType: "boolean", displayName: "Clock", sortOrder: 100 } as const;
+    const customHistory = { ...history, displayName: "Conversation history", sortOrder: 70 };
+    const customClock = { ...clock, displayName: "Local time", sortOrder: 20 };
+    const retired = { id: "rule.retired-clock", kind: "system-prompt", configType: "boolean", displayName: "Retired rule", sortOrder: 4 } as const;
+    const legacy = new DatabaseSync(path);
+    try {
+      legacy.exec("DROP TABLE context_items");
+      if (version >= 6) {
+        const allowedKinds = version === 6 ? "'rule', 'tool'" : "'run-rule', 'inference-rule', 'tool'";
+        legacy.exec(`
+          CREATE TABLE context_items (
+            id TEXT PRIMARY KEY NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN (${allowedKinds})),
+            display_name TEXT NOT NULL,
+            sort_order INTEGER NOT NULL
+          ) STRICT;
+        `);
+        const insert = legacy.prepare("INSERT INTO context_items VALUES (?, ?, ?, ?)");
+        insert.run(customHistory.id, version === 6 ? "rule" : "run-rule", customHistory.displayName, customHistory.sortOrder);
+        insert.run(retired.id, version === 6 ? "rule" : "inference-rule", retired.displayName, retired.sortOrder);
+        insert.run(customClock.id, "tool", customClock.displayName, customClock.sortOrder);
+      }
+      legacy.exec(`PRAGMA user_version=${version}`);
+    } finally { legacy.close(); }
+
+    const prefix = { id: "rule.prefix", kind: "user-prefix", configType: "string", displayName: "Prefix", sortOrder: 100 } as const;
+    const migrated = openSqliteStorage(path);
+    try {
+      assert.deepEqual(migrated.chat.history(conversationId), [{ role: "user", content: "session history" }]);
+      assert.deepEqual(migrated.persistentChat.history(), [{ role: "user", content: "persistent history" }]);
+      assert.deepEqual(migrated.contextCatalog.initialize([]), version === 5 ? [] : [
+        { ...customHistory, configType: "boolean" }, retired, customClock,
+      ]);
+      const items = migrated.contextCatalog.initialize([history, prefix, clock]);
+      assert.deepEqual(items, version === 5 ? [history, clock, prefix] : [customHistory, retired, customClock, prefix]);
+      migrated.contextCatalog.update(history.id, { displayName: customHistory.displayName, sortOrder: customHistory.sortOrder });
+    } finally { migrated.close(); }
+
+    const reopened = openSqliteStorage(path);
+    try {
+      assert.deepEqual(reopened.contextCatalog.initialize([history, prefix, clock]),
+        version === 5 ? [customHistory, clock, prefix] : [customHistory, retired, customClock, prefix]);
+    } finally { reopened.close(); }
+
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 8);
+      assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE name='legacy_context_items'").get(), undefined);
+    } finally { db.close(); }
+  });
+}
+
+test("unsupported old databases are rejected without modification", async t => {
   const path = await databasePath(t);
   const old = new DatabaseSync(path);
   old.exec("CREATE TABLE old_records(value TEXT); INSERT INTO old_records VALUES('preserved'); PRAGMA user_version=4;");
@@ -84,6 +153,61 @@ test("old databases are rejected without migration or automatic deletion", async
     assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 4);
     assert.equal(db.prepare("SELECT value FROM old_records").get()?.value, "preserved");
     assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(row => row.name), ["old_records"]);
+  } finally { db.close(); }
+});
+
+test("both chat stores retain raw user messages and replay only permanent prefix data", async t => {
+  const path = await databasePath(t);
+  const storage = openSqliteStorage(path);
+  const text = "原\u0000文";
+  const timePart = { ruleId: "rule.message-time", position: 0, data: { timestamp: "2026-11-28T00:00:00.000Z" } };
+  const prefix = {
+    temporary: [{ ruleId: "rule.temporary", position: 1, data: { temporaryMarker: true } }],
+    permanent: [timePart],
+  };
+  const replay = `【系统注入】\n{"timestamp":"2026-11-28T00:00:00.000Z"}\n\n【主人的话】\n${text}`;
+  try {
+    const conversationId = storage.chat.createConversation().id;
+    const runFields = { providerId: "mock", model: "mock", status: "running" as const, turns: 0, createdAt: 1, updatedAt: 1, content: [] };
+    const input = { requestId: randomUUID(), text };
+    assert.throws(() => storage.chat.startRun({ ...runFields, conversationId, requestId: input.requestId }, input, {
+      ...prefix, permanent: [{ ...timePart, position: -1 }],
+    }), { name: "ZodError" });
+    assert.equal(storage.chat.runStatus(conversationId), "idle");
+
+    const session = storage.chat.startRun({ ...runFields, conversationId, requestId: input.requestId }, input, prefix);
+    const persistent = storage.persistentChat.startRun({ ...runFields, requestId: randomUUID() }, text, prefix);
+    const completed = { status: "completed" as const, finishedAt: 2, updatedAt: 2 };
+    storage.chat.finishRun({ ...session, ...completed });
+    storage.persistentChat.finishRun({ ...persistent, ...completed });
+    assert.equal(storage.chat.conversation(conversationId)?.messages.find(message => message.role === "user")?.text, text);
+    assert.equal(storage.chat.findRequest(conversationId, input.requestId)?.input.text, text);
+    assert.equal(storage.persistentChat.entries()[0]?.text, text);
+    assert.deepEqual(storage.chat.history(conversationId), [{ role: "user", content: replay }]);
+    assert.deepEqual(storage.persistentChat.history(), [{ role: "user", content: replay }]);
+
+    const off = { requestId: randomUUID(), text: "关闭前缀" };
+    const sessionWithoutPrefix = storage.chat.startRun({ ...runFields, conversationId, requestId: off.requestId }, off, {
+      temporary: [], permanent: [],
+    });
+    const persistentWithoutPrefix = storage.persistentChat.startRun({ ...runFields, requestId: randomUUID() }, off.text);
+    storage.chat.finishRun({ ...sessionWithoutPrefix, ...completed });
+    storage.persistentChat.finishRun({ ...persistentWithoutPrefix, ...completed });
+    const expected = [{ role: "user", content: replay }, { role: "user", content: off.text }];
+    assert.deepEqual(storage.chat.history(conversationId), expected);
+    assert.deepEqual(storage.persistentChat.history(), expected);
+  } finally { storage.close(); }
+
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    for (const table of ["session_chat_events", "persistent_chat_events"]) {
+      const rows = db.prepare(`SELECT payload_json FROM ${table} WHERE kind='user_message' ORDER BY id`).all();
+      assert.equal(rows.length, 2);
+      const payload = rows[0]?.payload_json;
+      assert.ok(typeof payload === "string");
+      assert.deepEqual(JSON.parse(payload), prefix);
+      assert.equal(rows[1]?.payload_json, null);
+    }
   } finally { db.close(); }
 });
 

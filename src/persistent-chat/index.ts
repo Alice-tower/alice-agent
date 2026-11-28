@@ -1,19 +1,20 @@
 import { ApplicationError } from "../api/application-error.ts";
 import { ExecutionSnapshotSchema, PersistentChatDetailSchema, type ExecutionSnapshot, type PersistentChatDetail, type SubmitMessage } from "../api/contracts.ts";
-import type { ModelResolver, ProviderMessage } from "../provider/index.ts";
+import type { ContextService } from "../context/index.ts";
+import type { ModelResolver } from "../provider/index.ts";
 import { RunExecution, type ExecutionOptions } from "../run-execution/index.ts";
 import type { PersistentChatStore } from "../storage/index.ts";
-
-const instructions = "你是用户的私人助理。这是与用户持续进行的常驻对话。请用中文简洁回答；需要当前时间时调用 get_backend_time，所有工具操作均发生在后端机器。";
 
 export class PersistentChatService {
   readonly #store: PersistentChatStore;
   readonly #models: ModelResolver;
+  readonly #context: Pick<ContextService, "prepareRun">;
   readonly #execution: RunExecution<ExecutionSnapshot>;
 
-  constructor(options: ExecutionOptions & { store: PersistentChatStore; models: ModelResolver }) {
+  constructor(options: ExecutionOptions & { store: PersistentChatStore; models: ModelResolver; context: Pick<ContextService, "prepareRun"> }) {
     this.#store = options.store;
     this.#models = options.models;
+    this.#context = options.context;
     this.#execution = new RunExecution(options, options.store, ExecutionSnapshotSchema);
     this.#store.interruptRunning();
   }
@@ -32,16 +33,12 @@ export class PersistentChatService {
     const resolved = this.#models.resolve("default");
     const { provider, policy } = resolved;
     const now = Date.now();
-    const messages: ProviderMessage[] = [
-      { role: "system", content: instructions },
-      ...this.#store.history(),
-      { role: "user", content: input.text },
-    ];
+    const context = this.#context.prepareRun({ usage: "persistent-chat", readHistory: () => this.#store.history(), userMessage: input.text, createdAt: now });
     const run = this.#store.startRun({
       requestId: input.requestId, providerId: provider.id, model: policy.model, policy,
       status: "running", turns: 0, content: [], createdAt: now, updatedAt: now,
-    }, input.text);
-    return this.#execution.start(run, messages, resolved);
+    }, input.text, context.userPrefix);
+    return this.#execution.start(run, context, resolved);
   }
 
   run(id: string) { return this.#execution.run(id); }

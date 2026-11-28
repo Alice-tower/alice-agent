@@ -1,10 +1,11 @@
 import { mkdir, chmod } from "node:fs/promises";
 import { resolve } from "node:path";
 import { z } from "zod";
+import { ContextService } from "../context/index.ts";
 import { ProviderRegistry, ModelConfiguration } from "../provider/index.ts";
 import { createPiRuntime } from "../runtime/index.ts";
-import { createBackendTimeTool } from "../tools/index.ts";
-import { openSqliteStorage, FileModelConfigurationStore, FileDeveloperSettingsStore } from "../storage/index.ts";
+import { registerBackendTimeTool } from "../tools/index.ts";
+import { openSqliteStorage, FileContextProfileStore, FileModelConfigurationStore, FileDeveloperSettingsStore } from "../storage/index.ts";
 import { ClientSessions } from "./client-sessions.ts";
 import { RunService } from "../runs/index.ts";
 import { PersistentChatService } from "../persistent-chat/index.ts";
@@ -29,16 +30,20 @@ await secrets.initialize();
 const tokenPath = secrets.path("access-token");
 const token = process.env.ALICE_ACCESS_TOKEN ?? await secrets.accessToken();
 const providers = new ProviderRegistry();
-const tools = [createBackendTimeTool()];
 const storage = openSqliteStorage(resolve(dataDir, "alice.sqlite"));
+const context = new ContextService({
+  catalog: storage.contextCatalog, profiles: new FileContextProfileStore(resolve(dataDir, "context-profiles.json")),
+  tools: [registerBackendTimeTool()],
+});
+await context.initialize();
 const models = new ModelConfiguration(providers, new FileModelConfigurationStore(resolve(dataDir, "model-settings.json")), secrets);
 await models.initialize();
 const runtime = createPiRuntime();
-const service = new RunService({ store: storage.chat, models, runtime, tools });
-const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, tools });
+const service = new RunService({ store: storage.chat, models, runtime, context });
+const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, context });
 const sessions = new ClientSessions(() => performance.now(), new FileDeveloperSettingsStore(resolve(dataDir, "developer-settings.json")));
 await sessions.initialize();
-const server = createBackendServer({ token, service, persistentChat, models, sessions, toolNames: tools.map(tool => tool.name) });
+const server = createBackendServer({ token, service, persistentChat, models, sessions, context });
 let stopping = false;
 const stop = () => {
   if (stopping) return;

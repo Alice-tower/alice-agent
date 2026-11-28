@@ -12,6 +12,7 @@ import { PersistentChatService } from "../../src/persistent-chat/index.ts";
 import { openSqliteStorage } from "../../src/storage/index.ts";
 import { ProviderRegistry } from "../../src/provider/index.ts";
 import { memoryModelConfiguration, configureChat } from "../backend/model-fixture.ts";
+import { mockContext } from "../backend/context-fixture.ts";
 import type { AgentRuntime } from "../../src/runtime/index.ts";
 
 test("two desktops explicitly take over, clean disconnected views, reconnect through setup, and preserve backend work", { timeout: 90_000 }, async t => {
@@ -36,10 +37,11 @@ test("two desktops explicitly take over, clean disconnected views, reconnect thr
     yield { type: "done", result: { status: "completed", turns: 2, messages: [...request.messages, progress, message] } };
   } };
   const storage = openSqliteStorage(":memory:");
-  const service = new RunService({ store: storage.chat, models, runtime, tools: [] });
-  const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, tools: [] });
+  const context = await mockContext(storage.contextCatalog);
+  const service = new RunService({ store: storage.chat, models, runtime, context });
+  const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, context });
   const token = randomUUID() + randomUUID();
-  const server = createBackendServer({ token, service, persistentChat, models, toolNames: [] });
+  const server = createBackendServer({ token, service, persistentChat, models, context });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
   t.after(async () => { gate.resolve(); await Promise.all([service.stop(), persistentChat.stop()]); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); storage.close(); });

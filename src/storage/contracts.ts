@@ -1,4 +1,5 @@
 import type { Conversation, ConversationDetail, PersistentChatDetail, RunSnapshot, SubmitMessage } from "../api/contracts.ts";
+import type { UserMessagePrefix } from "../context/index.ts";
 import type { ProviderMessage } from "../provider/index.ts";
 import type { ExecutionRecord, RunPersistence } from "../run-execution/index.ts";
 
@@ -12,7 +13,7 @@ export interface ChatStore extends RunPersistence<RunSnapshot> {
   history(id: string): ProviderMessage[];
   runStatus(conversationId: string): ChatRunStatus | undefined;
   findRequest(conversationId: string, requestId: string): { run: RunRecord; input: SubmitMessage } | undefined;
-  startRun(run: Omit<RunRecord, "id">, input: SubmitMessage): RunRecord;
+  startRun(run: Omit<RunRecord, "id">, input: SubmitMessage, prefix?: UserMessagePrefix): RunRecord;
   interruptRunning(): void;
 }
 
@@ -22,6 +23,6 @@ export interface PersistentChatStore extends RunPersistence {
   runStatus(): ChatRunStatus | undefined;
   activeRun(): ExecutionRecord | undefined;
   findRequest(requestId: string): { run: ExecutionRecord; text: string } | undefined;
-  startRun(run: Omit<ExecutionRecord, "id">, text: string): ExecutionRecord;
+  startRun(run: Omit<ExecutionRecord, "id">, text: string, prefix?: UserMessagePrefix): ExecutionRecord;
   interruptRunning(): void;
 }

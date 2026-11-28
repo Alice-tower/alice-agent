@@ -3,8 +3,10 @@ import {
   API_VERSION, API_VERSION_MISMATCH, CLIENT_HEARTBEAT_INTERVAL_MS, DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS, CLIENT_SESSION_HEADER, ClientSessionResultSchema, DeveloperSettingsSchema,
   ConversationDetailSchema, ConversationSchema, ConversationsSchema, ErrorResponseSchema, ExecutionSnapshotSchema, isRunActive, PersistentChatDetailSchema,
   ModelsSchema, ModelSettingsSchema, ModelPolicyInputSchema, ModelPolicySchema, ModelUsageInputSchema, ProviderInputSchema, ProviderTestInputSchema, ProviderDetailsSchema, ProviderListSchema, RunSchema, ServerInfoSchema, SubmitMessageSchema,
+  ContextCatalogEditSchema, ContextCatalogItemSchema, ContextProfileSchema, ContextSelectionSchema,
 } from "../api/contracts.ts";
 import type { ClientSessionResult, DeveloperSettings, ExecutionSnapshot, ModelPolicyInput, ModelUsage, ModelUsageInput, ProviderInput, ProviderTestInput, SubmitMessage } from "../api/contracts.ts";
+import type { ContextCatalogEdit, ContextSelection, ContextUsage } from "../api/contracts.ts";
 import type { ConnectionInput, RunReference } from "./bridge.ts";
 
 function runResource(target: RunReference) {
@@ -220,6 +222,18 @@ export class BackendClient {
     this.#rememberTimeout(settings);
     return settings;
   }
+  contextCatalog() { return this.#request("/context/catalog", z.array(ContextCatalogItemSchema)); }
+  async saveContextCatalogItem(id: string, input: ContextCatalogEdit) {
+    const item = await this.#request(`/context/catalog/${encodeURIComponent(id)}`, ContextCatalogItemSchema, "PUT", ContextCatalogEditSchema.parse(input));
+    if (item.id !== id) throw new ClientError("后端上下文目录数据不兼容。", "protocol");
+    return item;
+  }
+  async contextProfile(usage: ContextUsage, input?: ContextSelection) {
+    const profile = await this.#request(`/context/profiles/${usage}`, ContextProfileSchema, input ? "PUT" : "GET", input && ContextSelectionSchema.parse(input));
+    if (profile.usage !== usage) throw new ClientError("后端上下文配置数据不兼容。", "protocol");
+    return profile;
+  }
+  saveContextProfile(usage: ContextUsage, input: ContextSelection) { return this.contextProfile(usage, input); }
   modelSettings() { return this.#request("/model-settings", ModelSettingsSchema); }
   savePolicy(input: ModelPolicyInput, id?: string) {
     return this.#request(id ? `/model-policies/${encodeURIComponent(id)}` : "/model-policies", ModelPolicySchema, id ? "PUT" : "POST", ModelPolicyInputSchema.parse(input));

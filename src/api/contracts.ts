@@ -1,11 +1,31 @@
 import { z } from "zod";
 
-export const API_VERSION = 7;
+export const API_VERSION = 11;
 export const API_VERSION_MISMATCH = "version-mismatch";
 export const CLIENT_HEARTBEAT_INTERVAL_MS = 10_000;
 export const DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS = 30;
 export const DeveloperSettingsSchema = z.strictObject({ clientSessionTimeoutSeconds: z.number().int().min(20).max(300) });
 export type DeveloperSettings = z.infer<typeof DeveloperSettingsSchema>;
+export const ContextUsageSchema = z.enum(["session-chat", "persistent-chat"]);
+export const ContextItemIdSchema = z.string().max(128).regex(/^[a-z][a-z0-9.-]*$/);
+export const ContextCatalogEditSchema = z.strictObject({
+  displayName: z.string().trim().min(1).max(80).refine(value => value.isWellFormed()),
+  sortOrder: z.number().int().optional(),
+});
+export const ContextCatalogItemSchema = ContextCatalogEditSchema.extend({
+  id: ContextItemIdSchema, kind: z.enum(["system-prompt", "conversation-history", "user-prefix", "tool"]), description: z.string().optional(),
+  configType: z.enum(["boolean", "integer", "string"]),
+  sortOrder: ContextCatalogEditSchema.shape.sortOrder.unwrap(), fixedPosition: z.literal("after-system").optional(),
+});
+export const ContextConfigValueSchema = z.union([z.boolean(), z.number().int(), z.string()]);
+export const ContextSelectionSchema = z.strictObject({ items: z.record(ContextItemIdSchema, ContextConfigValueSchema) });
+export const ContextProfileSchema = ContextSelectionSchema.extend({ usage: ContextUsageSchema });
+export type ContextUsage = z.infer<typeof ContextUsageSchema>;
+export type ContextCatalogEdit = z.infer<typeof ContextCatalogEditSchema>;
+export type ContextCatalogItem = z.infer<typeof ContextCatalogItemSchema>;
+export type ContextConfigValue = z.infer<typeof ContextConfigValueSchema>;
+export type ContextSelection = z.infer<typeof ContextSelectionSchema>;
+export type ContextProfile = z.infer<typeof ContextProfileSchema>;
 export const CLIENT_SESSION_HEADER = "x-alice-session";
 export const ClientSessionInputSchema = z.strictObject({ attemptId: z.uuid(), replaceOccupancyId: z.uuid().optional() });
 export const ClientSessionResultSchema = z.discriminatedUnion("status", [

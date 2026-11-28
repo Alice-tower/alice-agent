@@ -2,6 +2,7 @@ import type { DesktopBridge, BridgeResult, ConnectResult, RunReference } from ".
 import { isRunActive } from "../api/contracts.ts";
 import type { ChatMessage, DeveloperSettings, Conversation, ExecutionSnapshot, ServerInfo } from "../api/contracts.ts";
 import { ModelSettings } from "./model-settings.ts";
+import { ContextSettings } from "./context-settings.ts";
 import { modelParameterSummary } from "./model-parameters.ts";
 import { renderMarkdown } from "./markdown.ts";
 
@@ -81,6 +82,7 @@ const modelSettings = new ModelSettings(window.alice, async () => {
   }
   catch (error) { showError(error); throw error; }
 }, updateControls);
+const contextSettings = new ContextSettings(window.alice, updateControls);
 
 // Requests can arrive in a different order. Terminal snapshots are final.
 function acceptRun(next: ExecutionSnapshot | undefined) {
@@ -127,15 +129,15 @@ function updateControls() {
   ui.input.disabled = !connected;
   ui.newConversation.disabled = !connected || sending;
   ui.persistentChat.disabled = !connected || sending;
-  ui.connect.disabled = connecting || modelSettings.busy || developerBusy || ui.occupied.open;
+  ui.connect.disabled = connecting || modelSettings.busy || contextSettings.busy || developerBusy || ui.occupied.open;
   ui.takeover.disabled = connecting; ui.cancelConnect.disabled = connecting;
   ui.closeSetup.hidden = entered;
   ui.url.disabled = connecting; ui.token.disabled = connecting;
-  ui.closeSettings.disabled = connecting || modelSettings.busy || developerBusy;
+  ui.closeSettings.disabled = connecting || modelSettings.busy || contextSettings.busy || developerBusy;
   ui.timeout.disabled = developerBusy || !developerSettings;
   ui.saveDeveloper.disabled = developerBusy || !developerSettings;
   ui.connect.textContent = connecting ? "连接中…" : entered ? "保存并连接" : "连接并进入";
-  for (const button of ui.settingsNav.querySelectorAll<HTMLButtonElement>("button")) button.disabled = connecting || developerBusy;
+  for (const button of ui.settingsNav.querySelectorAll<HTMLButtonElement>("button")) button.disabled = connecting || contextSettings.busy || developerBusy;
   for (const button of ui.list.querySelectorAll<HTMLButtonElement>("button")) button.disabled = !connected || sending;
 }
 
@@ -462,6 +464,7 @@ async function loadChat(target: ChatTarget) {
       ui.messages.replaceChildren();
     }
     selected = target;
+    contextSettings.setUsage(target === persistentChat ? "persistent-chat" : "session-chat");
     acceptHistory(target, next);
     showError(policyHint());
     renderConversations();
@@ -554,12 +557,14 @@ function openSettings(resetDraft = false) {
 function closeSettings() {
   ui.token.value = ""; ui.url.value = savedUrl; showConnectionError();
   modelSettings.discardDraft();
+  contextSettings.discardDirectory();
   resetDeveloperDraft();
   ui.settingsDialog.close();
 }
 async function enterWorkspace(nextInfo: ServerInfo) {
   info = nextInfo; connected = true; configured = true;
   modelSettings.reset();
+  contextSettings.reset();
   developerBusy = false; developerSettings = undefined; resetDeveloperDraft();
   // A backend switch must not carry the previous backend's transient business state.
   const initialSelection = ++selectionGeneration;
@@ -578,7 +583,7 @@ async function enterWorkspace(nextInfo: ServerInfo) {
 }
 async function connect(event?: SubmitEvent) {
   event?.preventDefault();
-  if (connecting || modelSettings.busy || developerBusy) return;
+  if (connecting || modelSettings.busy || contextSettings.busy || developerBusy) return;
   connecting = true; sending = false; updateControls(); showError();
   const generation = ++backendGeneration;
   showConnectionError();
@@ -612,6 +617,7 @@ function clearWorkspace() {
   conversations = []; pendingSubmits.clear(); occupancyId = undefined;
   ui.input.value = ""; ui.token.value = "";
   modelSettings.reset();
+  contextSettings.reset();
   developerBusy = false; developerSettings = undefined; resetDeveloperDraft();
   ui.occupied.close(); ui.settingsDialog.close(); ui.dialog.close();
   ui.workspace.hidden = true; ui.setup.hidden = false;
@@ -696,13 +702,14 @@ async function send(event: SubmitEvent) {
 
 ui.connectionForm.addEventListener("submit", event => { void connect(event); });
 ui.openSettings.addEventListener("click", () => { openSettings(true); });
-ui.closeSettings.addEventListener("click", () => { if (!connecting && !modelSettings.busy && !developerBusy) closeSettings(); });
+ui.closeSettings.addEventListener("click", () => { if (!ui.closeSettings.disabled) closeSettings(); });
 ui.dialog.addEventListener("cancel", event => { event.preventDefault(); });
-ui.settingsDialog.addEventListener("cancel", event => { event.preventDefault(); if (!connecting && !modelSettings.busy && !developerBusy) closeSettings(); });
+ui.settingsDialog.addEventListener("cancel", event => { event.preventDefault(); if (!ui.closeSettings.disabled) closeSettings(); });
 for (const button of ui.settingsNav.querySelectorAll<HTMLButtonElement>("button[data-section]")) {
   button.addEventListener("click", () => {
     selectSettingsSection(button.dataset.section ?? "backend", true);
     if (button.dataset.section === "models") void modelSettings.load();
+    if (button.dataset.section === "context") void contextSettings.loadDirectory();
     if (button.dataset.section === "developer") void loadDeveloperSettings();
   });
 }

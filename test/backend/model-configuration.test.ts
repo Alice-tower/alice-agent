@@ -15,6 +15,7 @@ import { createBackendServer } from "../../src/backend/index.ts";
 import { BackendClient } from "../../src/desktop/backend-client.ts";
 import { API_VERSION, CLIENT_SESSION_HEADER, ProviderDetailsSchema, type ProviderInput, type ProviderTestInput } from "../../src/api/contracts.ts";
 import { fixture as modelServer, chunk, sse } from "../provider/fixture.ts";
+import { mockContext } from "./context-fixture.ts";
 
 const token = "provider-settings-test-access-token";
 type ChatInput = Extract<ProviderInput, { protocol: "openai-chat" | "deepseek" }>;
@@ -28,10 +29,11 @@ async function fixture(t: TestContext, tools: RuntimeTool[] = [], registry = new
   const metadata = new FileModelConfigurationStore(resolve(directory, "model-settings.json"));
   const configuration = new ModelConfiguration(registry, metadata, credentials); await configuration.initialize();
   const storage = openSqliteStorage(":memory:");
+  const context = await mockContext(storage.contextCatalog, tools);
   const runtime = createPiRuntime();
-  const service = new RunService({ store: storage.chat, models: configuration, runtime, tools });
-  const persistentChat = new PersistentChatService({ store: storage.persistentChat, models: configuration, runtime, tools });
-  const server = createBackendServer({ token, service, persistentChat, models: configuration, toolNames: tools.map(tool => tool.name) });
+  const service = new RunService({ store: storage.chat, models: configuration, runtime, context });
+  const persistentChat = new PersistentChatService({ store: storage.persistentChat, models: configuration, runtime, context });
+  const server = createBackendServer({ token, service, persistentChat, models: configuration, context });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address === "object");
   const baseUrl = `http://127.0.0.1:${address.port}`;

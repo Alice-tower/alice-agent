@@ -1,6 +1,6 @@
 # SQLite 数据库结构
 
-当前数据库格式为 v5，默认文件为 `data/alice.sqlite`。普通会话和常驻对话各用一张状态表和一张流水表。时间字段使用 Unix 毫秒。建表约束以源码为准。 [后端与存储](../backend.md) · [建表源码](../../../src/storage/database.ts)
+当前数据库格式为 v8，默认文件为 `data/alice.sqlite`。普通会话和常驻对话各用一张状态表和一张流水表。流水与状态表的时间字段使用 Unix 毫秒。后端在启动时以事务升级版本 5、6、7 并保留已有会话和执行数据。版本 5 新建 `context_items`，版本 6 和 7 保留已有目录条目的 ID、显示名和排序，将历史规则映射到 `conversation-history`，其余已有规则映射到 `system-prompt`，工具保留 `tool`。迁移后的目录项配置类型初始为 `boolean`。建表约束以源码为准。 [后端与存储](../backend.md) · [建表源码](../../../src/storage/database.ts)
 
 ## `session_chat_state`
 
@@ -47,21 +47,35 @@
 | `finished_at` | `INTEGER`，可空 | 任务触发行记录任务结束时间，工具调用行记录结果或跳过的确认时间。结果未知的工具调用留空。 |
 | `tool_name` | `TEXT`，可空 | 工具调用行必须填写的工具名。查询工具返回对应的名称时，通过 `ref_event_id` 读取调用行。 |
 | `text` | `TEXT`，可空 | 用户输入、助手正文或思考、工具返回的文本。 |
-| `payload_json` | `TEXT`，可空，有效 JSON | 结构化输入或输出。当前写入工具调用的参数对象。 |
+| `payload_json` | `TEXT`，可空，有效 JSON | 保存用户消息前置快照或工具调用参数。 |
 | `extra_json` | `TEXT`，可空，JSON 对象 | 任务或事件的附加信息，按事件种类解释。 |
 
 普通会话的 `run_id` 和 `ref_event_id` 通过带 `session_id` 的复合外键引用本会话内的流水。常驻对话的引用指向自己的流水表。工具返回必须有 `ref_event_id`。所有非 `user_message` 事件都必须有 `run_id` 和 `turn`。流水表为任务、事件类型与时间、事件引用提供索引。
 
 | `direction` | `kind` | 正文与附加信息 |
 | --- | --- | --- |
-| `input` | `user_message` | `text` 保存用户输入。任务触发行的 `extra_json` 保存 `providerId`、`model`、策略快照 `policy`、轮数 `turns`，以及适用的活动 `activity`、错误 `error`（含 `code` 和 `message`）、助手消息和首个输出的时间。`pendingContent` 暂存未发布的片段，供异常结束时恢复。任务结束后写入 `outcome`。 |
+| `input` | `user_message` | `text` 保存用户原文。有前置项时，`payload_json` 保存前置快照。任务触发行的 `extra_json` 保存 `providerId`、`model`、策略快照 `policy`、轮数 `turns`，以及适用的活动 `activity`、错误 `error`（含 `code` 和 `message`）、助手消息和首个输出的时间。`pendingContent` 暂存未发布的片段，供异常结束时恢复。任务结束后写入 `outcome`。 |
 | `output` | `assistant_text` | `text` 保存助手正文。`extra_json` 保存轮内位置 `index`，以及适用的来源、签名、未完成或空消息标记。 |
 | `output` | `assistant_reasoning` | `text` 保存助手思考内容。`extra_json` 保存轮内位置 `index`，以及适用的来源、签名或未完成标记。 |
 | `output` | `tool_call` | `tool_name` 是工具名，`payload_json` 保存模型提出的参数。`extra_json.providerCallId` 保存供应商返回的调用标识。`extra_json.registeredAt` 是执行登记时间，提交登记后运行时才可调用工具。附加信息还可记录来源、续聊签名、跳过事实和结果状态。 |
 | `input` | `tool_result` | `text` 保存工具返回文本，`ref_event_id` 指向调用行。工具是否成功记录在调用行的 `extra_json.outcome`。 |
 
-任务最终结果 `outcome` 可取 `completed`、`failed`、`cancelled`、`limited` 或 `interrupted`。工具调用的 `outcome` 可取 `completed`、`failed`、`skipped` 或 `unknown`。登记后确认取消先于实际调用时记为 `skipped`。收尾时，已登记或已开始且缺少明确结果的调用记为 `unknown`，由用户核对。仅由模型提出的调用在流水中保留提议，开始时间、结束时间和结果留空。模型续聊从 `completed` 的任务里重组用户输入、助手消息和工具结果。 [流水读写与还原源码](../../../src/storage/chat-events.ts)
+用户消息前置快照是包含 `temporary` 和 `permanent` 两个数组的 JSON 对象。数组项包含 `ruleId`、`position` 和 `data`，分别记录规则、组装位置和生成的数据。两个数组均空时，`payload_json` 为 `NULL`。历史展示使用 `text` 原文，模型续接按已保存的 `position` 重组 `completed` 任务的永久前置项。 [上下文模块](../context.md)
+
+任务最终结果 `outcome` 可取 `completed`、`failed`、`cancelled`、`limited` 或 `interrupted`。工具调用的 `outcome` 可取 `completed`、`failed`、`skipped` 或 `unknown`。登记后确认取消先于实际调用时记为 `skipped`。收尾时，已登记或已开始且缺少明确结果的调用记为 `unknown`，由用户核对。仅由模型提出的调用在流水中保留提议，开始时间、结束时间和结果留空。启用会话历史时，模型续接从 `completed` 的任务里重组用户输入、助手消息和工具结果。 [流水读写与还原源码](../../../src/storage/chat-events.ts)
+
+## `context_items`
+
+每条内置组装规则或工具在目录中占一行。此表采用 SQLite 严格模式。后端启动时补写尚未入库的条目，按代码注册同步配置类型，保留已有条目的显示名和排序。 [上下文模块](../context.md)
+
+| 字段 | SQLite 类型与约束 | 含义 |
+| --- | --- | --- |
+| `id` | `TEXT`，主键，必填 | 由代码注册的稳定标识，供用途配置引用。 |
+| `kind` | `TEXT`，必填，取 `system-prompt`、`conversation-history`、`user-prefix` 或 `tool` | 分别对应系统提示词、会话历史、用户消息前置和可用工具。 |
+| `config_type` | `TEXT`，必填，取 `boolean`、`integer` 或 `string` | 目录条目的配置值类型。 |
+| `display_name` | `TEXT`，必填 | 设置和对话侧栏使用的显示名称。 |
+| `sort_order` | `INTEGER`，必填 | 可排序条目按该值升序排列，相同值按 ID 排序。会话历史保留已有数值，显示及组装位置由规则定义固定。 |
 
 ## `sqlite_sequence`
 
-SQLite 为自增主键创建的系统表。`name` 是表名，`seq` 是 SQLite 为该表记录的自增序号。应用业务数据存放在上面的四张表中。
+SQLite 为自增主键创建的系统表。`name` 是表名，`seq` 是 SQLite 为该表记录的自增序号。

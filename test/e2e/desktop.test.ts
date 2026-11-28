@@ -13,6 +13,7 @@ import { openSqliteStorage } from "../../src/storage/index.ts";
 import { RunService } from "../../src/runs/index.ts";
 import { PersistentChatService } from "../../src/persistent-chat/index.ts";
 import { memoryModelConfiguration, configureChat } from "../backend/model-fixture.ts";
+import { mockContext } from "../backend/context-fixture.ts";
 import { createBackendServer } from "../../src/backend/index.ts";
 import { API_VERSION, type ConversationDetail } from "../../src/api/contracts.ts";
 
@@ -42,6 +43,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await mkdir(temp, { recursive: true });
   const registry = new ProviderRegistry([]);
   let calls = 0;
+  const systemPrompts: string[] = [];
+  const userPrompts: string[][] = [];
   const toolGate = Promise.withResolvers<void>();
   const answerGate = Promise.withResolvers<void>();
   const answerStarted = Promise.withResolvers<void>();
@@ -58,6 +61,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
     },
     stream: async function* (request: CompletionRequest, options?: RequestOptions): AsyncGenerator<ProviderEvent> {
       calls++;
+      systemPrompts.push(request.messages.flatMap(message => message.role === "system" ? [message.content] : []).join("\n"));
+      userPrompts.push(request.messages.flatMap(message => message.role === "user" && typeof message.content === "string" ? [message.content] : []));
       yield { type: "start" };
       const last = request.messages.at(-1);
       const slow = last?.role === "user" && typeof last.content === "string" && last.content.includes("慢");
@@ -109,10 +114,11 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
     return clock.execute(args, signal);
   } }];
   const runtime = createPiRuntime();
-  const service = new RunService({ store: storage.chat, models, runtime, tools });
-  const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, tools });
+  const context = await mockContext(storage.contextCatalog, tools);
+  const service = new RunService({ store: storage.chat, models, runtime, context });
+  const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, context });
   const token = randomUUID() + randomUUID();
-  const server = createBackendServer({ token, service, persistentChat, models, toolNames: tools.map(tool => tool.name) });
+  const server = createBackendServer({ token, service, persistentChat, models, context });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   assert.ok(address && typeof address === "object");
@@ -154,6 +160,42 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.ok(!saved.includes(token));
   assert.deepEqual(Object.keys(JSON.parse(saved)), ["baseUrl", "encryptedToken"]);
   assert.equal(await page.getByTestId("access-token").inputValue(), "");
+  const contextDrawer = () => page.getByRole("tabpanel", { name: "上下文" });
+  const contextOption = (name: string) => contextDrawer().getByRole("checkbox", { name, exact: true });
+  const contextGroups = ["系统提示词", "会话历史", "用户消息前置", "可用工具"] as const;
+  const contextGroup = (name: typeof contextGroups[number]) => contextDrawer().getByRole("group", { name, exact: true });
+  const systemPromptOrder = () => contextGroup("系统提示词").getByRole("checkbox").evaluateAll(inputs => inputs.map(input => (input as HTMLInputElement).value));
+  const messageTime = () => contextGroup("用户消息前置").getByRole("combobox", { name: "消息时间", exact: true });
+  const saveContext = async () => {
+    await page.getByTestId("save-context-profile").click();
+    await page.getByTestId("context-profile-feedback").filter({ hasText: "已保存" }).waitFor();
+  };
+  await page.getByTestId("open-context").click();
+  assert.equal(await page.getByTestId("context-scope").innerText(), "适用于所有普通对话");
+  assert.ok(await contextDrawer().getByRole("heading", { name: "自动包含" }).isVisible());
+  assert.ok(await contextDrawer().getByText(/本次任务的工具请求和结果/).isVisible());
+  assert.ok(await contextDrawer().getByText(/设置 → 模型服务/).isVisible());
+  await contextOption("基础系统提示").waitFor();
+  assert.deepEqual(await contextDrawer().locator("legend").allTextContents(), contextGroups);
+  assert.deepEqual(await systemPromptOrder(), ["rule.system-prompt", "rule.tool-instructions"]);
+  assert.ok(await contextGroup("会话历史").getByText(/固定在系统提示之后/).isVisible());
+  assert.ok(await contextGroup("可用工具").getByRole("checkbox", { name: "查询时间" }).isVisible());
+  assert.deepEqual(await messageTime().locator("option").allTextContents(), ["关", "临时", "永久"]);
+  assert.equal(await messageTime().inputValue(), "0");
+  for (const name of ["基础系统提示", "会话历史", "工具使用说明", "查询时间"]) {
+    assert.ok(await contextOption(name).isChecked(), `${name} 应默认启用`);
+    assert.ok(await contextOption(name).evaluate(input => Boolean(document.getElementById(input.getAttribute("aria-describedby") ?? "")?.textContent?.trim())), `${name} 应提供说明`);
+  }
+  assert.equal(await contextOption("注入当前时间").count(), 0);
+  await contextOption("基础系统提示").uncheck();
+  await contextOption("会话历史").uncheck();
+  await messageTime().selectOption({ label: "临时" });
+  await saveContext();
+  assert.deepEqual(context.profile("session-chat"), {
+    usage: "session-chat",
+    items: { "rule.system-prompt": false, "rule.tool-instructions": true, "rule.history": false, "rule.message-time": 1, "tool.backend-time": true },
+  });
+  await page.getByRole("button", { name: "关闭上下文侧栏" }).click();
   await page.getByTestId("message-input").fill("读取后端当前时间，计算今天还剩多久");
   await page.getByTestId("send").click();
   const contentOrder = () => page.locator(".message.assistant").last().evaluate(article =>
@@ -277,6 +319,40 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
     assert.ok(await settingsDialog.getByRole("heading", { name, exact: true }).isVisible());
     assert.ok(!await page.getByTestId("backend-url").isVisible());
   }
+  assert.equal(systemPrompts.length, 3);
+  for (const prompt of systemPrompts) {
+    assert.doesNotMatch(prompt, /当前时间（UTC）：/);
+    assert.doesNotMatch(prompt, /你是用户的私人助理/);
+    assert.match(prompt, /get_backend_time/);
+  }
+  const firstRun = service.conversation(service.listConversations()[0]!.id).runs[0]!;
+  const prefixedUser = `【系统注入】\n${JSON.stringify({ timestamp: new Date(firstRun.createdAt).toISOString() })}\n\n【主人的话】\n读取后端当前时间，计算今天还剩多久`;
+  assert.deepEqual(userPrompts, [[prefixedUser], [prefixedUser], [prefixedUser]]);
+  await settingsNav.getByRole("button", { name: "上下文目录", exact: true }).click();
+  const catalog = page.getByTestId("context-catalog");
+  const editBasePrompt = catalog.getByRole("button", { name: "编辑基础系统提示", exact: true });
+  await editBasePrompt.waitFor();
+  assert.deepEqual(await catalog.getByRole("heading", { level: 3 }).allTextContents(), contextGroups);
+  assert.ok(await catalog.getByRole("button", { name: "编辑消息时间", exact: true }).isVisible());
+  assert.equal(await catalog.getByText("注入当前时间", { exact: true }).count(), 0);
+  assert.ok(await catalog.getByText("固定在系统提示之后", { exact: true }).isVisible());
+  const historyRule = context.catalog().find(item => item.id === "rule.history");
+  assert.equal(historyRule?.fixedPosition, "after-system");
+  await catalog.getByRole("button", { name: "编辑会话历史", exact: true }).click();
+  assert.equal(await catalog.getByRole("spinbutton", { name: "排序" }).count(), 0);
+  await catalog.getByRole("textbox", { name: "显示名称" }).fill("已完成对话历史");
+  await catalog.getByRole("button", { name: "保存", exact: true }).click();
+  await catalog.getByRole("button", { name: "编辑已完成对话历史", exact: true }).waitFor();
+  assert.deepEqual(context.catalog().find(item => item.id === "rule.history"), { ...historyRule, displayName: "已完成对话历史" });
+  await editBasePrompt.click();
+  await catalog.getByRole("textbox", { name: "显示名称" }).fill("助手基础提示");
+  await catalog.getByRole("spinbutton", { name: "排序" }).fill("5");
+  await catalog.getByRole("button", { name: "保存", exact: true }).click();
+  await catalog.getByRole("button", { name: "编辑助手基础提示" }).waitFor();
+  const basePrompt = context.catalog().find(item => item.id === "rule.system-prompt");
+  assert.equal(basePrompt?.displayName, "助手基础提示");
+  assert.equal(basePrompt.sortOrder, 5);
+  assert.ok(basePrompt.description);
   await settingsNav.getByRole("button", { name: "后端连接", exact: true }).click();
   await mkdir(resolve("tmp/screenshots"), { recursive: true });
   await page.screenshot({ path: resolve("tmp/screenshots/alice-settings.png") });
@@ -332,6 +408,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.equal(persistentRun.id, "1");
   assert.equal(conversationRun.id, persistentRun.id);
   assert.deepEqual(await contentOrder(), expectedOrder);
+  assert.equal(systemPrompts.length, 6);
+  for (const prompt of systemPrompts.slice(3)) assert.match(prompt, /get_backend_time[\s\S]*你是用户的私人助理/);
   await page.getByTestId("conversation-item").first().click();
   await page.getByTestId("messages").getByText("读取后端当前时间，计算今天还剩多久", { exact: true }).waitFor();
   const firstReasoning = page.locator(".message.assistant .reasoning").first();
@@ -342,6 +420,23 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.getByTestId("messages").getByText("在常驻对话中读取时间", { exact: true }).waitFor();
   assert.ok(!await firstReasoning.evaluate(details => (details as HTMLDetailsElement).open));
   assert.ok(!await ordinaryArticle.evaluate(article => article.isConnected));
+  await page.getByTestId("open-context").click();
+  assert.equal(await page.getByTestId("context-scope").innerText(), "适用于常驻对话");
+  await contextOption("助手基础提示").waitFor();
+  assert.deepEqual(await systemPromptOrder(), ["rule.tool-instructions", "rule.system-prompt"]);
+  assert.ok(await contextOption("助手基础提示").isChecked());
+  assert.ok(await contextOption("已完成对话历史").isChecked());
+  assert.equal(await messageTime().inputValue(), "0");
+  await contextOption("查询时间").uncheck();
+  await saveContext();
+  assert.equal(context.profile("persistent-chat").items["tool.backend-time"], false);
+  await page.getByTestId("conversation-item").first().click();
+  await page.getByTestId("context-scope").filter({ hasText: "所有普通对话" }).waitFor();
+  await contextOption("助手基础提示").waitFor();
+  assert.ok(!await contextOption("助手基础提示").isChecked());
+  assert.ok(!await contextOption("已完成对话历史").isChecked());
+  assert.ok(await contextOption("查询时间").isChecked());
+  assert.equal(await messageTime().inputValue(), "1");
   // Restart the whole client: connection restores, business data comes from the backend.
   await page.evaluate(() => localStorage.setItem("temporary-probe", "not-persistent"));
   await application.close();
@@ -362,6 +457,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.getByTestId("send").click();
   await page.getByTestId("cancel").waitFor({ state: "visible" });
   await slowStarted.promise;
+  assert.deepEqual(userPrompts.at(-1)?.map(message => message.split("\n\n【主人的话】\n").at(-1)), ["请慢慢回答"]);
   await page.getByTestId("run-status").filter({ hasText: "思考中" }).waitFor();
   assert.equal(await page.locator(".message.assistant").last().locator(".message-body").count(), 0);
   await page.getByTestId("cancel").click();

@@ -2,7 +2,7 @@ import { z } from "zod";
 import { ApplicationError } from "../api/application-error.ts";
 import { isRunActive, type ExecutionSnapshot } from "../api/contracts.ts";
 import { ProviderError, type ProviderMessage, type ResolvedModel } from "../provider/index.ts";
-import type { AgentRuntime, RuntimeEvent, RuntimeTool, ToolInvocation } from "../runtime/index.ts";
+import type { AgentRuntime, RuntimeEvent, RuntimeServices, ToolInvocation } from "../runtime/index.ts";
 
 export const PendingRunContentSchema = z.object({
   insertAt: z.number().int().nonnegative(),
@@ -18,7 +18,6 @@ export type ExecutionRecord<Snapshot extends ExecutionSnapshot = ExecutionSnapsh
 
 export interface ExecutionOptions {
   runtime: AgentRuntime;
-  tools: RuntimeTool[];
   limits?: { maxTurns: number; timeoutMs: number };
 }
 
@@ -64,27 +63,25 @@ export class RunExecution<Snapshot extends ExecutionSnapshot> {
   readonly #store: RunPersistence<Snapshot>;
   readonly #schema: z.ZodType<Snapshot>;
   readonly #runtime: AgentRuntime;
-  readonly #tools: RuntimeTool[];
   readonly #limits: NonNullable<ExecutionOptions["limits"]>;
 
   constructor(options: ExecutionOptions, store: RunPersistence<Snapshot>, schema: z.ZodType<Snapshot>) {
     this.#store = store;
     this.#schema = schema;
     this.#runtime = options.runtime;
-    this.#tools = options.tools;
     this.#limits = options.limits ?? { maxTurns: 8, timeoutMs: 180_000 };
   }
 
   start(
     run: ExecutionRecord<Snapshot>,
-    messages: ProviderMessage[],
+    { messages, tools, allowedTools, prepareContext }: { messages: ProviderMessage[] } & Pick<RuntimeServices, "tools" | "allowedTools" | "prepareContext">,
     { provider, policy }: ResolvedModel,
   ): Snapshot {
     const controller = new AbortController();
     const settled = Promise.resolve().then(async () => {
       try {
         for await (const event of this.#runtime.run({ messages, model: policy.model, ...this.#limits, ...policy.parameters }, {
-          provider, tools: this.#tools, allowedTools: this.#tools.map(tool => tool.name), signal: controller.signal,
+          provider, tools, allowedTools, prepareContext, signal: controller.signal,
         })) {
           let toolUpdate: ToolInvocationUpdate | undefined;
           if (event.type === "message-start") {

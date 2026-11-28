@@ -11,6 +11,7 @@ import { RunService } from "../../src/runs/index.ts";
 import { PersistentChatService } from "../../src/persistent-chat/index.ts";
 import { openSqliteStorage } from "../../src/storage/index.ts";
 import { ProviderRegistry, type AssistantMessage, type LlmProvider } from "../../src/provider/index.ts";
+import { mockContext } from "./context-fixture.ts";
 import { configureChat, memoryModelConfiguration } from "./model-fixture.ts";
 
 async function mockModels(provider?: LlmProvider) {
@@ -76,7 +77,7 @@ test("model messages publish atomically before task completion and survive multi
     yield { type: "assistant-message", turn: 2, message: finalMessage };
     yield { type: "done", result: { status: "completed", turns: 2, messages: [...request.messages, finalMessage] } };
   } };
-  const service = new RunService({ store, models, runtime, tools: [] });
+  const service = new RunService({ store, models, runtime, context: await mockContext(storage.contextCatalog) });
   t.after(async () => { publish.resolve(); gate.resolve(); await service.stop(); if (!closed) storage.close(); });
   const conversation = service.createConversation();
   const input = { requestId: randomUUID(), text: "查询时间" };
@@ -192,7 +193,7 @@ for (const { name, emitDeltas, persistent } of [
     }
     const storage = openSqliteStorage(path);
     let closed = false;
-    const options = { models, runtime: createPiRuntime(), tools: [tool] };
+    const options = { models, runtime: createPiRuntime(), context: await mockContext(storage.contextCatalog, [tool]) };
     const service = persistent
       ? new PersistentChatService({ ...options, store: storage.persistentChat })
       : new RunService({ ...options, store: storage.chat });
@@ -277,7 +278,7 @@ for (const [phase, outcome] of [
       },
     });
     const storage = openSqliteStorage(path);
-    const service = new RunService({ store: storage.chat, models, runtime: createPiRuntime(), tools: [tool] });
+    const service = new RunService({ store: storage.chat, models, runtime: createPiRuntime(), context: await mockContext(storage.contextCatalog, [tool]) });
     const register = storage.chat.registerTool.bind(storage.chat);
     if (phase !== "execution cancellation") {
       t.mock.method(storage.chat, "registerTool", (...args: Parameters<typeof register>) => {
@@ -346,7 +347,7 @@ test("embedded NUL round-trips through chat retry, snapshots and continuation hi
   const output = "工具\u0000完整结果";
   const models = await mockModels();
   const storage = openSqliteStorage(":memory:");
-  const service = new RunService({ store: storage.chat, models, tools: [], runtime: { async *run(request, { signal }) {
+  const service = new RunService({ store: storage.chat, models, context: await mockContext(storage.contextCatalog), runtime: { async *run(request, { signal }) {
     const toolCall = { type: "tool-call" as const, id: "clock", name: "clock", arguments: {} };
     yield { type: "assistant-message", turn: 1, message: { role: "assistant", content: [toolCall] } };
     const registeredAt = yield* registerTool(1, toolCall.id, toolCall.name, signal);
@@ -380,7 +381,7 @@ test("a provider failure keeps partial reasoning and text at their original posi
   const models = await mockModels();
   const storage = openSqliteStorage(":memory:");
   const store = storage.chat;
-  const service = new RunService({ store, models, tools: [], runtime: { async *run() {
+  const service = new RunService({ store, models, context: await mockContext(storage.contextCatalog), runtime: { async *run() {
     yield { type: "reasoning-delta", turn: 1, index: 0, text: "查询前的判断" };
     yield { type: "text-delta", turn: 1, index: 1, text: "部分回复" };
     throw new Error("mock provider disconnected");
@@ -410,7 +411,7 @@ test("reused tool call IDs keep separate display blocks and queryable audit rows
   assert.ok(policy);
   await models.setUsage("default", { primaryPolicyId: policy.id });
   const storage = openSqliteStorage(path);
-  const service = new PersistentChatService({ store: storage.persistentChat, models, tools: [], runtime: { async *run(request, { signal }) {
+  const service = new PersistentChatService({ store: storage.persistentChat, models, context: await mockContext(storage.contextCatalog), runtime: { async *run(request, { signal }) {
     for (let turn = 1; turn <= 2; turn++) {
       const primaryCall = { type: "tool-call" as const, id: "reused", name: "clock", arguments: { turn } };
       const extraCall = { type: "tool-call" as const, id: "second", name: "clock", arguments: { turn } };
@@ -484,7 +485,7 @@ for (const status of ["failed", "cancelled", "limited"] as const) {
     const store = storage.chat;
     const reached = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    const service = new RunService({ store, models, tools: [], runtime: { async *run(request) {
+    const service = new RunService({ store, models, context: await mockContext(storage.contextCatalog), runtime: { async *run(request) {
       yield { type: "assistant-message", turn: 1, message: { role: "assistant", content: [{ type: "text", text: "已完成的第一步" }] } };
       yield { type: "message-start", turn: 2, createdAt: Date.now() };
       yield { type: "reasoning-delta", turn: 2, index: 0, text: "尚未完成的思考" };
@@ -557,7 +558,10 @@ test("restart publishes persisted unfinished content with an interruption marker
   storage.close();
   const recoveredStorage = openSqliteStorage(path);
   const recoveredStore = recoveredStorage.chat;
-  const service = new RunService({ store: recoveredStore, models: await mockModels(), tools: [], runtime: { async *run() { throw new Error("Must not resume"); } } });
+  const service = new RunService({
+    store: recoveredStore, models: await mockModels(), context: await mockContext(recoveredStorage.contextCatalog),
+    runtime: { async *run() { throw new Error("Must not resume"); } },
+  });
   t.after(async () => { await service.stop(); recoveredStorage.close(); });
   const recovered = service.run(run.id);
   assert.equal(recovered.status, "interrupted");
