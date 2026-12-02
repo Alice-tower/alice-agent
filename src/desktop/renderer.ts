@@ -110,8 +110,11 @@ function showError(error?: unknown) {
   ui.error.hidden = !ui.error.textContent;
 }
 function policyHint() {
-  if (selected === persistentChat) return info?.mainPolicy ? undefined : "请先在“设置 → 模型服务 → 功能使用”设置主策略。";
-  return info?.chatPolicy ? undefined : "请先在“设置 → 模型服务 → 功能使用”设置主策略，或为普通会话指定策略。";
+  const isPersistent = selected === persistentChat;
+  const policy = isPersistent ? info?.persistentChatPolicy : info?.chatPolicy;
+  if (policy) return;
+  const feature = isPersistent ? "常驻对话" : "普通会话";
+  return `请先在“设置 → 模型服务 → 功能使用”为${feature}配置首选策略。`;
 }
 function runScope(target: ChatTarget): RunReference["scope"] {
   return target === persistentChat ? "persistent-chat" : "conversation";

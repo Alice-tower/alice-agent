@@ -29,7 +29,7 @@
 desktop ── HTTP ──▶ backend ──▶ runs / persistent-chat ──▶ run-execution ──▶ runtime
 ```
 
-供应商保存连接，模型策略保存具体模型和生成参数，功能使用配置设置主策略，各功能默认继承，也可单独引用策略。三层配置均由后端保存，备用策略尚未实现。两类对话通过注入的 `ChatStore` 或 `PersistentChatStore` 保存状态，通过 `run-execution` 跟踪任务。运行时控制循环并调用单轮推理和工具端口。模型配置所需的存储和凭据也从应用启动入口注入。相关实现见 [backend/main.ts](../src/backend/main.ts)。
+供应商保存连接，模型策略保存具体模型和生成参数。每项调用 LLM 的业务功能都必须在「设置 → 模型服务 → 功能使用」提供独立配置，并在业务入口按对应功能解析策略。三层配置均由后端保存。两类对话通过注入的 `ChatStore` 或 `PersistentChatStore` 保存状态，通过 `run-execution` 跟踪任务。运行时控制循环并调用单轮推理和工具端口。模型配置所需的存储和凭据也从应用启动入口注入。相关实现见 [backend/main.ts](../src/backend/main.ts)。
 
 对话入口选择用途，再向 `context` 获取本次任务的初始消息、用户消息前置快照和工具。`context` 按用途配置决定是否通过对话入口读取会话历史。前置快照随原始用户消息保存，`run-execution` 经运行时契约传递组装后的消息和工具。应用启动入口注入上下文存储和已注册工具，运行时另提供可选的每轮消息准备回调。 [上下文模块](modules/context.md)
 

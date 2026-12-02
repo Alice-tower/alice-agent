@@ -193,10 +193,10 @@ test("provider type is locked until all referencing policies are moved or remove
   const replacement: ChatInput = {
     ...input(remote.baseUrl), name: "DeepSeek", protocol: "deepseek", maxTokensField: "max_tokens", apiKey: "new-key",
   };
-  const policyInput = { name: "Default policy", providerId: original.id, model: "test-model", parameters: {} };
+  const policyInput = { name: "Chat policy", providerId: original.id, model: "test-model", parameters: {} };
   const policy = await api.client.savePolicy(policyInput);
   const unused = await api.client.savePolicy({ ...policyInput, name: "Unused policy" });
-  await api.client.setUsage("default", { primaryPolicyId: policy.id });
+  await api.client.setUsage("chat", { primaryPolicyId: policy.id });
 
   const before = await api.metadata.load();
   const secretDirectory = resolve(api.directory, "secrets");
@@ -216,7 +216,7 @@ test("provider type is locked until all referencing policies are moved or remove
 
   const target = await api.client.saveProvider(replacement);
   await api.client.savePolicy({ ...policyInput, providerId: target.id }, policy.id);
-  assert.deepEqual((await api.client.info()).mainPolicy, { id: policy.id, name: policy.name });
+  assert.deepEqual((await api.client.info()).chatPolicy, { id: policy.id, name: policy.name });
   assert.equal(api.configuration.resolve("chat").provider.id, target.id);
   assert.equal((await changeType()).status, 409, "an unassigned policy also locks its provider type");
   await api.client.deletePolicy(unused.id);
@@ -367,7 +367,7 @@ test("Vertex persists service account JSON and applies the saved model strategy 
   const explicitParameters = { ...parameters, includeThoughts: false, vertexSafetySettings: [filter] };
   const updatedPolicy = await api.client.savePolicy({ ...policyInput, parameters: explicitParameters }, policy.id);
   assert.deepEqual(updatedPolicy.parameters, explicitParameters);
-  await api.client.setUsage("default", { primaryPolicyId: policy.id });
+  await api.client.setUsage("chat", { primaryPolicyId: policy.id });
   const restoredPolicy = new ModelConfiguration(registry(), api.metadata, api.credentials);
   await restoredPolicy.initialize();
   assert.deepEqual(restoredPolicy.resolve("chat").policy.parameters, explicitParameters);
@@ -465,6 +465,10 @@ test("invalid stored metadata or missing credentials are rejected instead of sil
   await writeFile(api.metadata.path, "invalid json");
   await assert.rejects(() => api.metadata.load());
   assert.equal(await readFile(api.metadata.path, "utf8"), "invalid json");
+  const danglingLegacyUsage = JSON.stringify({ ...records, usages: [{ usage: "default", primaryPolicyId: randomUUID() }] });
+  await writeFile(api.metadata.path, danglingLegacyUsage);
+  await assert.rejects(() => api.metadata.load(), /Invalid model configuration references/);
+  assert.equal(await readFile(api.metadata.path, "utf8"), danglingLegacyUsage);
   assert.equal(api.configuration.list()[0]?.id, saved.id);
 });
 
@@ -475,15 +479,22 @@ test("three layers are independent, validate references, and reject unavailable 
   assert.equal((await api.client.info()).chatPolicy, null);
   const policyInput = { name: "Daily", providerId: provider.id, model: "chat-model", parameters: {} };
   const chat = await api.client.savePolicy(policyInput);
-  const title = await api.client.savePolicy({ ...policyInput, name: "Titles", model: "cheap-model" });
+  const persistent = await api.client.savePolicy({ ...policyInput, name: "Persistent chat", model: "cheap-model" });
   assert.equal((await api.client.info()).chatPolicy, null, "saving a strategy must not implicitly activate it");
+  assert.equal((await api.client.info()).persistentChatPolicy, null);
+  await api.client.setUsage("persistent-chat", { primaryPolicyId: persistent.id });
   const conversation = await api.client.createConversation();
   await assert.rejects(() => api.client.submit(conversation.id, { requestId: randomUUID(), text: "hello" }), /首选策略/);
   assert.equal(api.service.conversation(conversation.id).runs.length, 0);
   await api.client.setUsage("chat", { primaryPolicyId: chat.id });
-  await api.client.setUsage("title", { primaryPolicyId: title.id });
+  await api.client.setUsage("persistent-chat", { primaryPolicyId: null });
+  await assert.rejects(() => api.client.submitPersistentChat({ requestId: randomUUID(), text: "hello" }), /首选策略/);
+  assert.deepEqual((await api.client.persistentChat()).entries, []);
+  await api.client.setUsage("persistent-chat", { primaryPolicyId: persistent.id });
   assert.equal(api.configuration.resolve("chat").policy.id, chat.id);
-  assert.equal(api.configuration.resolve("title").policy.id, title.id);
+  assert.equal(api.configuration.resolve("persistent-chat").policy.id, persistent.id);
+  assert.deepEqual((await api.client.info()).persistentChatPolicy, { id: persistent.id, name: persistent.name });
+  await assert.rejects(() => api.client.deletePolicy(persistent.id), /策略仍被功能使用/);
   const invalid = [
     { ...policyInput, providerId: randomUUID() }, { ...policyInput, model: "missing" },
     { ...policyInput, parameters: { temperature: 0.2 } }, { ...policyInput, parameters: { topP: 0.8 } },
@@ -499,14 +510,16 @@ test("three layers are independent, validate references, and reject unavailable 
     { ...policyInput, parameters: { thinkingEnabled: false, thinkingBudgetTokens: 100 } },
   ];
   for (const body of invalid) assert.ok((await api.request("/model-policies", "POST", body)).status >= 400);
-  assert.equal((await api.request("/model-usages/chat", "PUT", { primaryPolicyId: chat.id, fallbackPolicyIds: [title.id] })).status, 400);
-  assert.equal((await api.request("/model-usages/unknown", "PUT", { primaryPolicyId: chat.id })).status, 400);
+  assert.equal((await api.request("/model-usages/chat", "PUT", { primaryPolicyId: chat.id, fallbackPolicyIds: [persistent.id] })).status, 400);
+  for (const usage of ["default", "title", "unknown"]) {
+    assert.equal((await api.request(`/model-usages/${usage}`, "PUT", { primaryPolicyId: chat.id })).status, 400);
+  }
   assert.equal((await api.request("/model-usages/chat", "PUT", { primaryPolicyId: randomUUID() })).status, 400);
   assert.equal((await api.request("/model-policies", "POST", policyInput, "bad-token")).status, 401);
   assert.equal((await api.request("/model-usages/chat", "PUT", { primaryPolicyId: chat.id }, "bad-token")).status, 401);
   const restored = new ModelConfiguration(new ProviderRegistry(), api.metadata, api.credentials); await restored.initialize();
   assert.deepEqual(restored.settings(), api.configuration.settings());
-  assert.equal(restored.resolve("title").policy.model, "cheap-model");
+  assert.equal(restored.resolve("persistent-chat").policy.model, "cheap-model");
 });
 
 test("service defaults are omitted on the wire and provider failures never invoke another configured strategy", async t => {
@@ -522,8 +535,7 @@ test("service defaults are omitted on the wire and provider failures never invok
   const policy = await api.client.savePolicy({ name: "Default parameters", providerId: provider.id, model: "test-model", parameters: {} });
   const unused = await api.client.savePolicy({ name: "Other policy", providerId: provider.id, model: "test-model", parameters: { maxOutputTokens: 64 } });
   await api.client.setUsage("chat", { primaryPolicyId: policy.id });
-  await api.client.setUsage("default", { primaryPolicyId: unused.id });
-  await api.client.setUsage("title", { primaryPolicyId: unused.id });
+  await api.client.setUsage("persistent-chat", { primaryPolicyId: unused.id });
   const conversation = await api.client.createConversation();
   const run = await api.client.submit(conversation.id, { requestId: randomUUID(), text: "hello" });
   for (let attempt = 0; attempt < 100 && api.service.run(run.id).status === "running"; attempt++) await delay(10);
@@ -536,50 +548,36 @@ test("service defaults are omitted on the wire and provider failures never invok
   assert.equal(remote.requests.filter(request => request.path.endsWith("/chat/completions")).length, 2);
 });
 
-test("main policy is inherited by unset features, explicit choices override it, and clearing restores inheritance", async t => {
-  const remote = await modelServer(t, (request, response) => {
-    if (request.path.endsWith("/models")) { response.end(JSON.stringify({ data: [{ id: "one" }, { id: "two" }] })); return; }
-    response.writeHead(200, { "content-type": "text/event-stream" });
-    response.end(`data: ${JSON.stringify(chunk({ content: "ok" }))}\n\ndata: ${JSON.stringify(chunk({}, "stop"))}\n\ndata: [DONE]\n\n`);
+test("legacy effective chat policies migrate to explicit feature assignments on startup", async t => {
+  const remote = await modelServer(t, (_, response) => {
+    response.end(JSON.stringify({ data: [{ id: "one" }, { id: "two" }, { id: "three" }] }));
   });
   const api = await fixture(t);
-  const provider = await api.client.saveProvider(input(remote.baseUrl));
-  const first = await api.client.savePolicy({ name: "Main one", providerId: provider.id, model: "one", parameters: { maxOutputTokens: 64 } });
-  const second = await api.client.savePolicy({ name: "Main two", providerId: provider.id, model: "two", parameters: { maxOutputTokens: 128 } });
-  await api.client.setUsage("default", { primaryPolicyId: first.id });
-  assert.equal(api.configuration.resolve("chat").policy.id, first.id);
-  assert.equal(api.configuration.resolve("title").policy.id, first.id);
-  assert.deepEqual((await api.client.info()).chatPolicy, { id: first.id, name: first.name });
-  await assert.rejects(() => api.client.deletePolicy(first.id), /主策略引用/);
-  const conversation = await api.client.createConversation();
-  const run = await api.client.submit(conversation.id, { requestId: randomUUID(), text: "first" });
-  for (let attempt = 0; attempt < 100 && api.service.run(run.id).status === "running"; attempt++) await delay(10);
-  assert.equal(api.service.run(run.id).status, "completed");
-  assert.equal(run.policy?.id, first.id);
-  await api.client.setUsage("title", { primaryPolicyId: first.id });
-  await api.client.setUsage("default", { primaryPolicyId: second.id });
-  assert.equal(api.configuration.resolve("chat").policy.id, second.id);
-  assert.equal(api.configuration.resolve("title").policy.id, first.id);
-  const next = await api.client.submit(conversation.id, { requestId: randomUUID(), text: "second" });
-  for (let attempt = 0; attempt < 100 && api.service.run(next.id).status === "running"; attempt++) await delay(10);
-  assert.equal(next.policy?.id, second.id);
-  assert.equal(api.service.run(run.id).policy?.id, first.id);
-  const calls = remote.requests.filter(request => request.path.endsWith("/chat/completions"));
-  assert.deepEqual(calls.map(call => [call.body.model, call.body.max_completion_tokens]), [["one", 64], ["two", 128]]);
-  await api.client.setUsage("title", { primaryPolicyId: null });
-  assert.equal(api.configuration.resolve("title").policy.id, second.id);
-  await api.client.setUsage("chat", { primaryPolicyId: first.id });
-  await api.client.setUsage("default", { primaryPolicyId: null });
-  assert.equal(api.configuration.resolve("chat").policy.id, first.id);
-  assert.throws(() => api.configuration.resolve("title"), /主策略或该功能/);
-  await api.client.setUsage("default", { primaryPolicyId: second.id });
-  // An absent feature configuration has the same inheritance semantics as null.
+  const provider = await api.client.saveProvider({ ...input(remote.baseUrl), apiKey: "legacy-provider-key" });
+  const formerMain = await api.client.savePolicy({ name: "Default", providerId: provider.id, model: "one", parameters: { maxOutputTokens: 64 } });
+  const explicitChat = await api.client.savePolicy({ name: "Daily", providerId: provider.id, model: "two", parameters: {} });
+  const formerTitle = await api.client.savePolicy({ name: "Lightweight", providerId: provider.id, model: "three", parameters: {} });
   const stored = await api.metadata.load();
-  await api.metadata.save({ ...stored, usages: stored.usages.filter(usage => usage.usage !== "title") });
-  const restored = new ModelConfiguration(new ProviderRegistry(), api.metadata, api.credentials); await restored.initialize();
-  assert.equal(restored.resolve("title").policy.id, second.id);
-  assert.equal(restored.resolve("chat").policy.id, first.id);
-  await restored.setUsage("title", { primaryPolicyId: first.id });
-  assert.equal(restored.resolve("title").policy.id, first.id);
-  await assert.rejects(() => api.client.setUsage("default", { primaryPolicyId: randomUUID() }), /首选策略不存在/);
+  for (const chatPolicyId of [null, explicitChat.id]) {
+    await writeFile(api.metadata.path, JSON.stringify({ ...stored, usages: [
+      { usage: "default", primaryPolicyId: formerMain.id },
+      { usage: "chat", primaryPolicyId: chatPolicyId },
+      { usage: "title", primaryPolicyId: formerTitle.id },
+    ] }));
+    const restored = new ModelConfiguration(new ProviderRegistry(), api.metadata, api.credentials);
+    await restored.initialize();
+    assert.deepEqual(JSON.parse(await readFile(api.metadata.path, "utf8")), { ...stored, usages: [
+      { usage: "chat", primaryPolicyId: chatPolicyId ?? formerMain.id },
+      { usage: "persistent-chat", primaryPolicyId: formerMain.id },
+    ] });
+    assert.equal(restored.resolve("chat").policy.id, chatPolicyId ?? formerMain.id);
+    assert.equal(restored.resolve("persistent-chat").policy.id, formerMain.id);
+    await restored.removePolicy(formerTitle.id);
+    await restored.setUsage("chat", { primaryPolicyId: null });
+
+    const restarted = new ModelConfiguration(new ProviderRegistry(), api.metadata, api.credentials);
+    await restarted.initialize();
+    assert.throws(() => restarted.resolve("chat"), /首选策略/);
+    assert.equal(restarted.resolve("persistent-chat").policy.id, formerMain.id);
+  }
 });

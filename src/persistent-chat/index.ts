@@ -30,7 +30,7 @@ export class PersistentChatService {
       return ExecutionSnapshotSchema.parse(existing.run);
     }
     if (this.#store.runStatus() !== "idle") throw new ApplicationError(409, "conversation-busy", "常驻对话仍在执行，请等待或停止后再发送。");
-    const resolved = this.#models.resolve("default");
+    const resolved = this.#models.resolve("persistent-chat");
     const { provider, policy } = resolved;
     const now = Date.now();
     const context = this.#context.prepareRun({ usage: "persistent-chat", readHistory: () => this.#store.history(), userMessage: input.text, createdAt: now });

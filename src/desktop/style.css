@@ -129,13 +129,10 @@
 .model-section-description{font-size:12px;line-height:1.9;color:#8b997e;margin:0 0 20px}
 .model-usages{display:grid;gap:10px}
 .usage-card{padding:14px 16px}
-.usage-main{background:#f1f6ec;border-color:#d5e1c9}
-.usage-header,.usage-title,.usage-field-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.usage-header,.usage-field-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .usage-header{margin-bottom:9px}
 .usage-header h3{margin:0}
-.usage-title{justify-content:flex-start;min-width:0}
 .usage-header button{padding:5px 11px;font-size:11px}
-.usage-pending{font-size:9px;color:#96a28b;white-space:nowrap}
 .usage-selectors{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px}
 .usage-field{min-width:0}
 .usage-field>label,.usage-field-heading{height:22px;margin:0 0 5px;font-size:11px}

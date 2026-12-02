@@ -46,13 +46,13 @@ test("authenticates requests and validates the backend protocol before exposing 
     requested = String(url);
     assert.equal(new Headers(init?.headers).get("authorization"), "Bearer private-token");
     assert.equal(init?.redirect, "error");
-    return Response.json({ version: API_VERSION, chatPolicy: { id: "00000000-0000-4000-8000-000000000004", name: "Custom policy" }, mainPolicy: null, tools: [] });
+    return Response.json({ version: API_VERSION, chatPolicy: { id: "00000000-0000-4000-8000-000000000004", name: "Custom policy" }, persistentChatPolicy: null, tools: [] });
   };
   const client = await connectedClient(t);
   assert.equal((await client.info()).chatPolicy?.name, "Custom policy");
   assert.equal(requested, `${connection.baseUrl}${apiPath}/info`);
   assert.doesNotMatch(JSON.stringify(client), /private-token/);
-  globalThis.fetch = async () => Response.json({ version: 99, chatPolicy: null, mainPolicy: null, tools: [] });
+  globalThis.fetch = async () => Response.json({ version: 99, chatPolicy: null, persistentChatPolicy: null, tools: [] });
   await assert.rejects(() => client.info(), error => error instanceof ClientError && error.kind === "protocol");
 });
 
@@ -191,7 +191,7 @@ test("lost connection responses retry the same attempt, and every business reque
     }
     if (init?.method === "DELETE") return Response.json({});
     assert.equal(new Headers(init?.headers).get("x-alice-session"), "b".repeat(64)); businessCalls++;
-    return Response.json({ version: API_VERSION, chatPolicy: null, mainPolicy: null, tools: [] });
+    return Response.json({ version: API_VERSION, chatPolicy: null, persistentChatPolicy: null, tools: [] });
   };
   const client = new BackendClient(connection); t.after(() => client.close());
   assert.equal((await client.connect()).status, "connected"); await client.info();

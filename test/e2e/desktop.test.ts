@@ -105,8 +105,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   registry.registerAdapter({ protocol: "openai-chat", create: config => ({ ...provider, id: config.id }) });
   const { models } = await memoryModelConfiguration(registry);
   const { provider: configuredProvider } = await configureChat(models);
-  const mainPolicy = await models.savePolicy({ name: "主策略", providerId: configuredProvider.id, model: "test-model", parameters: {} });
-  await models.setUsage("default", { primaryPolicyId: mainPolicy.id });
+  const persistentChatPolicy = await models.savePolicy({ name: "常驻助手", providerId: configuredProvider.id, model: "test-model", parameters: {} });
+  await models.setUsage("persistent-chat", { primaryPolicyId: persistentChatPolicy.id });
   const storage = openSqliteStorage(resolve(temp, "test.sqlite"));
   const clock = createBackendTimeTool();
   const tools = [{ ...clock, execute: async (args: Parameters<typeof clock.execute>[0], signal: AbortSignal) => {
@@ -314,7 +314,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.ok(!await page.getByTestId("connection-dialog").isVisible());
   assert.equal(await page.getByTestId("settings-current-url").innerText(), env.ALICE_E2E_URL);
   const settingsNav = page.getByRole("navigation", { name: "设置分类" });
-  for (const name of ["模型服务", "工具与权限", "记忆", "平台接入"]) {
+  assert.equal(await settingsNav.getByRole("button", { name: /工具与权限/ }).count(), 0);
+  for (const name of ["模型服务", "记忆", "平台接入"]) {
     await settingsNav.getByRole("button", { name: new RegExp(name) }).click();
     assert.ok(await settingsDialog.getByRole("heading", { name, exact: true }).isVisible());
     assert.ok(!await page.getByTestId("backend-url").isVisible());
@@ -404,7 +405,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
   const persistentRun = persistentChat.detail().entries[0]!.run;
   const conversationRun = service.conversation(service.listConversations()[0]!.id).runs[0]!;
-  assert.equal(persistentRun.policy?.id, mainPolicy.id);
+  assert.equal(persistentRun.policy?.id, persistentChatPolicy.id);
   assert.equal(persistentRun.id, "1");
   assert.equal(conversationRun.id, persistentRun.id);
   assert.deepEqual(await contentOrder(), expectedOrder);
@@ -511,7 +512,7 @@ test("Electron keeps the unknown-tool warning visible and identifies a skipped t
       case `/api/v${API_VERSION}/client-session`:
         response.end(JSON.stringify({ status: "connected", credential: "a".repeat(64), timeoutSeconds: 30 })); break;
       case `/api/v${API_VERSION}/info`:
-        response.end(JSON.stringify({ version: API_VERSION, chatPolicy: null, mainPolicy: null, tools: [] })); break;
+        response.end(JSON.stringify({ version: API_VERSION, chatPolicy: null, persistentChatPolicy: null, tools: [] })); break;
       case `/api/v${API_VERSION}/conversations`:
         response.end(JSON.stringify([detail.conversation])); break;
       case `/api/v${API_VERSION}/conversations/${conversationId}`:

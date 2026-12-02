@@ -57,7 +57,7 @@ test("context choices reach both chat entry points, stay fixed within a task, an
   }) }]);
   const { models } = await memoryModelConfiguration(registry);
   const { policy } = await configureChat(models);
-  await models.setUsage("default", { primaryPolicyId: policy.id });
+  await models.setUsage("persistent-chat", { primaryPolicyId: policy.id });
   const context = new ContextService({ catalog: storage.contextCatalog, profiles: new FileContextProfileStore(profilePath), tools: [registerBackendTimeTool()] });
   await context.initialize();
   const runtime = createPiRuntime();

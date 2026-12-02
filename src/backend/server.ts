@@ -73,12 +73,12 @@ export function createBackendServer(options: {
         if (method === "PUT") return json(200, await sessions.saveDeveloperSettings(DeveloperSettingsSchema.parse(await readBody())));
       }
       if (method === "GET" && parts.length === 3 && parts[2] === "info") {
-        const policy = models.effectivePolicy("chat");
-        const primary = models.effectivePolicy("default");
+        const chat = models.effectivePolicy("chat");
+        const persistentChat = models.effectivePolicy("persistent-chat");
         return json(200, {
           version: API_VERSION,
-          chatPolicy: policy ? { id: policy.id, name: policy.name } : null,
-          mainPolicy: primary ? { id: primary.id, name: primary.name } : null,
+          chatPolicy: chat ? { id: chat.id, name: chat.name } : null,
+          persistentChatPolicy: persistentChat ? { id: persistentChat.id, name: persistentChat.name } : null,
           tools: context.toolNames(),
         });
       }

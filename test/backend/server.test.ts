@@ -136,7 +136,7 @@ test("API requires bearer authentication, reports version and validates requests
   const info = await (await api.request("/info")).json();
   assert.equal(info.version, API_VERSION);
   assert.deepEqual(info.chatPolicy, { id: api.policy.id, name: "Test policy" });
-  assert.equal(info.mainPolicy, null);
+  assert.equal(info.persistentChatPolicy, null);
   assert.doesNotMatch(JSON.stringify(info), /test-backend-token|baseUrl|apiKey/);
   assert.equal((await api.request("/conversations", { extra: true })).status, 400);
   assert.equal((await api.request("/does-not-exist")).status, 404);
@@ -223,7 +223,7 @@ test("session submissions are idempotent and each conversation has an independen
   }
 });
 
-test("persistent chat uses the main policy and keeps its requests, tasks and context separate", { timeout: 5_000 }, async t => {
+test("persistent chat uses its own policy and keeps its requests, tasks and context separate", { timeout: 5_000 }, async t => {
   const cancelled = Promise.withResolvers<void>();
   t.after(() => cancelled.resolve());
   const controlled = controlledRuntime(cancelled.promise);
@@ -233,11 +233,11 @@ test("persistent chat uses the main policy and keeps its requests, tasks and con
   const detail = async () => PersistentChatDetailSchema.parse(await (await api.request(chat)).json());
   assert.deepEqual(await detail(), { entries: [] });
   assert.equal((await api.request(chat + "/messages", { ...body, text: "" })).status, 400);
-  assert.equal((await api.request(chat + "/messages", body)).status, 400, "a regular chat override does not enable the persistent chat");
+  assert.equal((await api.request(chat + "/messages", body)).status, 400, "a regular chat assignment does not enable the persistent chat");
   assert.equal(controlled.requests.length, 0);
 
-  const main = await api.models.savePolicy({ name: "Main", providerId: api.provider.id, model: api.policy.model, parameters: { maxOutputTokens: 64 } });
-  await api.models.setUsage("default", { primaryPolicyId: main.id });
+  const persistentPolicy = await api.models.savePolicy({ name: "Persistent chat", providerId: api.provider.id, model: api.policy.model, parameters: { maxOutputTokens: 64 } });
+  await api.models.setUsage("persistent-chat", { primaryPolicyId: persistentPolicy.id });
   const submit = async (message: typeof body) => {
     const response = await api.request(chat + "/messages", message);
     assert.equal(response.status, 202);
@@ -253,7 +253,7 @@ test("persistent chat uses the main policy and keeps its requests, tasks and con
   };
   const first = await submit(body);
   assert.match(first.id, /^[1-9]\d*$/);
-  assert.equal(first.policy?.id, main.id);
+  assert.equal(first.policy?.id, persistentPolicy.id);
   assert.equal((await submit(body)).id, first.id);
   assert.equal((await api.request(chat + "/messages", { ...body, text: "changed" })).status, 409);
   assert.equal((await api.request(chat + "/messages", input())).status, 409);
@@ -268,7 +268,7 @@ test("persistent chat uses the main policy and keeps its requests, tasks and con
   const storedPersistent = ExecutionSnapshotSchema.parse(await (await api.request(`${chat}/runs/${ordinaryRun.id}`)).json());
   assert.equal(storedOrdinary.conversationId, regular.id);
   assert.equal(storedOrdinary.policy?.id, api.policy.id);
-  assert.equal(storedPersistent.policy?.id, main.id);
+  assert.equal(storedPersistent.policy?.id, persistentPolicy.id);
   const cancel = await api.request(`${chat}/runs/${first.id}/cancel`, {});
   assert.equal(cancel.status, 200);
   const stopping = ExecutionSnapshotSchema.parse(await cancel.json());
@@ -298,8 +298,6 @@ test("persistent chat uses the main policy and keeps its requests, tasks and con
 test("chat resolves its policy on the backend and freezes parameters across edits and idempotent retries", async t => {
   const controlled = controlledRuntime();
   const api = await fixture(t, controlled.runtime);
-  await api.models.setUsage("default", { primaryPolicyId: api.policy.id });
-  await api.models.setUsage("chat", { primaryPolicyId: null });
   await api.models.savePolicy({ name: "First", providerId: api.provider.id, model: "test-model", parameters: { maxOutputTokens: 50, verbosity: "high" } }, api.policy.id);
   const conversation = await api.create();
   const body = input();
@@ -329,7 +327,7 @@ test("failed policy and usage persistence leaves the entire reference graph unch
   store.save = async () => { throw new Error("disk full"); };
   await assert.rejects(() => models.savePolicy({ name: "Changed", providerId: provider.id, model: "test-model", parameters: { maxOutputTokens: 64 } }, policy.id), /disk full/);
   await assert.rejects(() => models.setUsage("chat", { primaryPolicyId: unused.id }), /disk full/);
-  await assert.rejects(() => models.setUsage("default", { primaryPolicyId: unused.id }), /disk full/);
+  await assert.rejects(() => models.setUsage("persistent-chat", { primaryPolicyId: unused.id }), /disk full/);
   await assert.rejects(() => models.removePolicy(unused.id), /disk full/);
   assert.deepEqual(models.settings(), before);
   assert.equal(models.resolve("chat").policy.id, policy.id);

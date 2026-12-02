@@ -183,7 +183,7 @@ for (const { name, emitDeltas, persistent } of [
     const models = await mockModels(provider);
     const policy = models.effectivePolicy("chat");
     assert.ok(policy);
-    await models.setUsage("default", { primaryPolicyId: policy.id });
+    await models.setUsage("persistent-chat", { primaryPolicyId: policy.id });
     let path = ":memory:";
     if (persistent) {
       await mkdir(resolve("tmp"), { recursive: true });
@@ -409,7 +409,7 @@ test("reused tool call IDs keep separate display blocks and queryable audit rows
   const models = await mockModels();
   const policy = models.effectivePolicy("chat");
   assert.ok(policy);
-  await models.setUsage("default", { primaryPolicyId: policy.id });
+  await models.setUsage("persistent-chat", { primaryPolicyId: policy.id });
   const storage = openSqliteStorage(path);
   const service = new PersistentChatService({ store: storage.persistentChat, models, context: await mockContext(storage.contextCatalog), runtime: { async *run(request, { signal }) {
     for (let turn = 1; turn <= 2; turn++) {

@@ -107,7 +107,7 @@ test("an idle desktop uses its negotiated 20s timeout, clears its view, and reco
       heartbeats++; if (blockHeartbeat) response.statusCode = 503;
       response.end(JSON.stringify(blockHeartbeat ? { error: { code: "unavailable", message: "Temporary failure" } } : {}));
     } else if (request.method === "DELETE") response.end("{}");
-    else if (path === `${apiPath}/info`) response.end(JSON.stringify({ version: API_VERSION, chatPolicy: null, mainPolicy: null, tools: [] }));
+    else if (path === `${apiPath}/info`) response.end(JSON.stringify({ version: API_VERSION, chatPolicy: null, persistentChatPolicy: null, tools: [] }));
     else if (path === `${apiPath}/conversations`) response.end(JSON.stringify([conversation]));
     else if (path === `${apiPath}/conversations/${id}`) response.end(JSON.stringify({ conversation, messages: [{ id: randomUUID(), role: "user", text: "断开后必须清理的消息", createdAt: 0, runId }], runs: [] }));
     else { response.statusCode = 404; response.end("{}"); }

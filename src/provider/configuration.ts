@@ -18,7 +18,14 @@ type VertexConnection = Omit<z.infer<typeof VertexProviderRecordSchema>, "name">
 type PreparedProvider = { provider: LlmProvider; connection: ChatConnection | VertexConnection; newSecret?: string };
 export const ModelConfigurationRecordSchema = z.strictObject({
   providers: z.array(ProviderRecordSchema), policies: z.array(ModelPolicySchema), usages: z.array(ModelUsageDetailsSchema),
-});
+}).refine(({ providers, policies, usages }) => {
+  const providerIds = new Set(providers.map(record => record.id));
+  const policyIds = new Set(policies.map(record => record.id));
+  return providerIds.size === providers.length && policyIds.size === policies.length
+    && new Set(usages.map(record => record.usage)).size === usages.length
+    && policies.every(policy => providerIds.has(policy.providerId))
+    && usages.every(usage => usage.primaryPolicyId === null || policyIds.has(usage.primaryPolicyId));
+}, "Invalid model configuration references.");
 export type ModelConfigurationRecord = z.infer<typeof ModelConfigurationRecordSchema>;
 export interface ModelConfigurationStore {
   load(): Promise<ModelConfigurationRecord>;
@@ -105,13 +112,6 @@ export class ModelConfiguration implements ModelResolver {
 
   async initialize(): Promise<void> {
     const state = ModelConfigurationRecordSchema.parse(await this.#store.load());
-    if (new Set(state.providers.map(record => record.id)).size !== state.providers.length
-      || new Set(state.policies.map(record => record.id)).size !== state.policies.length
-      || new Set(state.usages.map(record => record.usage)).size !== state.usages.length
-      || state.policies.some(policy => !state.providers.some(provider => provider.id === policy.providerId))
-      || state.usages.some(usage => usage.primaryPolicyId && !state.policies.some(policy => policy.id === usage.primaryPolicyId))) {
-      throw new Error("Invalid model configuration references.");
-    }
     for (const policy of state.policies) {
       const provider = state.providers.find(record => record.id === policy.providerId);
       if (provider && parameterError(provider.protocol, policy)) throw new Error("Invalid saved model parameters.");
@@ -243,7 +243,6 @@ export class ModelConfiguration implements ModelResolver {
   removePolicy(id: string): Promise<void> {
     return this.#serialize(async () => {
       if (!this.#state.policies.some(policy => policy.id === id)) throw new ModelConfigurationError(404, "模型策略不存在。");
-      if (this.#state.usages.some(usage => usage.usage === "default" && usage.primaryPolicyId === id)) throw new ModelConfigurationError(409, "策略仍被主策略引用，请先更换或清除主策略。");
       if (this.#state.usages.some(usage => usage.primaryPolicyId === id)) throw new ModelConfigurationError(409, "策略仍被功能使用，请先更换或清除该功能的首选策略。");
       const next = { ...this.#state, policies: this.#state.policies.filter(policy => policy.id !== id) };
       await this.#store.save(next); this.#state = next;
@@ -259,14 +258,13 @@ export class ModelConfiguration implements ModelResolver {
     });
   }
   effectivePolicy(usage: ModelUsage): ModelPolicy | undefined {
-    const id = this.#state.usages.find(item => item.usage === usage)?.primaryPolicyId
-      ?? this.#state.usages.find(item => item.usage === "default")?.primaryPolicyId;
+    const id = this.#state.usages.find(item => item.usage === usage)?.primaryPolicyId;
     const policy = this.#state.policies.find(item => item.id === id);
     return policy ? structuredClone(policy) : undefined;
   }
   resolve(usage: ModelUsage): ResolvedModel {
     const policy = this.effectivePolicy(usage);
-    if (!policy) throw new ModelConfigurationError(400, "请先在“设置 → 模型服务 → 功能使用”配置主策略或该功能的首选策略。");
+    if (!policy) throw new ModelConfigurationError(400, "请先在“设置 → 模型服务 → 功能使用”为该功能配置首选策略。");
     const provider = this.#record(policy.providerId);
     return { provider: this.#registry.get(provider.id), policy: {
       ...policy, providerName: provider.name, ...(provider.protocol !== "google-vertex" && { maxTokensField: provider.maxTokensField }),

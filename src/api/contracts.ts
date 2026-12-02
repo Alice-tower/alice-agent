@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const API_VERSION = 11;
+export const API_VERSION = 12;
 export const API_VERSION_MISMATCH = "version-mismatch";
 export const CLIENT_HEARTBEAT_INTERVAL_MS = 10_000;
 export const DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS = 30;
@@ -128,7 +128,7 @@ export function vertexModelParametersSchema(model: string) {
   });
 }
 export const ModelPolicySchema = ModelPolicyInputSchema.extend({ id: z.uuid() });
-export const ModelUsageSchema = z.enum(["default", "chat", "title"]);
+export const ModelUsageSchema = z.enum(["chat", "persistent-chat"]);
 export const ModelUsageInputSchema = z.strictObject({ primaryPolicyId: z.uuid().nullable() });
 export const ModelUsageDetailsSchema = ModelUsageInputSchema.extend({ usage: ModelUsageSchema });
 export const ModelSettingsSchema = z.object({
@@ -146,7 +146,7 @@ const PolicyReferenceSchema = z.object({ id: z.uuid(), name: z.string() });
 export const ServerInfoSchema = z.object({
   version: z.literal(API_VERSION),
   chatPolicy: PolicyReferenceSchema.nullable(),
-  mainPolicy: PolicyReferenceSchema.nullable(),
+  persistentChatPolicy: PolicyReferenceSchema.nullable(),
   tools: z.array(z.string()),
 });
 export const ModelsSchema = z.array(z.object({ id: z.string(), name: z.string() }));

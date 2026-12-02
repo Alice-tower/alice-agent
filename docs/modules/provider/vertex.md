@@ -7,7 +7,7 @@ Google Vertex AI (Gemini) 供应商使用 Google Cloud Gemini Enterprise Agent P
 1. 在「设置 → 模型服务 → 供应商」选择 Google Vertex AI (Gemini)，填写名称和区域，并粘贴整份服务账号 JSON。区域默认为 `global`，也可填单一区域或多区域 `us`、`eu`。项目 ID 从 `project_id` 读取。模型可用区域见 [Google 区域文档](https://docs.cloud.google.com/gemini-enterprise-agent-platform/resources/locations)。
 2. 保存时，后端检查 `service_account` 类型、项目 ID、账号邮件地址和 RSA 私钥格式。JSON 原文写入后端独立凭据文件，Unix 文件权限为 `0600`。配置读取只返回项目、区域与凭据状态。编辑时可保留或整份替换，替换在配置提交成功后生效。
 3. 点击「测试连接」可以用草稿凭据验证 Google 认证和模型目录访问。目录发现使用指定区域的 Google 发布者模型，单个模型的推理权限由实际调用验证。
-4. 创建一个模型策略并设为主策略。在对话中请求使用后端时间工具，确认模型调用工具后能继续生成答案。
+4. 创建模型策略，在「设置 → 模型服务 → 功能使用」将其设为要测试的对话功能的首选策略。在该对话中请求使用后端时间工具，确认模型调用工具后能继续生成答案。
 
 模型策略可配置输出 Token 上限和思考强度。Gemini 4 的思考强度可选低、中、高，Neon 和 Hydrogen 还提供更高档。留空时使用模型默认值。选定档位后，后端发送 Gemini 的 `generationConfig.thinkingConfig.thinkingLevel`。 [Google 思考档位](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking)
 

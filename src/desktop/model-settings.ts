@@ -4,7 +4,7 @@ import { modelParameterSummary } from "./model-parameters.ts";
 import { ProviderForm, VERTEX_PROVIDER_LABEL } from "./provider-form.ts";
 import { VertexSafetyForm } from "./vertex-safety-form.ts";
 
-const usageNames: Record<ModelUsage, string> = { default: "主策略", chat: "普通会话", title: "标题生成" };
+const usageNames: Record<ModelUsage, string> = { chat: "普通会话", "persistent-chat": "常驻对话" };
 
 function element<T extends HTMLElement>(id: string): T {
   const found = document.getElementById(id);
@@ -107,7 +107,7 @@ export class ModelSettings {
         const policy = await unwrap(bridge.savePolicy(this.#policyInput(), this.#policyEditing?.id));
         if (!current()) return;
         this.#state.policies = [...this.#state.policies.filter(item => item.id !== policy.id), policy];
-        this.discardDraft(); await this.#afterCommit(current, "模型策略已保存，功能使用配置保持不变。");
+        this.discardDraft(); await this.#afterCommit(current, "模型策略已保存。");
       });
     });
     const tabs = [...ui.tabs.querySelectorAll<HTMLButtonElement>("button[data-pane]")];
@@ -312,26 +312,17 @@ export class ModelSettings {
   }
   #renderUsages() {
     const ui = this.#ui; ui.usages.replaceChildren();
-    const mainId = this.#state.usages.find(item => item.usage === "default")?.primaryPolicyId;
-    const mainPolicy = this.#state.policies.find(policy => policy.id === mainId);
     for (const usage of ModelUsageSchema.options) {
-      const isMain = usage === "default";
-      const form = document.createElement("form"); form.className = `settings-card provider-form usage-card${isMain ? " usage-main" : ""}`;
+      const form = document.createElement("form"); form.className = "settings-card provider-form usage-card";
       const header = document.createElement("div"); header.className = "usage-header";
-      const title = document.createElement("div"); title.className = "usage-title";
-      const heading = document.createElement("h3"); heading.textContent = usageNames[usage]; title.append(heading);
-      if (usage === "title") {
-        const pending = document.createElement("span"); pending.className = "usage-pending"; pending.textContent = "功能待接入";
-        pending.title = "可以提前保存策略，当前仍使用消息摘要作为会话标题。"; title.append(pending);
-      }
+      const heading = document.createElement("h3"); heading.textContent = usageNames[usage];
       const save = document.createElement("button"); save.type = "submit"; save.className = "settings-primary"; save.textContent = "保存"; save.dataset.testid = `save-usage-${usage}`;
-      save.setAttribute("aria-label", `保存${heading.textContent}配置`); header.append(title, save);
+      save.setAttribute("aria-label", `保存${usageNames[usage]}配置`); header.append(heading, save);
       const selectors = document.createElement("div"); selectors.className = "usage-selectors";
       const primary = document.createElement("div"); primary.className = "usage-field";
       const label = document.createElement("label"); label.htmlFor = `usage-${usage}`; label.textContent = "首选策略";
       const select = document.createElement("select"); select.id = label.htmlFor; select.dataset.testid = `usage-${usage}`;
-      const empty = document.createElement("option"); empty.value = "";
-      empty.textContent = isMain ? "未设置主策略" : mainPolicy ? `继承主策略 · ${mainPolicy.name}` : "继承主策略（未设置）";
+      const empty = document.createElement("option"); empty.value = ""; empty.textContent = "未配置";
       select.append(empty);
       for (const policy of this.#state.policies) {
         const option = document.createElement("option"); option.value = policy.id; option.textContent = `${policy.name} · ${policy.model}`; select.append(option);
@@ -353,9 +344,6 @@ export class ModelSettings {
       const placeholder = document.createElement("option"); placeholder.textContent = "尚未启用"; disabled.append(placeholder);
       fallback.append(fallbackHeading, disabled); selectors.append(primary, fallback);
       form.append(header, selectors);
-      if (isMain) {
-        const hint = document.createElement("p"); hint.className = "field-hint"; hint.textContent = "常驻对话和未单独指定策略的功能使用主策略。"; form.append(hint);
-      }
       form.addEventListener("submit", event => {
         event.preventDefault(); void this.#perform(async current => {
           const input = { primaryPolicyId: select.value || null };

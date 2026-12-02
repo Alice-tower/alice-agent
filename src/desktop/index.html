@@ -47,7 +47,6 @@
         <span class="settings-nav-label">助手</span>
         <button type="button" data-section="models" aria-controls="settings-models">模型服务</button>
         <button type="button" data-section="context" aria-controls="settings-context">上下文目录</button>
-        <button type="button" data-section="tools" aria-controls="settings-tools">工具与权限 <small>待开放</small></button>
         <button type="button" data-section="memory" aria-controls="settings-memory">记忆 <small>待开放</small></button>
         <span class="settings-nav-label">接入</span>
         <button type="button" data-section="channels" aria-controls="settings-channels">平台接入 <small>待开放</small></button>
@@ -131,13 +130,13 @@
                     <p class="field-hint">各类别默认跟随服务。Vertex 的内置安全规则仍然生效。</p>
                   </details>
               </div>
-              <label for="policy-name">策略名称</label><input id="policy-name" data-testid="policy-name" maxlength="80" placeholder="例如：日常助手、轻量标题" required autocomplete="off">
+              <label for="policy-name">策略名称</label><input id="policy-name" data-testid="policy-name" maxlength="80" placeholder="例如日常助手、常驻助手" required autocomplete="off">
               </div>
               <div class="dialog-actions"><button id="cancel-policy" class="settings-secondary" type="button">取消</button><button id="save-policy" data-testid="save-policy" class="settings-primary" type="submit" hidden>保存策略</button></div>
             </form>
           </div>
           <div id="model-pane-usages" role="tabpanel" aria-labelledby="model-tab-usages" hidden>
-            <p class="model-section-description">各功能默认继承主策略，也可单独指定。修改仅用于后续任务。</p>
+            <p class="model-section-description">每项功能单独配置首选策略。修改仅用于后续任务。</p>
             <div id="model-usages" data-testid="model-usages" class="model-usages"></div>
           </div>
           <div id="model-delete-confirmation" class="settings-card provider-delete-confirmation" role="group" aria-labelledby="model-delete-title" hidden><h3 id="model-delete-title">确认删除？</h3><p>被策略或功能引用的配置需要先解除引用。已有会话历史和任务记录会保留。</p><div class="dialog-actions"><button id="cancel-model-delete" type="button" class="settings-secondary">取消</button><button id="confirm-model-delete" data-testid="confirm-model-delete" type="button" class="settings-danger">确认删除</button></div></div>
@@ -147,10 +146,6 @@
           <div class="settings-section-heading"><h2 id="settings-context-title" tabindex="-1">上下文目录</h2><p>显示名称和排序适用于普通对话和常驻对话。每组内可排序的项目按排序值从小到大排列。</p></div>
           <p id="context-catalog-feedback" class="provider-feedback" role="status" hidden></p>
           <div id="context-catalog" class="context-catalog" data-testid="context-catalog"></div>
-        </section>
-        <section id="settings-tools" aria-labelledby="settings-tools-title" hidden>
-          <div class="settings-section-heading"><h2 id="settings-tools-title" tabindex="-1">工具与权限</h2><p>了解并管理 Alice 可以执行的操作。</p></div>
-          <div class="settings-card settings-planned"><span class="planned-badge">待开放</span><h3>按需开放工具能力</h3><p>计划在这里展示可用工具，并配置工具的使用权限。</p><p>当前工具由后端提供，默认操作后端所在的机器。</p></div>
         </section>
         <section id="settings-memory" aria-labelledby="settings-memory-title" hidden>
           <div class="settings-section-heading"><h2 id="settings-memory-title" tabindex="-1">记忆</h2><p>管理 Alice 长期记住的信息。</p></div>
