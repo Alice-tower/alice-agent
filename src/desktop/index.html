@@ -197,7 +197,10 @@
   </main>
   <aside id="context-sidebar" class="context-sidebar" aria-label="对话右侧栏" hidden>
     <div class="context-sidebar-header">
-      <div role="tablist" aria-label="对话右侧栏"><button id="context-tab" type="button" class="context-tab" role="tab" aria-selected="true" aria-controls="context-pane">上下文</button></div>
+      <div class="context-tabs" role="tablist" aria-label="对话右侧栏">
+        <button id="context-tab" type="button" class="context-tab" role="tab" aria-selected="true" aria-controls="context-pane">上下文</button>
+        <button id="request-records-tab" type="button" class="context-tab" role="tab" aria-selected="false" aria-controls="request-records-pane" tabindex="-1">请求记录</button>
+      </div>
       <button id="close-context" type="button" class="close-settings" aria-label="关闭上下文侧栏">×</button>
     </div>
     <div id="context-pane" class="context-pane" role="tabpanel" aria-labelledby="context-tab">
@@ -213,7 +216,21 @@
       </form>
       <p class="context-model-note">模型和生成参数在「设置 → 模型服务」中配置。</p>
     </div>
+    <div id="request-records-pane" class="context-pane" role="tabpanel" aria-labelledby="request-records-tab" hidden>
+      <div class="request-records-toolbar">
+        <p id="request-records-status" role="status"></p>
+        <button id="refresh-request-records" class="settings-secondary" type="button">刷新</button>
+      </div>
+      <div id="request-records-list" class="request-records-list"></div>
+    </div>
   </aside>
+  <dialog id="request-record-dialog" class="request-record-dialog" aria-labelledby="request-record-dialog-title">
+    <div class="request-record-dialog-header">
+      <h2 id="request-record-dialog-title">请求详情</h2>
+      <form method="dialog"><button class="settings-secondary" type="submit">关闭</button></form>
+    </div>
+    <div id="request-record-dialog-content"></div>
+  </dialog>
   </div>
   <script src="renderer.js"></script>
 </body>

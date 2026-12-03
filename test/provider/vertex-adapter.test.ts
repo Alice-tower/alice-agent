@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, verify } from "node:crypto";
 import { test, type TestContext } from "node:test";
-import type { CompletionRequest, ProviderEvent } from "../../src/provider/contracts.ts";
+import type { CompletionRequest, ModelHttpRequest, ProviderEvent } from "../../src/provider/contracts.ts";
 import { ProviderError } from "../../src/provider/errors.ts";
 import { googleVertexAdapter } from "../../src/provider/google-vertex.ts";
 
@@ -124,10 +124,13 @@ test("Vertex uses US and EU multi-region endpoints for discovery and inference",
 
 test("Vertex streams native tool calls and replays their signatures while reusing the SDK token", async t => {
   let requests = 0;
+  const records: ModelHttpRequest[] = [];
+  const observe = { onHttpRequest: (record: ModelHttpRequest) => { records.push(record); } };
   const tokenRequests = mockGoogle(t, (url, init) => {
     assert.equal(url.origin, "https://aiplatform.googleapis.com");
     assert.equal(url.pathname, "/v1/projects/fixture-project/locations/global/publishers/google/models/gemini-4-neon:streamGenerateContent");
     assert.equal(url.searchParams.get("alt"), "sse");
+    assert.deepEqual(records.at(-1), { method: "POST", url: url.href, body: init.body });
     const body = JSON.parse(String(init.body));
     if (++requests === 1) {
       assert.deepEqual(body.generationConfig, { maxOutputTokens: 64, thinkingConfig: { includeThoughts: true } });
@@ -148,7 +151,7 @@ test("Vertex streams native tool calls and replays their signatures while reusin
   });
   const provider = googleVertexAdapter.create(fixture);
   const events: ProviderEvent[] = [];
-  for await (const event of provider.stream({ ...request, toolChoice: { name: "time" }, maxOutputTokens: 64, includeThoughts: true })) events.push(event);
+  for await (const event of provider.stream({ ...request, toolChoice: { name: "time" }, maxOutputTokens: 64, includeThoughts: true }, observe)) events.push(event);
   assert.deepEqual(events.map(event => event.type), ["start", "reasoning-delta", "tool-call-delta", "tool-call", "done"]);
   const tail = events.at(-1);
   assert.ok(tail?.type === "done");
@@ -159,12 +162,13 @@ test("Vertex streams native tool calls and replays their signatures while reusin
   assert.equal(tail.result.usage?.reasoningTokens, 3);
   const result = await provider.complete({ ...request, messages: [
     ...request.messages, tail.result.message, { role: "tool", toolCallId: "call-1", name: "time", content: "3 PM" },
-  ] });
+  ] }, observe);
   assert.deepEqual(result.message.content, [{ type: "text", text: "It is 3 PM." }]);
   assert.equal(result.model, "gemini-4-neon-001");
   assert.equal(result.usage, undefined);
   assert.equal(tokenRequests(), 1);
   assert.equal(requests, 2);
+  assert.equal(records.length, 2);
 });
 
 test("Vertex replays thought signatures on their original text parts, including empty ones", async t => {

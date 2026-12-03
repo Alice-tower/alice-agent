@@ -68,7 +68,10 @@ export interface RequestOptions {
   signal?: AbortSignal;
   /** Total operation deadline, including streaming, in milliseconds. */
   timeoutMs?: number;
+  onHttpRequest?: (request: import("../api/contracts.ts").ModelHttpRequest) => void;
 }
+
+export type { ModelHttpRequest } from "../api/contracts.ts";
 
 export interface TokenUsage {
   inputTokens: number;

@@ -8,6 +8,7 @@ import type { CompletionRequest, CompletionResult, LlmProvider, ModelInfo, Provi
 import { httpError, ProviderError } from "./errors.ts";
 import { fromPiResult, fromPiToolCall, toPiMessages } from "./pi-messages.ts";
 import { operation, parseConfig, parseRequest } from "./validation.ts";
+import { captureModelRequest } from "./request-capture.ts";
 
 const settingsSchema = z.strictObject({ location: VertexLocationSchema });
 const catalog = new Map<string, Model<"google-vertex">>(Object.values(GOOGLE_VERTEX_MODELS).map(model => [model.id, model]));
@@ -23,6 +24,7 @@ const thinkingLevels: Record<VertexThinkingEffort, GoogleApiThinkingLevel> = {
 };
 const namePrefix = "publishers/google/models/";
 const count = z.number().int().nonnegative().optional();
+const vertexPayloadSchema = z.looseObject({ config: z.looseObject({ httpOptions: z.looseObject({}).optional() }) });
 const chunkSchema = z.object({
   candidates: z.array(z.unknown()).max(1).optional(),
   usageMetadata: z.object({
@@ -147,6 +149,7 @@ class GoogleVertexProvider implements LlmProvider {
         messages: toPiMessages(request.messages, model, this.#projectId),
         tools: request.tools,
       });
+      const observer = options?.onHttpRequest;
       const stream = piStream(model, context, {
         client: this.#client,
         signal: life.signal,
@@ -156,6 +159,14 @@ class GoogleVertexProvider implements LlmProvider {
         ...(effort !== undefined && { thinking: { enabled: true, level: thinkingLevels[effort] } }),
         maxTokens: request.maxOutputTokens,
         toolChoice: request.toolChoice === "required" ? "any" : request.toolChoice,
+        ...(observer && { onPayload: (payload: unknown) => {
+          const params = vertexPayloadSchema.parse(payload);
+          const capture: typeof fetch = (url, init) => {
+            captureModelRequest(observer, url, init);
+            return fetch(url, init);
+          };
+          return { ...params, config: { ...params.config, httpOptions: { ...params.config.httpOptions, fetch: capture } } };
+        } }),
         onHttpError: status => { failure = httpError(this.id, status); },
         onProviderStreamEvent: raw => {
           const parsed = chunkSchema.safeParse(raw);

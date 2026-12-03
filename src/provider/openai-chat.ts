@@ -6,6 +6,7 @@ import type { CompletionRequest, CompletionResult, LlmProvider, ModelInfo, Provi
 import { httpError, ProviderError } from "./errors.ts";
 import { fromPiResult, fromPiToolCall, toPiMessages } from "./pi-messages.ts";
 import { operation, parseConfig, parseRequest } from "./validation.ts";
+import { captureModelRequest } from "./request-capture.ts";
 import { DeepSeekModelParametersSchema } from "../api/contracts.ts";
 
 const settingsSchema = z.strictObject({
@@ -141,6 +142,7 @@ class OpenAIChatProvider implements LlmProvider {
             // No credential-bearing redirects; keyless servers receive no invented bearer token.
             const headers = new Headers(init?.headers);
             if (!this.#config.apiKey) headers.delete("authorization");
+            captureModelRequest(options?.onHttpRequest, url, init);
             const response = await fetch(url, { ...init, headers, redirect: "error" });
             receivedResponse = true;
             if (!response.ok) transportError = httpError(this.id, response.status);

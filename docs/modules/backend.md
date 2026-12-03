@@ -27,6 +27,7 @@
 | `storage` / `openSqliteStorage` | 初始化并持有单个 SQLite 连接，提供两种对话和上下文目录的存储接口。见 [database.ts](../../src/storage/database.ts) |
 | `storage` / `ChatStore`、`PersistentChatStore` | 各自的业务存储契约。见 [contracts.ts](../../src/storage/contracts.ts) |
 | `storage` / `SqliteChatEvents` | 两种对话共用的流水、任务状态操作和还原逻辑。见 [chat-events.ts](../../src/storage/chat-events.ts) |
+| `storage` / `SqliteModelRequests` | 保存和淘汰模型请求快照，按会话读取摘要及详情。见 [model-requests.ts](../../src/storage/model-requests.ts) |
 | `storage` / `FileModelConfigurationStore` | 原子保存供应商、策略和功能使用配置及密钥引用，不保存密钥值；见 [model-configuration.ts](../../src/storage/model-configuration.ts) |
 | `storage` / `FileDeveloperSettingsStore` | 校验、读取与原子保存后端开发者选项；见 [developer-settings.ts](../../src/storage/developer-settings.ts) |
 | `secrets` / `LocalSecretStore` | 统一访问本地凭据目录，读写 API 密钥和完整服务账号 JSON，按需创建后端访问令牌。见 [secrets/index.ts](../../src/secrets/index.ts) |
@@ -39,7 +40,8 @@ SQLite 表结构、字段含义和关联规则见 [数据库结构](backend/data
 - 客户端断开连接不会取消后端任务，重新连接可读取已保存状态。每个普通会话和常驻对话各自串行执行，忙时拒绝新的提交。
 - `session_chat_events` 和 `persistent_chat_events` 分别保存普通会话和常驻对话的用户输入、助手正文、思考、工具调用和结果。触发行 ID 串起整次任务，工具结果引用调用行，模型轮次用于重组同一条助手消息。普通会话按 `session_id` 隔离记录、关联和请求去重。两种对话都按完整模型消息发布正文和思考，工具结果在原调用位置显示。
 - 生成中的文字仅保存在后端任务记录中，不进入公开内容，也不触发公开版本变化。提交响应、任务查询、重复提交、取消响应和会话读取均不返回生成中的文字；异常结束时在原位置发布带未完成标记的残留片段，保留其与工具记录的先后顺序，先前完成的步骤不受影响。后端重启时同样保留并标记残留内容。
-- 当前接口为 `/api/v12`，前后端使用同一协议版本。版本校验和失效处理见 [单客户端连接](backend/client-sessions.md)。任务 ID 是流水行号的十进制字符串，使用各自对话类型的路径查询和取消。两种对话均交换完整 JSON，任务查询最长等待 10 秒后返回当前快照。等待连接断开会清理监听，任务继续在后端运行。客户端按对话类型跟踪任务，并按公开版本过滤未变化或过时快照。
+- 当前接口为 `/api/v13`，前后端使用同一协议版本。版本校验和失效处理见 [单客户端连接](backend/client-sessions.md)。任务 ID 是流水行号的十进制字符串，使用各自对话类型的路径查询和取消。两种对话均交换完整 JSON，任务查询最长等待 10 秒后返回当前快照。等待连接断开会清理监听，任务继续在后端运行。客户端按对话类型跟踪任务，并按公开版本过滤未变化或过时快照。
+- 模型请求记录使用各自会话范围内的只读接口，列表返回触发消息和各轮请求摘要，详情按记录 ID 读取。发送失败的请求仍可通过原快照排查。 [独立存储与保留策略](backend/database.md#model_request_records)
 - 两种对话的历史展示均从流水重组，用户消息显示原文。启用会话历史时，模型续接取成功任务的用户输入、永久前置内容、完整的助手内容和工具结果，保留模型协议所需的来源和签名，受模型上下文窗口限制。任务编排按顺序保存模型提议、提交执行登记并向运行时确认，再记录观察到的工具开始和结果。 [上下文模块](context.md)
 - `session_chat_state` 每个普通会话一行，另存标题及列表排序时间。`persistent_chat_state` 全库一行。状态表记录空闲、执行中或正在停止。任务结束时在同一事务写入最终结果并清空活动任务，实时终态与历史回看使用同一份流水结果。后端重启时据此将遗留任务标记为中断。一个数据库只允许一个后端实例持有。工具结果的收尾规则见 [数据库结构](backend/database.md)。
 - 当前为单用户服务，按 [客户端使用范围](../architecture.md#客户端使用范围) 强制只允许一个客户端在线；访问令牌授予对该后端实例的访问权限。默认在本机开发，跨设备连接需要相应的网络与传输配置。

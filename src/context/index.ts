@@ -1,3 +1,4 @@
+import type { ContextAssembly } from "../api/contracts.ts";
 import type { ProviderMessage } from "../provider/index.ts";
 import type { RuntimeServices, RuntimeTool } from "../runtime/index.ts";
 import { runContextRules } from "./rules.ts";
@@ -8,6 +9,7 @@ export type { UserMessagePrefix, UserMessagePrefixPart } from "./user-message.ts
 
 const usages = ["session-chat", "persistent-chat"] as const;
 const catalogKindOrder = { "system-prompt": 0, "conversation-history": 1, "user-prefix": 2, tool: 3 } as const;
+const inputGapThresholdMs = 30 * 60_000;
 export type ContextUsage = typeof usages[number];
 export type ContextConfigValue = boolean | number | string;
 
@@ -58,9 +60,15 @@ export interface ContextToolRegistration extends Required<ContextCatalogEdit> {
   systemSection?: string;
 }
 
+export interface ContextHistory {
+  messages: ProviderMessage[];
+  runs: ContextAssembly["historyRuns"];
+}
+
 interface ContextRunInput {
   usage: ContextUsage;
-  readHistory(): ProviderMessage[];
+  readHistory(): ContextHistory;
+  readPreviousInputAt(): number | undefined;
   userMessage: string;
   createdAt: number;
 }
@@ -68,6 +76,7 @@ interface ContextRunInput {
 interface PreparedRun extends Pick<RuntimeServices, "tools" | "allowedTools" | "prepareContext"> {
   messages: ProviderMessage[];
   userPrefix?: UserMessagePrefix;
+  assembly: ContextAssembly;
 }
 
 export class ContextConfigurationError extends Error {
@@ -86,7 +95,7 @@ function catalogItem(kind: ContextCatalogItem["kind"], { id, displayName, sortOr
 function validValue(item: ContextCatalogItem, value: ContextConfigValue): boolean {
   if (item.configType === "integer") {
     return typeof value === "number" && Number.isSafeInteger(value)
-      && (item.kind !== "user-prefix" || value === 0 || value === 1 || value === 2);
+      && (item.kind !== "user-prefix" || (value >= 0 && value <= 4));
   }
   return typeof value === item.configType;
 }
@@ -214,30 +223,55 @@ export class ContextService {
     return save;
   }
 
-  prepareRun({ usage, readHistory, userMessage, createdAt }: ContextRunInput): PreparedRun {
+  prepareRun({ usage, readHistory, readPreviousInputAt, userMessage, createdAt }: ContextRunInput): PreparedRun {
     const { items } = this.profile(usage);
     const catalog = this.catalog();
     const rules = catalog.map(item => this.#runRules.get(item.id)).filter(rule => rule !== undefined);
     const selectedTools = catalog.filter(item => items[item.id] === true).map(item => this.#tools.get(item.id)).filter(tool => tool !== undefined);
-    const history = rules.some(rule => rule.kind === "conversation-history" && items[rule.id] === true) ? readHistory() : [];
-    const systemPrompt = rules.filter(rule => rule.kind === "system-prompt")
+    const { messages: history, runs: historyRuns } = rules.some(rule => rule.kind === "conversation-history" && items[rule.id] === true)
+      ? readHistory() : { messages: [], runs: [] };
+    const systemSections = rules.filter(rule => rule.kind === "system-prompt")
       .filter(rule => items[rule.id] === true)
-      .map(rule => rule.systemSection({ usage, tools: selectedTools })).filter(Boolean).join("\n\n");
+      .map(rule => ({ id: rule.id, text: rule.systemSection({ usage, tools: selectedTools }) }))
+      .filter(section => section.text);
+    const systemPrompt = systemSections.map(section => section.text).join("\n\n");
     const systemMessages: ProviderMessage[] = systemPrompt ? [{ role: "system", content: systemPrompt }] : [];
+    const prefixRules = rules.filter(rule => rule.kind === "user-prefix");
+    const checksInputGap = prefixRules.some(rule => items[rule.id] === 3 || items[rule.id] === 4);
+    const previousInputAt = checksInputGap ? readPreviousInputAt() : undefined;
+    const elapsedMs = previousInputAt === undefined ? undefined : createdAt - previousInputAt;
+    const afterInputGap = elapsedMs !== undefined && elapsedMs > inputGapThresholdMs;
     const userPrefix: UserMessagePrefix = { temporary: [], permanent: [] };
     let position = 0;
-    for (const rule of rules) {
+    for (const rule of prefixRules) {
       const mode = items[rule.id];
-      if (rule.kind === "user-prefix" && (mode === 1 || mode === 2)) {
-        userPrefix[mode === 1 ? "temporary" : "permanent"].push({ ruleId: rule.id, position: position++, data: rule.data(createdAt) });
+      if (mode === 1 || mode === 2 || (afterInputGap && (mode === 3 || mode === 4))) {
+        const lifetime = mode === 1 || mode === 3 ? "temporary" : "permanent";
+        userPrefix[lifetime].push({ ruleId: rule.id, position: position++, data: rule.data(createdAt) });
       }
     }
     const parts = [...userPrefix.temporary, ...userPrefix.permanent];
+    const applied = new Set([
+      ...systemSections.map(section => section.id), ...parts.map(part => part.ruleId), ...selectedTools.map(tool => tool.id),
+    ]);
     return {
       messages: [...systemMessages, ...history, { role: "user", content: formatUserMessage(userMessage, parts) }],
       userPrefix: parts.length ? userPrefix : undefined,
       tools: selectedTools.map(({ tool }) => tool),
       allowedTools: selectedTools.map(({ tool }) => tool.name),
+      assembly: {
+        rules: catalog.map(({ id, kind, displayName }) => {
+          const value = items[id];
+          if (value === undefined) throw new Error(`Missing context value for ${id}.`);
+          return { id, kind, displayName, value, applied: kind === "conversation-history" ? history.length > 0 : applied.has(id) };
+        }),
+        historyMessages: history.length,
+        historyRuns,
+        userPrefix: parts.toSorted((a, b) => a.position - b.position).map(({ ruleId, data }) => ({
+          ruleId, data, lifetime: userPrefix.temporary.some(part => part.ruleId === ruleId) ? "temporary" : "permanent",
+        })),
+        ...(checksInputGap && { inputGap: { thresholdMs: inputGapThresholdMs, previousInputAt, elapsedMs } }),
+      },
     };
   }
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ProviderError, ProviderRegistry, type CompletionRequest } from "../../src/provider/index.ts";
+import { ProviderError, ProviderRegistry, type CompletionRequest, type ModelHttpRequest } from "../../src/provider/index.ts";
 import { chunk, fixture, sse } from "./fixture.ts";
 
 const request: CompletionRequest = { model: "deepseek-flash", messages: [{ role: "user", content: "Hello" }] };
@@ -16,10 +16,12 @@ for (const scenario of thinkingCases) {
   test(`DeepSeek thinking: ${scenario.name}`, async t => {
     const server = await fixture(t, (_, response) => sse(response, [chunk({ reasoning_content: "Consider." }), chunk({ content: "OK" }, "stop")]));
     const provider = new ProviderRegistry().add({ id: "deepseek-service", protocol: "deepseek", baseUrl: server.baseUrl, apiKey: "deepseek-test-key" });
-    const result = await provider.complete({ ...request, ...scenario.parameters, maxOutputTokens: 128 });
+    const records: ModelHttpRequest[] = [];
+    const result = await provider.complete({ ...request, ...scenario.parameters, maxOutputTokens: 128 }, { onHttpRequest: record => { records.push(record); } });
     const call = server.requests[0];
     assert.equal(provider.protocol, "deepseek");
     assert.equal(call?.headers.authorization, "Bearer deepseek-test-key");
+    assert.deepEqual(records, [{ method: "POST", url: `${server.baseUrl}/chat/completions`, body: call?.rawBody }]);
     assert.equal(call?.body.model, request.model);
     assert.deepEqual(call?.body.thinking, scenario.thinking);
     assert.equal(call?.body.reasoning_effort, scenario.effort);

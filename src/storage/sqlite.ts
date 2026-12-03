@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { ConversationSchema, RunIdSchema, RunSchema, type ChatMessage, type Conversation, type SubmitMessage } from "../api/contracts.ts";
 import type { UserMessagePrefix } from "../context/index.ts";
-import type { AssistantEvent, ToolInvocationUpdate } from "../run-execution/index.ts";
+import type { AssistantEvent, ModelRequestRecord, ToolInvocationUpdate } from "../run-execution/index.ts";
 import type { ToolInvocation } from "../runtime/index.ts";
 import { SqliteChatEvents } from "./chat-events.ts";
 import type { ChatStore, RunRecord } from "./contracts.ts";
@@ -56,6 +56,16 @@ export class SqliteChatStore implements ChatStore {
   history(id: string) {
     return this.#events(id).history();
   }
+
+  contextHistory(id: string) { return this.#events(id).contextHistory(); }
+
+  latestInputAt(id: string) {
+    return this.#events(id).latestInputAt();
+  }
+
+  requestRecords(id: string) { return this.#events(id).requestRecords(); }
+  requestRecord(id: string, recordId: string) { return this.#events(id).requestRecord(recordId); }
+  saveModelRequest(run: RunRecord, record: ModelRequestRecord): void { this.#events(run.conversationId).saveModelRequest(run, record); }
 
   runStatus(id: string) {
     return this.#events(id).runStatus();

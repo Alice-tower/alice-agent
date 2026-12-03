@@ -104,7 +104,7 @@ export const MODULE_SPECS: Readonly<Record<string, ModuleSpec>> = {
     layer: "orchestration",
     publicEntries: ["index.ts"],
     allowValueDeps: [],
-    allowTypeDeps: ["provider", "runtime"],
+    allowTypeDeps: ["api", "provider", "runtime"],
   },
   "run-execution": {
     layer: "orchestration",

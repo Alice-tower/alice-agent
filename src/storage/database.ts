@@ -3,12 +3,14 @@ import type { ContextCatalogStore } from "../context/index.ts";
 import { SqliteChatEvents } from "./chat-events.ts";
 import { SqliteContextCatalogStore } from "./context-catalog.ts";
 import type { ChatStore, PersistentChatStore } from "./contracts.ts";
+import { createModelRequestTable } from "./model-requests.ts";
 import { SqliteChatStore } from "./sqlite.ts";
 
-const schemaVersion = 8;
+const schemaVersion = 9;
 const chatSchemaVersion = 5;
 const firstCatalogSchemaVersion = 6;
 const phasedCatalogSchemaVersion = 7;
+const contextCatalogSchemaVersion = 8;
 const chatEventFields = `
   direction TEXT NOT NULL,
   kind TEXT NOT NULL,
@@ -38,7 +40,7 @@ const activeRunCheck = "CHECK ((run_status = 'idle') = (active_run_id IS NULL))"
 function supportedVersion(db: DatabaseSync) {
   const version = db.prepare("PRAGMA user_version").get()?.user_version;
   if (version !== 0 && version !== chatSchemaVersion && version !== firstCatalogSchemaVersion
-    && version !== phasedCatalogSchemaVersion && version !== schemaVersion) {
+    && version !== phasedCatalogSchemaVersion && version !== contextCatalogSchemaVersion && version !== schemaVersion) {
     throw new Error("Unsupported database version; refusing to modify user data.");
   }
   return version;
@@ -98,7 +100,7 @@ function initialize(db: DatabaseSync): void {
         );
         INSERT INTO persistent_chat_state (id, run_status, updated_at) VALUES (1, 'idle', 0);
     `);
-    if (version < schemaVersion) {
+    if (version < contextCatalogSchemaVersion) {
       const hasLegacyCatalog = version === firstCatalogSchemaVersion || version === phasedCatalogSchemaVersion;
       if (hasLegacyCatalog) db.exec("ALTER TABLE context_items RENAME TO legacy_context_items");
       db.exec(`
@@ -121,6 +123,9 @@ function initialize(db: DatabaseSync): void {
           FROM legacy_context_items;
         DROP TABLE legacy_context_items;
       `);
+    }
+    if (version < schemaVersion) {
+      createModelRequestTable(db);
       db.exec(`PRAGMA user_version=${schemaVersion}`);
     }
     db.exec("COMMIT");

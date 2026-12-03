@@ -48,9 +48,9 @@ test("fresh databases store assistant content once and keep only current tables"
   } finally { storage.close(); }
   const db = new DatabaseSync(path, { readOnly: true });
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 8);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 9);
     assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => row.name),
-      ["context_items", "persistent_chat_events", "persistent_chat_state", "session_chat_events", "session_chat_state"]);
+      ["context_items", "model_request_records", "persistent_chat_events", "persistent_chat_state", "session_chat_events", "session_chat_state"]);
     const eventColumns = [
       "id", "run_id", "ref_event_id", "request_id", "direction", "kind", "turn", "created_at", "updated_at",
       "started_at", "finished_at", "tool_name", "text", "payload_json", "extra_json",
@@ -96,7 +96,7 @@ for (const version of [5, 6, 7]) {
     const retired = { id: "rule.retired-clock", kind: "system-prompt", configType: "boolean", displayName: "Retired rule", sortOrder: 4 } as const;
     const legacy = new DatabaseSync(path);
     try {
-      legacy.exec("DROP TABLE context_items");
+      legacy.exec("DROP TABLE model_request_records; DROP TABLE context_items");
       if (version >= 6) {
         const allowedKinds = version === 6 ? "'rule', 'tool'" : "'run-rule', 'inference-rule', 'tool'";
         legacy.exec(`
@@ -136,7 +136,7 @@ for (const version of [5, 6, 7]) {
 
     const db = new DatabaseSync(path, { readOnly: true });
     try {
-      assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 8);
+      assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 9);
       assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE name='legacy_context_items'").get(), undefined);
     } finally { db.close(); }
   });

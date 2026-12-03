@@ -3,7 +3,6 @@ import { isRunActive } from "../api/contracts.ts";
 import type { ChatMessage, DeveloperSettings, Conversation, ExecutionSnapshot, ServerInfo } from "../api/contracts.ts";
 import { ModelSettings } from "./model-settings.ts";
 import { ContextSettings } from "./context-settings.ts";
-import { modelParameterSummary } from "./model-parameters.ts";
 import { renderMarkdown } from "./markdown.ts";
 
 declare global { interface Window { alice: DesktopBridge } }
@@ -199,23 +198,6 @@ function disclosure(key: string, open = false) {
   return details;
 }
 
-function runDetails(run: ExecutionSnapshot) {
-  const container = document.createElement("div"); container.className = "run-details";
-  if (run.policy) {
-    const policy = disclosure(`${run.id}:policy`);
-    const summary = document.createElement("summary"); summary.textContent = `模型策略 · ${run.policy.name}`;
-    const body = document.createElement("p");
-    body.textContent = `${run.policy.providerName} · ${run.policy.model} · ${modelParameterSummary(run.policy.parameters)}`;
-    policy.append(summary, body); container.append(policy);
-  }
-  if (!isRunActive(run.status) && run.status !== "completed") {
-    const notice = document.createElement("p"); notice.className = "run-notice";
-    notice.textContent = `${statusLabels[run.status]}${run.error?.message ? `：${run.error.message}` : ""}`;
-    container.append(notice);
-  }
-  return container;
-}
-
 const contentSignatures = new WeakMap<HTMLElement, string>();
 
 function reuseChild(parent: HTMLElement, key: string, signature: string, create: () => HTMLElement): HTMLElement {
@@ -337,9 +319,13 @@ function assistantMessage(run: ExecutionSnapshot) {
     children.push(reuseChild(article, "progress", runStatus(run), () => {
       const pending = document.createElement("div"); pending.className = "run-progress"; pending.textContent = runStatus(run); return pending;
     }));
+  } else if (run.status !== "completed") {
+    const text = `${statusLabels[run.status]}${run.error?.message ? `：${run.error.message}` : ""}`;
+    children.push(reuseChild(article, "notice", text, () => {
+      const notice = document.createElement("p"); notice.className = "run-notice"; notice.textContent = text;
+      return notice;
+    }));
   }
-  const notice = isRunActive(run.status) || run.status === "completed" ? undefined : [run.status, run.error];
-  children.push(reuseChild(article, "details", JSON.stringify([run.policy, notice]), () => runDetails(run)));
   reconcileChildren(article, children);
   return article;
 }
@@ -468,6 +454,7 @@ async function loadChat(target: ChatTarget) {
     }
     selected = target;
     contextSettings.setUsage(target === persistentChat ? "persistent-chat" : "session-chat");
+    contextSettings.setRequestScope(target === persistentChat ? "persistent-chat" : target);
     acceptHistory(target, next);
     showError(policyHint());
     renderConversations();
@@ -754,7 +741,10 @@ window.alice.onRun(({ scope, run }) => {
   const target = selected;
   if (target === undefined || scope !== runScope(target) || run.id !== currentRun?.id) return;
   acceptRun(run); renderMessages();
-  if (!isRunActive(run.status)) void refreshChat(target);
+  if (!isRunActive(run.status)) {
+    contextSettings.refreshRequestRecords();
+    void refreshChat(target);
+  }
 });
 
 async function initialize() {

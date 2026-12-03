@@ -2,10 +2,11 @@ import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { z } from "zod";
 import { ContextItemIdSchema, ExecutionSnapshotSchema, RunIdSchema, RunStatusSchema } from "../api/contracts.ts";
 import { formatUserMessage } from "../context/index.ts";
-import type { UserMessagePrefix } from "../context/index.ts";
+import type { ContextHistory, UserMessagePrefix } from "../context/index.ts";
 import { ProviderMessageSchema, type AssistantMessage, type ProviderMessage } from "../provider/index.ts";
-import { markRunInterrupted, PendingRunContentSchema, type AssistantEvent, type ExecutionRecord, type ToolInvocationUpdate } from "../run-execution/index.ts";
+import { markRunInterrupted, PendingRunContentSchema, type AssistantEvent, type ExecutionRecord, type ModelRequestRecord, type ToolInvocationUpdate } from "../run-execution/index.ts";
 import type { ToolInvocation } from "../runtime/index.ts";
+import { SqliteModelRequests } from "./model-requests.ts";
 import { SqliteTextSchema } from "./sqlite-text.ts";
 import { writeTransaction } from "./transaction.ts";
 
@@ -183,6 +184,7 @@ export class SqliteChatEvents {
   readonly #stateKey: "session_id" | "id";
   readonly #stateId: string | number;
   readonly #sessionParameters: string[];
+  readonly #modelRequests: SqliteModelRequests;
 
   constructor(db: DatabaseSync, sessionId?: string) {
     this.#db = db;
@@ -192,6 +194,7 @@ export class SqliteChatEvents {
     this.#stateKey = persistent ? "id" : "session_id";
     this.#stateId = sessionId ?? 1;
     this.#sessionParameters = persistent ? [] : [sessionId];
+    this.#modelRequests = new SqliteModelRequests(db, sessionId);
   }
 
   #sessionFilter(prefix: "" | "event." = "") {
@@ -224,15 +227,38 @@ export class SqliteChatEvents {
     return [...groupRuns(rows)].map(group => ({ run: runFromEvents(group, state), text: z.string().parse(group[0]?.text) }));
   }
 
-  history(): ProviderMessage[] {
+  history(): ProviderMessage[] { return this.contextHistory().messages; }
+
+  contextHistory(): ContextHistory {
     const rows = this.#db.prepare(`
       SELECT ${eventFields} FROM ${this.#eventTable} AS event
       JOIN ${this.#eventTable} AS trigger ON trigger.id = event.run_id
       WHERE json_extract(trigger.extra_json, '$.outcome') = 'completed'${this.#sessionFilter("event.")}
       ORDER BY event.id
     `).all(...this.#sessionParameters).map(row => EventSchema.parse(row));
-    return [...groupRuns(rows)].flatMap(historyFromEvents).map(message => ProviderMessageSchema.parse(message));
+    const history: ContextHistory = { messages: [], runs: [] };
+    for (const group of groupRuns(rows)) {
+      const input = group[0];
+      if (!input || input.kind !== "user_message" || input.id !== input.run_id) throw new Error("Chat history has no task input.");
+      const messages = historyFromEvents(group);
+      history.messages.push(...messages.map(message => ProviderMessageSchema.parse(message)));
+      history.runs.push({ runId: String(input.id), inputPreview: z.string().parse(input.text).slice(0, 120).toWellFormed(), messageCount: messages.length });
+    }
+    return history;
   }
+
+  latestInputAt(): number | undefined {
+    const row = this.#db.prepare(`
+      SELECT created_at FROM ${this.#eventTable}
+      WHERE direction='input' AND id=run_id${this.#sessionFilter()}
+      ORDER BY id DESC LIMIT 1
+    `).get(...this.#sessionParameters);
+    return row && z.number().int().parse(row.created_at);
+  }
+
+  requestRecords() { return this.#modelRequests.list(); }
+  requestRecord(id: string) { return this.#modelRequests.detail(id); }
+  saveModelRequest(run: ExecutionRecord, record: ModelRequestRecord): void { this.#modelRequests.save(run.id, record); }
 
   run(id: string): ExecutionRecord | undefined {
     if (!RunIdSchema.safeParse(id).success) return undefined;

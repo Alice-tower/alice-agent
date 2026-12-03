@@ -33,12 +33,23 @@ export class PersistentChatService {
     const resolved = this.#models.resolve("persistent-chat");
     const { provider, policy } = resolved;
     const now = Date.now();
-    const context = this.#context.prepareRun({ usage: "persistent-chat", readHistory: () => this.#store.history(), userMessage: input.text, createdAt: now });
+    const context = this.#context.prepareRun({
+      usage: "persistent-chat", userMessage: input.text, createdAt: now,
+      readHistory: () => this.#store.contextHistory(),
+      readPreviousInputAt: () => this.#store.latestInputAt(),
+    });
     const run = this.#store.startRun({
       requestId: input.requestId, providerId: provider.id, model: policy.model, policy,
       status: "running", turns: 0, content: [], createdAt: now, updatedAt: now,
     }, input.text, context.userPrefix);
     return this.#execution.start(run, context, resolved);
+  }
+
+  requestRecords() { return this.#store.requestRecords(); }
+  requestRecord(id: string) {
+    const record = this.#store.requestRecord(id);
+    if (!record) throw new ApplicationError(404, "request-record-not-found", "请求记录已不可用，请刷新后重试。");
+    return record;
   }
 
   run(id: string) { return this.#execution.run(id); }

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { test } from "node:test";
-import { API_VERSION, CLIENT_SESSION_HEADER, ContextCatalogItemSchema } from "../../src/api/contracts.ts";
+import { API_VERSION, CLIENT_SESSION_HEADER, ContextCatalogItemSchema, isRunActive, type ExecutionSnapshot } from "../../src/api/contracts.ts";
 import { createBackendServer } from "../../src/backend/index.ts";
 import { ContextService, formatUserMessage, type StoredContextProfile, type UserMessagePrefixPart } from "../../src/context/index.ts";
 import { BackendClient } from "../../src/desktop/backend-client.ts";
@@ -99,7 +99,7 @@ test("context choices reach both chat entry points, stay fixed within a task, an
   for (const invalid of [
     { items: { [timeTool]: 1 } },
     { items: { [messageTime]: true } },
-    { items: { [messageTime]: 3 } },
+    { items: { [messageTime]: 5 } },
     { items: { [retiredTimeRule]: true } },
     { items: { "tool.missing": true } },
   ]) {
@@ -160,6 +160,111 @@ test("context choices reach both chat entry points, stay fixed within a task, an
   assert.match(restoredTool.description ?? "", /get_backend_time/);
 });
 
+test("gap modes measure task inputs per conversation and replay permanent timestamps after reopening", { timeout: 10_000 }, async t => {
+  await mkdir(resolve("tmp"), { recursive: true });
+  const directory = await mkdtemp(resolve("tmp/context-gap-"));
+  const path = resolve(directory, "alice.sqlite");
+  const profiles = new FileContextProfileStore(resolve(directory, "context-profiles.json"));
+  const start = Date.UTC(2026, 10, 28, 4);
+  const halfHour = 30 * 60_000;
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const timeToolRegistration = registerBackendTimeTool();
+  const tools = [{ ...timeToolRegistration, tool: { ...timeToolRegistration.tool, execute: async () => {
+    now += 20 * 60_000;
+    return "工具原文";
+  } } }];
+  const requests: CompletionRequest[] = [];
+  const registry = new ProviderRegistry([{ protocol: "openai-chat", create: config => ({
+    id: config.id, protocol: config.protocol,
+    listModels: async () => [{ id: "test-model", name: "Test" }],
+    complete: async () => { throw new Error("Expected streaming"); },
+    async *stream(request) {
+      requests.push(request);
+      const base = { providerId: config.id, model: request.model };
+      if (request.messages.at(-1)?.content === "查时间") {
+        yield { type: "done", result: { ...base, finishReason: "tool-calls", message: { role: "assistant", content: [
+          { type: "tool-call", id: "clock", name: "get_backend_time", arguments: {} },
+        ] } } };
+        return;
+      }
+      yield { type: "done", result: { ...base, finishReason: "stop", message: { role: "assistant", content: [{ type: "text", text: "完成" }] } } };
+    },
+  }) }]);
+  const { models } = await memoryModelConfiguration(registry);
+  const { policy } = await configureChat(models);
+  await models.setUsage("persistent-chat", { primaryPolicyId: policy.id });
+  let storage = openSqliteStorage(path);
+  const context = new ContextService({ catalog: storage.contextCatalog, profiles, tools });
+  const runtime = createPiRuntime();
+  const service = new RunService({ store: storage.chat, models, runtime, context });
+  const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, context });
+  let restored: PersistentChatService | undefined;
+  t.after(async () => {
+    await Promise.all([service.stop(), persistentChat.stop(), restored?.stop()]);
+    storage.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await context.initialize();
+  await context.saveProfile("session-chat", { items: { [historyRule]: false, [messageTime]: 3 } });
+  await context.saveProfile("persistent-chat", { items: { [messageTime]: 4, [timeTool]: false } });
+
+  async function complete(run: ExecutionSnapshot, runner: RunService | PersistentChatService) {
+    const signal = AbortSignal.timeout(3000);
+    while (isRunActive(run.status) && !signal.aborted) run = await runner.waitForUpdate(run.id, run.updatedAt, signal);
+    assert.equal(run.status, "completed");
+    return run;
+  }
+
+  const conversation = service.createConversation();
+  const submit = (text: string, id = conversation.id) => complete(service.submit(id, { requestId: randomUUID(), text }), service);
+  const userInputs = () => requests.at(-1)?.messages.filter(message => message.role === "user").map(message => message.content);
+  await submit("查时间");
+  assert.deepEqual(userInputs(), ["查时间"]);
+  assert.equal(requests.at(-1)?.messages.at(-1)?.content, "工具原文");
+  assert.equal(now, start + 20 * 60_000);
+  assert.equal(storage.chat.latestInputAt(conversation.id), start);
+
+  now = start + halfHour + 1;
+  const input = { requestId: randomUUID(), text: "临时前置" };
+  const temporary = await complete(service.submit(conversation.id, input), service);
+  assert.deepEqual(userInputs(), [withTimestamp(input.text, temporary.createdAt)]);
+  assert.deepEqual(storage.chat.history(conversation.id).filter(message => message.role === "user").map(message => message.content), ["查时间", input.text]);
+
+  now += halfHour - 1;
+  assert.deepEqual(service.submit(conversation.id, input), temporary);
+  assert.equal(storage.chat.latestInputAt(conversation.id), temporary.createdAt);
+  now++;
+  await submit("恰好半小时");
+  assert.deepEqual(userInputs(), ["恰好半小时"]);
+
+  now += halfHour + 1;
+  await submit("其他会话首条", service.createConversation().id);
+  assert.deepEqual(userInputs(), ["其他会话首条"]);
+  await submit("原会话续接");
+  assert.deepEqual(userInputs(), [withTimestamp("原会话续接", now)]);
+
+  now += halfHour + 1;
+  await complete(persistentChat.submit({ requestId: randomUUID(), text: "常驻首条" }), persistentChat);
+  assert.deepEqual(userInputs(), ["常驻首条"]);
+  now += halfHour + 1;
+  const permanent = withTimestamp("永久前置", now);
+  await complete(persistentChat.submit({ requestId: randomUUID(), text: "永久前置" }), persistentChat);
+  assert.deepEqual(userInputs(), ["常驻首条", permanent]);
+
+  await Promise.all([service.stop(), persistentChat.stop()]);
+  storage.close();
+  storage = openSqliteStorage(path);
+  const restoredContext = new ContextService({ catalog: storage.contextCatalog, profiles, tools });
+  await restoredContext.initialize();
+  assert.equal(restoredContext.profile("session-chat").items[messageTime], 3);
+  assert.equal(restoredContext.profile("persistent-chat").items[messageTime], 4);
+  restored = new PersistentChatService({ store: storage.persistentChat, models, runtime, context: restoredContext });
+  now += 60_000;
+  await complete(restored.submit({ requestId: randomUUID(), text: "常驻续接" }), restored);
+  assert.deepEqual(userInputs(), ["常驻首条", permanent, "常驻续接"]);
+});
+
 test("old saved profiles ignore the retired time rule and keep the other selections", async t => {
   await mkdir(resolve("tmp"), { recursive: true });
   const directory = await mkdtemp(resolve("tmp/context-upgrade-"));
@@ -183,14 +288,21 @@ test("old saved profiles ignore the retired time rule and keep the other selecti
   assert.ok((await profiles.load())?.every(profile => profile.version === 2 && profile.items[retiredTimeRule] === true));
   assert.deepEqual(storage.contextCatalog.initialize([]).find(item => item.id === retiredTimeRule), retiredItem);
 
-  const session = context.prepareRun({ usage: "session-chat", userMessage: "继续", createdAt: 1, readHistory: () => [{ role: "user", content: "先前" }] });
+  const readPreviousInputAt = () => { throw new Error("Gap mode was disabled"); };
+  const session = context.prepareRun({
+    usage: "session-chat", userMessage: "继续", createdAt: 1, readPreviousInputAt,
+    readHistory: () => ({ messages: [{ role: "user", content: "先前" }], runs: [] }),
+  });
   assert.deepEqual(session.messages.map(message => message.role), ["system", "user", "user"]);
   assert.deepEqual(session.messages.slice(1).map(message => message.content), ["先前", "继续"]);
   assert.match(String(session.messages[0]?.content), /私人助理/);
   assert.doesNotMatch(String(session.messages[0]?.content), /工具操作|当前时间/);
   assert.equal(session.prepareContext, undefined);
 
-  const persistent = context.prepareRun({ usage: "persistent-chat", userMessage: "本轮", createdAt: 2, readHistory: () => { throw new Error("History was disabled"); } });
+  const persistent = context.prepareRun({
+    usage: "persistent-chat", userMessage: "本轮", createdAt: 2, readPreviousInputAt,
+    readHistory: () => { throw new Error("History was disabled"); },
+  });
   assert.deepEqual(persistent.messages, [{ role: "user", content: "本轮" }]);
   assert.deepEqual(persistent.allowedTools, ["get_backend_time"]);
   assert.equal(persistent.prepareContext, undefined);

@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { ApplicationError } from "../api/application-error.ts";
-import { ContextCatalogEditSchema, ContextItemIdSchema, ContextSelectionSchema, ContextUsageSchema } from "../api/contracts.ts";
+import { ContextCatalogEditSchema, ContextItemIdSchema, ContextSelectionSchema, ContextUsageSchema, ConversationSchema, RunIdSchema } from "../api/contracts.ts";
 import { API_VERSION, API_VERSION_MISMATCH, CLIENT_SESSION_HEADER, ClientSessionInputSchema, DeveloperSettingsSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
 import { ContextConfigurationError, type ContextService } from "../context/index.ts";
 import { ClientSessions, ClientSessionError } from "./client-sessions.ts";
@@ -130,12 +130,21 @@ export function createBackendServer(options: {
         if (parts.length === 3 && method === "POST") { z.strictObject({}).parse(await readBody()); return json(201, service.createConversation()); }
         if (parts.length === 4 && method === "GET") return json(200, service.conversation(parts[3]!));
         if (parts.length === 5 && parts[4] === "messages" && method === "POST") return json(202, service.submit(parts[3]!, SubmitMessageSchema.parse(await readBody())));
+        if (parts[4] === "request-records" && method === "GET") {
+          const id = ConversationSchema.shape.id.parse(parts[3]);
+          if (parts.length === 5) return json(200, service.requestRecords(id));
+          if (parts.length === 6) return json(200, service.requestRecord(id, RunIdSchema.parse(parts[5])));
+        }
       }
       const isPersistent = parts[2] === "persistent-chat";
       if (isPersistent) {
         if (parts.length === 3 && method === "GET") return json(200, persistentChat.detail());
         if (parts.length === 4 && parts[3] === "messages" && method === "POST") {
           return json(202, persistentChat.submit(SubmitMessageSchema.parse(await readBody())));
+        }
+        if (parts[3] === "request-records" && method === "GET") {
+          if (parts.length === 4) return json(200, persistentChat.requestRecords());
+          if (parts.length === 5) return json(200, persistentChat.requestRecord(RunIdSchema.parse(parts[4])));
         }
       }
       const runRoute = parts.slice(isPersistent ? 3 : 2);

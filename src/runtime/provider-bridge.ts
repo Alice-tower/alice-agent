@@ -2,12 +2,13 @@ import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-wo
 import type { AssistantMessage as PiAssistantMessage } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import { ProviderError } from "../provider/index.ts";
-import type { RuntimeRequest, RuntimeServices } from "./contracts.ts";
+import type { RequestContext, RuntimeRequest, RuntimeServices } from "./contracts.ts";
 import { abortable } from "./channel.ts";
 import { declaredTools, emptyUsage, fromPi, piAssistant } from "./messages.ts";
 
-export function providerBridge(request: RuntimeRequest, services: RuntimeServices, signal: AbortSignal, failed: (code: string, message: string) => void): StreamFn {
+export function providerBridge(request: RuntimeRequest, services: RuntimeServices, signal: AbortSignal, currentTurn: () => number, failed: (code: string, message: string) => void): StreamFn {
   return (model, context) => {
+    const turn = currentTurn();
     const stream = createAssistantMessageEventStream();
     const partial: PiAssistantMessage = { role: "assistant", api: "alice-provider", provider: services.provider.id, model: request.model, content: [], usage: emptyUsage(), stopReason: "pending", timestamp: Date.now() };
     void (async () => {
@@ -15,15 +16,24 @@ export function providerBridge(request: RuntimeRequest, services: RuntimeService
       try {
         const messages = context.messages.map(fromPi).filter(message => message.role !== "system" || message.content !== "");
         const input = services.prepareContext ? await abortable(services.prepareContext(messages, signal), signal) : messages;
+        const tools = declaredTools(getCurrentTools(context.messages));
+        const observer = services.onModelRequest;
+        const requestContext: RequestContext | undefined = observer && {
+          messageRoles: input.map(message => message.role), tools: tools.map(tool => tool.name),
+          toolResults: input.filter(message => message.role === "tool").map(({ name, toolCallId }) => ({ name, toolCallId })),
+        };
         iterator = services.provider.stream({
           model: request.model, messages: input,
-          tools: declaredTools(getCurrentTools(context.messages)),
+          tools,
           maxOutputTokens: request.maxOutputTokens,
           thinkingEnabled: request.thinkingEnabled, reasoningEffort: request.reasoningEffort,
           includeThoughts: request.includeThoughts,
           ...(request.vertexSafetySettings !== undefined && { vertexSafetySettings: request.vertexSafetySettings }),
           thinkingBudgetTokens: request.thinkingBudgetTokens, verbosity: request.verbosity,
-        }, { signal, timeoutMs: request.timeoutMs ?? 120_000 })[Symbol.asyncIterator]();
+        }, {
+          signal, timeoutMs: request.timeoutMs ?? 120_000,
+          ...(observer && requestContext && { onHttpRequest: httpRequest => observer(turn, requestContext, httpRequest) }),
+        })[Symbol.asyncIterator]();
         let started = false;
         while (true) {
           const next = await abortable(iterator.next(), signal);

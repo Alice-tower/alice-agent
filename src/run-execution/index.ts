@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { ApplicationError } from "../api/application-error.ts";
-import { isRunActive, type ExecutionSnapshot } from "../api/contracts.ts";
+import { isRunActive, type ContextAssembly, type ExecutionSnapshot, type ModelRequestDetail } from "../api/contracts.ts";
 import { ProviderError, type ProviderMessage, type ResolvedModel } from "../provider/index.ts";
 import type { AgentRuntime, RuntimeEvent, RuntimeServices, ToolInvocation } from "../runtime/index.ts";
 
@@ -28,6 +28,7 @@ export type ToolInvocationUpdate =
   | { type: "skipped"; turn: number; callId: string; name: string; finishedAt: number };
 
 export type AssistantEvent = Extract<RuntimeEvent, { type: "assistant-message" }>;
+export type ModelRequestRecord = Omit<ModelRequestDetail, "id" | "runId">;
 
 export interface RunPersistence<Snapshot extends ExecutionSnapshot = ExecutionSnapshot> {
   run(id: string): ExecutionRecord<Snapshot> | undefined;
@@ -35,6 +36,7 @@ export interface RunPersistence<Snapshot extends ExecutionSnapshot = ExecutionSn
   registerTool(run: ExecutionRecord<Snapshot>, call: ToolInvocation, registeredAt: number): void;
   updateRun(run: ExecutionRecord<Snapshot>, toolUpdate?: ToolInvocationUpdate, event?: AssistantEvent): void;
   finishRun(run: ExecutionRecord<Snapshot>): ExecutionRecord<Snapshot>;
+  saveModelRequest(run: ExecutionRecord<Snapshot>, record: ModelRequestRecord): void;
 }
 
 function finishContent(run: ExecutionRecord): void {
@@ -74,7 +76,7 @@ export class RunExecution<Snapshot extends ExecutionSnapshot> {
 
   start(
     run: ExecutionRecord<Snapshot>,
-    { messages, tools, allowedTools, prepareContext }: { messages: ProviderMessage[] } & Pick<RuntimeServices, "tools" | "allowedTools" | "prepareContext">,
+    { messages, tools, allowedTools, prepareContext, assembly }: { messages: ProviderMessage[]; assembly: ContextAssembly } & Pick<RuntimeServices, "tools" | "allowedTools" | "prepareContext">,
     { provider, policy }: ResolvedModel,
   ): Snapshot {
     const controller = new AbortController();
@@ -82,6 +84,15 @@ export class RunExecution<Snapshot extends ExecutionSnapshot> {
       try {
         for await (const event of this.#runtime.run({ messages, model: policy.model, ...this.#limits, ...policy.parameters }, {
           provider, tools, allowedTools, prepareContext, signal: controller.signal,
+          onModelRequest: (turn, round, request) => {
+            try {
+              this.#store.saveModelRequest(run, {
+                turn, createdAt: Date.now(), model: policy.model, assembly: { initial: assembly, policy, round }, request,
+              });
+            } catch {
+              console.error("Could not save the model request record.");
+            }
+          },
         })) {
           let toolUpdate: ToolInvocationUpdate | undefined;
           if (event.type === "message-start") {

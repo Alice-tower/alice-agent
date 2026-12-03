@@ -5,7 +5,7 @@ import { z } from "zod";
 import { BackendClient, ClientError, validateConnection } from "./backend-client.ts";
 import { RunReferenceSchema, type BridgeResult, type ConnectionInput, type ConnectionState, type ConnectResult, type RunReference, type RunUpdate } from "./bridge.ts";
 import { DeveloperSettingsSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
-import { ContextCatalogEditSchema, ContextItemIdSchema, ContextSelectionSchema, ContextUsageSchema } from "../api/contracts.ts";
+import { ContextCatalogEditSchema, ContextItemIdSchema, ContextSelectionSchema, ContextUsageSchema, ModelRequestScopeSchema, RunIdSchema } from "../api/contracts.ts";
 import { ConnectionSettings, type PreparedConnectionSettings } from "./settings.ts";
 import { externalUrl } from "./external-url.ts";
 
@@ -193,6 +193,8 @@ handle("testProvider", (input, id) => requireClient().testProvider(ProviderTestI
 handle("conversations", () => requireClient().conversations());
 handle("createConversation", () => requireClient().createConversation());
 handle("conversation", input => requireClient().conversation(idSchema.parse(input)));
+handle("requestRecords", scope => requireClient().requestRecords(ModelRequestScopeSchema.parse(scope)));
+handle("requestRecord", (scope, id) => requireClient().requestRecord(ModelRequestScopeSchema.parse(scope), RunIdSchema.parse(id)));
 handle("submit", (id, input) => requireClient().submit(idSchema.parse(id), SubmitMessageSchema.parse(input)));
 handle("persistentChat", () => requireClient().persistentChat());
 handle("submitPersistentChat", input => requireClient().submitPersistentChat(SubmitMessageSchema.parse(input)));

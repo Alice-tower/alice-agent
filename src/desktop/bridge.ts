@@ -2,6 +2,7 @@ import { z } from "zod";
 import { RunIdSchema } from "../api/contracts.ts";
 import type { DeveloperSettings, ModelSettings, ModelPolicyInput, ModelPolicy, ModelUsage, ModelUsageInput, Conversation, ConversationDetail, ExecutionSnapshot, PersistentChatDetail, ProviderDetails, ProviderInput, ProviderTestInput, RunSnapshot, ServerInfo, SubmitMessage } from "../api/contracts.ts";
 import type { ContextCatalogEdit, ContextCatalogItem, ContextProfile, ContextSelection, ContextUsage } from "../api/contracts.ts";
+import type { ModelRequestDetail, ModelRequestGroup, ModelRequestScope } from "../api/contracts.ts";
 
 export interface ConnectionInput { baseUrl: string; token: string }
 export interface ConnectionState { state: "connected" | "disconnected" | "reconnecting"; message?: string }
@@ -40,6 +41,8 @@ export interface DesktopBridge {
   conversations(): Promise<BridgeResult<Conversation[]>>;
   createConversation(): Promise<BridgeResult<Conversation>>;
   conversation(id: string): Promise<BridgeResult<ConversationDetail>>;
+  requestRecords(scope: ModelRequestScope): Promise<BridgeResult<ModelRequestGroup[]>>;
+  requestRecord(scope: ModelRequestScope, id: string): Promise<BridgeResult<ModelRequestDetail>>;
   submit(id: string, message: SubmitMessage): Promise<BridgeResult<RunSnapshot>>;
   persistentChat(): Promise<BridgeResult<PersistentChatDetail>>;
   submitPersistentChat(message: SubmitMessage): Promise<BridgeResult<ExecutionSnapshot>>;

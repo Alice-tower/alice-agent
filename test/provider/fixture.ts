@@ -5,6 +5,7 @@ export interface CapturedRequest {
   path: string;
   headers: IncomingHttpHeaders;
   body: Record<string, unknown>;
+  rawBody: string;
 }
 
 export async function fixture(t: TestContext, handler: (request: CapturedRequest, response: ServerResponse) => void | Promise<void>) {
@@ -14,7 +15,7 @@ export async function fixture(t: TestContext, handler: (request: CapturedRequest
       const buffers: Buffer[] = [];
       for await (const chunk of request) buffers.push(Buffer.from(chunk));
       const raw = Buffer.concat(buffers).toString();
-      const captured = { path: request.url ?? "", headers: request.headers, body: (raw ? JSON.parse(raw) : {}) as Record<string, unknown> };
+      const captured = { path: request.url ?? "", headers: request.headers, rawBody: raw, body: (raw ? JSON.parse(raw) : {}) as Record<string, unknown> };
       requests.push(captured);
       await handler(captured, response);
     } catch {

@@ -1,6 +1,6 @@
 # SQLite 数据库结构
 
-当前数据库格式为 v8，默认文件为 `data/alice.sqlite`。普通会话和常驻对话各用一张状态表和一张流水表。流水与状态表的时间字段使用 Unix 毫秒。后端在启动时以事务升级版本 5、6、7 并保留已有会话和执行数据。版本 5 新建 `context_items`，版本 6 和 7 保留已有目录条目的 ID、显示名和排序，将历史规则映射到 `conversation-history`，其余已有规则映射到 `system-prompt`，工具保留 `tool`。迁移后的目录项配置类型初始为 `boolean`。建表约束以源码为准。 [后端与存储](../backend.md) · [建表源码](../../../src/storage/database.ts)
+当前数据库格式为 v9，默认文件为 `data/alice.sqlite`。普通会话和常驻对话各用一张状态表和一张流水表。时间字段使用 Unix 毫秒。后端在启动时以事务升级版本 5 至 8 并保留已有会话和执行数据。版本 5 新建 `context_items`，版本 6 和 7 保留已有目录条目的 ID、显示名和排序，将历史规则映射到 `conversation-history`，其余已有规则映射到 `system-prompt`，工具保留 `tool`。迁移后的目录项配置类型初始为 `boolean`。升级到 v9 时新增 `model_request_records`。建表约束以源码为准。 [后端与存储](../backend.md) · [建表源码](../../../src/storage/database.ts)
 
 ## `session_chat_state`
 
@@ -63,6 +63,21 @@
 用户消息前置快照是包含 `temporary` 和 `permanent` 两个数组的 JSON 对象。数组项包含 `ruleId`、`position` 和 `data`，分别记录规则、组装位置和生成的数据。两个数组均空时，`payload_json` 为 `NULL`。历史展示使用 `text` 原文，模型续接按已保存的 `position` 重组 `completed` 任务的永久前置项。 [上下文模块](../context.md)
 
 任务最终结果 `outcome` 可取 `completed`、`failed`、`cancelled`、`limited` 或 `interrupted`。工具调用的 `outcome` 可取 `completed`、`failed`、`skipped` 或 `unknown`。登记后确认取消先于实际调用时记为 `skipped`。收尾时，已登记或已开始且缺少明确结果的调用记为 `unknown`，由用户核对。仅由模型提出的调用在流水中保留提议，开始时间、结束时间和结果留空。启用会话历史时，模型续接从 `completed` 的任务里重组用户输入、助手消息和工具结果。 [流水读写与还原源码](../../../src/storage/chat-events.ts)
+
+## `model_request_records`
+
+普通会话和常驻对话共用此表。每次模型 HTTP 发送触发一次记录，用会话、任务触发行和模型轮次关联。写入时同事务按 `id` 淘汰最早的记录，全库保留最近 200 条。对话流水按自己的生命周期保存。请求记录从启用功能后的新请求开始积累。 [写入和查询](../../../src/storage/model-requests.ts)
+
+| 字段 | SQLite 类型与约束 | 含义 |
+| --- | --- | --- |
+| `id` | `INTEGER`，主键，自增 | 本次发送的记录 ID。 |
+| `scope` | `TEXT`，必填 | 普通会话 UUID 或常驻对话标识 `persistent-chat`。列表和详情均按该字段隔离。 |
+| `run_id` | `INTEGER`，必填，正整数 | 所属会话流水中的任务触发行 ID。 |
+| `turn` | `INTEGER`，必填，正整数 | 模型轮次。 |
+| `created_at` | `INTEGER`，必填 | 进入 HTTP 发送时的记录时间。 |
+| `model` | `TEXT`，必填 | 任务选用的模型，用于列表摘要。 |
+| `assembly_json` | `TEXT`，必填，JSON 对象 | 初始组装决策、模型策略快照和本轮消息及工具概况。 |
+| `request_json` | `TEXT`，必填，JSON 对象 | HTTP 方法、脱敏地址、原始业务请求体字符串。 |
 
 ## `context_items`
 

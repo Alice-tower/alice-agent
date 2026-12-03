@@ -32,6 +32,8 @@
 
 调用方可提供 `prepareContext`，由运行时在每次请求 Provider 前调用，准备当前推理的消息视图。当前内置规则都在任务启动时完成组装。工具定义和允许名单走独立的运行时参数。 [Provider 接驳](../../src/runtime/provider-bridge.ts)
 
+调用方可提供模型请求记录回调。运行时绑定本次推理的轮次、消息角色、可用工具和工具结果标识，并把供应商发送边界捕获的请求数据交给任务执行层保存。 [请求记录](backend/database.md#model_request_records)
+
 运行时接收任务固定的模型与生成参数，并在每轮推理中向 Provider 传递输出上限、思考开关、思考强度、思考预算与回答详略。参数留空时由供应商使用默认值。功能首选策略由调用方决定。
 
 公共入口：[src/runtime/index.ts](../../src/runtime/index.ts)。工具入口：[src/tools/index.ts](../../src/tools/index.ts)，当前提供只读后端时间工具。具体契约、执行机制和验证分别查阅入口源码及 [运行时测试](../../test/runtime)。

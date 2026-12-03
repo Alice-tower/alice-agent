@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const API_VERSION = 12;
+export const API_VERSION = 13;
 export const API_VERSION_MISMATCH = "version-mismatch";
 export const CLIENT_HEARTBEAT_INTERVAL_MS = 10_000;
 export const DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS = 30;
@@ -202,3 +202,42 @@ export type ChatMessage = z.infer<typeof ChatMessageSchema>;
 export type ExecutionSnapshot = z.infer<typeof ExecutionSnapshotSchema>;
 export type RunSnapshot = z.infer<typeof RunSchema>;
 export type SubmitMessage = z.infer<typeof SubmitMessageSchema>;
+
+export const ModelRequestScopeSchema = z.union([ConversationSchema.shape.id, z.literal("persistent-chat")]);
+export type ModelRequestScope = z.infer<typeof ModelRequestScopeSchema>;
+
+const ContextAssemblySchema = z.strictObject({
+  rules: z.array(ContextCatalogItemSchema.pick({ id: true, kind: true, displayName: true }).extend({
+    value: ContextConfigValueSchema,
+    applied: z.boolean(),
+  }).strict()),
+  historyMessages: z.number().int().nonnegative(),
+  historyRuns: z.array(z.strictObject({ runId: RunIdSchema, inputPreview: z.string(), messageCount: z.number().int().positive() })),
+  userPrefix: z.array(z.strictObject({
+    ruleId: ContextItemIdSchema, lifetime: z.enum(["temporary", "permanent"]), data: z.record(z.string(), z.json()),
+  })),
+  inputGap: z.strictObject({ thresholdMs: z.number().int().positive(), previousInputAt: z.number().optional(), elapsedMs: z.number().optional() }).optional(),
+});
+export type ContextAssembly = z.infer<typeof ContextAssemblySchema>;
+
+const ModelRequestAssemblySchema = z.strictObject({
+  initial: ContextAssemblySchema,
+  policy: PolicySnapshotSchema,
+  round: z.strictObject({
+    messageRoles: z.array(z.enum(["system", "user", "assistant", "tool"])),
+    tools: z.array(z.string()),
+    toolResults: z.array(z.strictObject({ name: z.string(), toolCallId: z.string() })),
+  }),
+});
+const ModelHttpRequestSchema = z.strictObject({ method: z.string(), url: z.url(), body: z.string() });
+export type ModelHttpRequest = z.infer<typeof ModelHttpRequestSchema>;
+
+export const ModelRequestSummarySchema = z.strictObject({
+  id: RunIdSchema, runId: RunIdSchema, turn: z.number().int().positive(), createdAt: z.number(), model: z.string(),
+});
+export const ModelRequestGroupsSchema = z.array(z.strictObject({
+  runId: RunIdSchema, inputPreview: z.string(), inputCreatedAt: z.number(), requests: z.array(ModelRequestSummarySchema),
+}));
+export const ModelRequestDetailSchema = ModelRequestSummarySchema.extend({ assembly: ModelRequestAssemblySchema, request: ModelHttpRequestSchema });
+export type ModelRequestDetail = z.infer<typeof ModelRequestDetailSchema>;
+export type ModelRequestGroup = z.infer<typeof ModelRequestGroupsSchema>[number];

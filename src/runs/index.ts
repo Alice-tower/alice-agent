@@ -27,6 +27,17 @@ export class RunService {
     return conversation;
   }
 
+  requestRecords(id: string) {
+    if (this.#store.runStatus(id) === undefined) throw new ApplicationError(404, "not-found", "对话不存在。");
+    return this.#store.requestRecords(id);
+  }
+
+  requestRecord(id: string, recordId: string) {
+    const record = this.#store.requestRecord(id, recordId);
+    if (!record) throw new ApplicationError(404, "request-record-not-found", "请求记录已不可用，请刷新后重试。");
+    return record;
+  }
+
   submit(conversationId: string, input: SubmitMessage): RunSnapshot {
     const status = this.#store.runStatus(conversationId);
     if (status === undefined) throw new ApplicationError(404, "not-found", "对话不存在。");
@@ -39,7 +50,11 @@ export class RunService {
     const resolved = this.#models.resolve("chat");
     const { provider, policy } = resolved;
     const now = Date.now();
-    const context = this.#context.prepareRun({ usage: "session-chat", readHistory: () => this.#store.history(conversationId), userMessage: input.text, createdAt: now });
+    const context = this.#context.prepareRun({
+      usage: "session-chat", userMessage: input.text, createdAt: now,
+      readHistory: () => this.#store.contextHistory(conversationId),
+      readPreviousInputAt: () => this.#store.latestInputAt(conversationId),
+    });
     const run = this.#store.startRun({
       conversationId, requestId: input.requestId, providerId: provider.id, model: policy.model, policy,
       status: "running", turns: 0, content: [], createdAt: now, updatedAt: now,

@@ -4,9 +4,11 @@ import {
   ConversationDetailSchema, ConversationSchema, ConversationsSchema, ErrorResponseSchema, ExecutionSnapshotSchema, isRunActive, PersistentChatDetailSchema,
   ModelsSchema, ModelSettingsSchema, ModelPolicyInputSchema, ModelPolicySchema, ModelUsageInputSchema, ProviderInputSchema, ProviderTestInputSchema, ProviderDetailsSchema, ProviderListSchema, RunSchema, ServerInfoSchema, SubmitMessageSchema,
   ContextCatalogEditSchema, ContextCatalogItemSchema, ContextProfileSchema, ContextSelectionSchema,
+  ModelRequestDetailSchema, ModelRequestGroupsSchema,
 } from "../api/contracts.ts";
 import type { ClientSessionResult, DeveloperSettings, ExecutionSnapshot, ModelPolicyInput, ModelUsage, ModelUsageInput, ProviderInput, ProviderTestInput, SubmitMessage } from "../api/contracts.ts";
 import type { ContextCatalogEdit, ContextSelection, ContextUsage } from "../api/contracts.ts";
+import type { ModelRequestScope } from "../api/contracts.ts";
 import type { ConnectionInput, RunReference } from "./bridge.ts";
 
 function runResource(target: RunReference) {
@@ -14,6 +16,11 @@ function runResource(target: RunReference) {
   return target.scope === "persistent-chat"
     ? { path: `/persistent-chat/runs/${id}`, schema: ExecutionSnapshotSchema }
     : { path: `/runs/${id}`, schema: RunSchema };
+}
+
+function requestRecordsPath(scope: ModelRequestScope) {
+  const chatPath = scope === "persistent-chat" ? "/persistent-chat" : `/conversations/${encodeURIComponent(scope)}`;
+  return `${chatPath}/request-records`;
 }
 
 const connectionSchema = z.strictObject({
@@ -196,6 +203,7 @@ export class BackendClient {
     }
     if (response.status === 409) throw new ClientError("此会话已有任务正在执行，请等待完成或停止任务。");
     if (response.status === 404) {
+      if (code === "request-record-not-found" && payload.success) throw new ClientError(payload.data.error.message);
       if (path === "/client-session" || path === "/client-session/heartbeat") {
         throw new ClientError("后端不支持当前协议，请检查后端地址和前后端版本。", "version");
       }
@@ -252,6 +260,10 @@ export class BackendClient {
   conversations() { return this.#request("/conversations", ConversationsSchema); }
   createConversation() { return this.#request("/conversations", ConversationSchema, "POST", {}); }
   conversation(id: string) { return this.#request(`/conversations/${encodeURIComponent(id)}`, ConversationDetailSchema); }
+  requestRecords(scope: ModelRequestScope) { return this.#request(requestRecordsPath(scope), ModelRequestGroupsSchema); }
+  requestRecord(scope: ModelRequestScope, id: string) {
+    return this.#request(`${requestRecordsPath(scope)}/${encodeURIComponent(id)}`, ModelRequestDetailSchema);
+  }
   submit(id: string, input: SubmitMessage) {
     return this.#submit(`/conversations/${encodeURIComponent(id)}/messages`, RunSchema, input);
   }

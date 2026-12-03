@@ -61,6 +61,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
     },
     stream: async function* (request: CompletionRequest, options?: RequestOptions): AsyncGenerator<ProviderEvent> {
       calls++;
+      options?.onHttpRequest?.({ method: "POST", url: "http://127.0.0.1/v1/chat/completions", body: JSON.stringify(request) });
       systemPrompts.push(request.messages.flatMap(message => message.role === "system" ? [message.content] : []).join("\n"));
       userPrompts.push(request.messages.flatMap(message => message.role === "user" && typeof message.content === "string" ? [message.content] : []));
       yield { type: "start" };
@@ -180,7 +181,9 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.deepEqual(await systemPromptOrder(), ["rule.system-prompt", "rule.tool-instructions"]);
   assert.ok(await contextGroup("会话历史").getByText(/固定在系统提示之后/).isVisible());
   assert.ok(await contextGroup("可用工具").getByRole("checkbox", { name: "查询时间" }).isVisible());
-  assert.deepEqual(await messageTime().locator("option").allTextContents(), ["关", "临时", "永久"]);
+  assert.deepEqual(await messageTime().locator("option").allTextContents(), [
+    "关", "临时", "永久", "间隔超过 30 分钟时临时注入", "间隔超过 30 分钟时永久注入",
+  ]);
   assert.equal(await messageTime().inputValue(), "0");
   for (const name of ["基础系统提示", "会话历史", "工具使用说明", "查询时间"]) {
     assert.ok(await contextOption(name).isChecked(), `${name} 应默认启用`);
@@ -429,8 +432,10 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.ok(await contextOption("已完成对话历史").isChecked());
   assert.equal(await messageTime().inputValue(), "0");
   await contextOption("查询时间").uncheck();
+  await messageTime().selectOption({ label: "间隔超过 30 分钟时永久注入" });
   await saveContext();
   assert.equal(context.profile("persistent-chat").items["tool.backend-time"], false);
+  assert.equal(context.profile("persistent-chat").items["rule.message-time"], 4);
   await page.getByTestId("conversation-item").first().click();
   await page.getByTestId("context-scope").filter({ hasText: "所有普通对话" }).waitFor();
   await contextOption("助手基础提示").waitFor();
@@ -438,6 +443,37 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.ok(!await contextOption("已完成对话历史").isChecked());
   assert.ok(await contextOption("查询时间").isChecked());
   assert.equal(await messageTime().inputValue(), "1");
+  assert.equal(await page.getByTestId("messages").getByText(/模型策略/).count(), 0);
+  assert.equal(await page.locator(".message.assistant > .run-notice, .message.assistant > .run-details").count(), 0);
+  await page.getByRole("tab", { name: "请求记录" }).click();
+  const requestPane = page.getByRole("tabpanel", { name: "请求记录" });
+  const normalRequestGroup = requestPane.locator(".request-group > summary").filter({ hasText: "读取后端当前时间，计算今天还剩多久" });
+  await normalRequestGroup.click();
+  assert.match(await normalRequestGroup.innerText(), /3 次请求/);
+  assert.equal(await requestPane.getByText("组装决策", { exact: true }).count(), 0);
+  const secondRound = requestPane.locator(".request-entry").filter({ hasText: "第 2 轮" });
+  await secondRound.locator("summary").first().click();
+  await secondRound.getByText("组装决策", { exact: true }).waitFor();
+  assert.match(await secondRound.innerText(), /工具结果\s+get_backend_time/);
+  const modelPolicy = secondRound.getByText("模型策略 · Test policy", { exact: true });
+  assert.equal(await modelPolicy.evaluate(summary => summary.parentElement instanceof HTMLDetailsElement && summary.parentElement.open), false);
+  await modelPolicy.click();
+  await secondRound.getByText("Test provider · test-model · 服务默认参数", { exact: true }).waitFor();
+  await secondRound.getByRole("button", { name: "复制请求 JSON" }).click();
+  await secondRound.getByRole("status").filter({ hasText: "已复制" }).waitFor();
+  const copiedRequest = await application.evaluate(() => (globalThis as unknown as { markdownClipboard: { text: string } }).markdownClipboard.text);
+  assert.equal(JSON.parse(copiedRequest).messages.at(-1).role, "tool");
+  await secondRound.getByRole("button", { name: "放大查看" }).click();
+  const requestDialog = page.getByRole("dialog", { name: "请求详情" });
+  await requestDialog.getByText("POST http://127.0.0.1/v1/chat/completions", { exact: true }).waitFor();
+  await requestDialog.getByText("模型策略 · Test policy", { exact: true }).waitFor();
+  await requestDialog.getByRole("button", { name: "关闭" }).click();
+  await pin().click();
+  await requestPane.locator(".request-group > summary").filter({ hasText: "在常驻对话中读取时间" }).waitFor();
+  assert.equal(await normalRequestGroup.count(), 0);
+  await page.getByTestId("conversation-item").first().click();
+  await normalRequestGroup.waitFor();
+  assert.equal(await requestPane.getByText("在常驻对话中读取时间", { exact: true }).count(), 0);
   // Restart the whole client: connection restores, business data comes from the backend.
   await page.evaluate(() => localStorage.setItem("temporary-probe", "not-persistent"));
   await application.close();
@@ -464,6 +500,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.getByTestId("cancel").click();
   await page.getByTestId("run-status").filter({ hasText: "已停止" }).waitFor();
   assert.deepEqual(await contentOrder(), ["text"]);
+  assert.match(await page.locator(".message.assistant").last().locator(":scope > .run-notice").innerText(), /已停止/);
   assert.match(await page.locator(".message.assistant").last().innerText(), /以下内容未完成/);
   assert.match(await page.locator(".message.assistant").last().innerText(), /正在回答…/);
   assert.match(await page.locator(".message.assistant").last().locator("pre code").innerText(), /正在回答…/);

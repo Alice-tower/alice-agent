@@ -175,7 +175,7 @@ export function createPiRuntime(): AgentRuntime {
               if (turns >= parsed.data.maxTurns && message.content.some(part => part.type === "toolCall")) { limitReached = true; return { action: "end" }; }
               return undefined;
             },
-          }, emit, controller.signal, providerBridge(request, services, controller.signal, (code, message) => { error = { code, message }; }));
+          }, emit, controller.signal, providerBridge(request, services, controller.signal, () => turns, (code, message) => { error = { code, message }; }));
         } catch {
           error ??= { code: "runtime-error", message: "任务执行失败。" };
         } finally {

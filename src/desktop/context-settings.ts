@@ -1,6 +1,8 @@
 import { ContextCatalogEditSchema } from "../api/contracts.ts";
 import type { ContextCatalogEdit, ContextCatalogItem, ContextConfigValue, ContextProfile, ContextSelection, ContextUsage } from "../api/contracts.ts";
+import type { ModelRequestScope } from "../api/contracts.ts";
 import type { BridgeResult, DesktopBridge } from "./bridge.ts";
+import { RequestRecords } from "./request-records.ts";
 
 const groups = [
   { kind: "system-prompt", label: "系统提示词", empty: "暂无提示词" },
@@ -9,7 +11,12 @@ const groups = [
   { kind: "tool", label: "可用工具", empty: "暂无工具" },
 ] as const;
 const fixedPositionLabel = "固定在系统提示之后";
-const prefixModes = [[0, "关"], [1, "临时"], [2, "永久"]] as const;
+const prefixModes = [
+  [0, "关"], [1, "临时"], [2, "永久"],
+  [3, "间隔超过 30 分钟时临时注入"], [4, "间隔超过 30 分钟时永久注入"],
+] as const;
+const sidebarTabs = ["context", "requests"] as const;
+type SidebarTab = typeof sidebarTabs[number];
 
 function element<T extends HTMLElement>(id: string): T {
   const found = document.getElementById(id);
@@ -62,6 +69,11 @@ function profileControl(item: ContextCatalogItem, value: ContextConfigValue | un
 export class ContextSettings {
   readonly #toggle = element<HTMLButtonElement>("open-context");
   readonly #panel = element<HTMLElement>("context-sidebar");
+  readonly #tabs = {
+    context: { button: element<HTMLButtonElement>("context-tab"), pane: element("context-pane") },
+    requests: { button: element<HTMLButtonElement>("request-records-tab"), pane: element("request-records-pane") },
+  };
+  readonly #requests: RequestRecords;
   readonly #scope = element<HTMLElement>("context-scope");
   readonly #profileForm = element<HTMLFormElement>("context-profile-form");
   readonly #choices = element<HTMLElement>("context-choices");
@@ -73,6 +85,7 @@ export class ContextSettings {
   readonly #onBusyChanged: () => void;
   readonly #saves = new Map<ContextUsage, Promise<BridgeResult<ContextProfile>>>();
   readonly #readers = new Map<string, () => ContextConfigValue>();
+  #tab: SidebarTab = "context";
   #usage: ContextUsage = "session-chat";
   #profileGeneration = 0;
   #directoryGeneration = 0;
@@ -84,9 +97,21 @@ export class ContextSettings {
   constructor(bridge: DesktopBridge, onBusyChanged: () => void) {
     this.#bridge = bridge;
     this.#onBusyChanged = onBusyChanged;
+    this.#requests = new RequestRecords(bridge);
     this.#toggle.addEventListener("click", () => this.#setOpen(Boolean(this.#panel.hidden)));
     element<HTMLButtonElement>("close-context").addEventListener("click", () => this.#setOpen(false));
     this.#profileForm.addEventListener("submit", event => { event.preventDefault(); void this.#saveProfile(); });
+    for (const tab of sidebarTabs) {
+      const { button } = this.#tabs[tab];
+      button.addEventListener("click", () => this.#selectTab(tab));
+      button.addEventListener("keydown", event => {
+        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+        event.preventDefault();
+        const next = event.key === "Home" ? "context" : event.key === "End" ? "requests" : tab === "context" ? "requests" : "context";
+        this.#selectTab(next);
+        this.#tabs[next].button.focus();
+      });
+    }
   }
 
   get busy() { return this.#savingItem; }
@@ -96,13 +121,31 @@ export class ContextSettings {
     this.#saves.clear();
     this.#savingItem = false;
     this.#setOpen(false);
+    this.#selectTab("context");
+    this.#requests.setScope(undefined);
     this.discardDirectory();
   }
 
   setUsage(usage: ContextUsage) {
     if (this.#usage === usage) return;
     this.#usage = usage;
-    if (!this.#panel.hidden) void this.#loadProfile();
+    if (!this.#panel.hidden && this.#tab === "context") void this.#loadProfile();
+    else this.#clearProfile();
+  }
+
+  setRequestScope(scope: ModelRequestScope): void { this.#requests.setScope(scope); }
+  refreshRequestRecords(): void { void this.#requests.refresh(); }
+
+  #selectTab(tab: SidebarTab): void {
+    this.#tab = tab;
+    for (const name of sidebarTabs) {
+      const { button, pane } = this.#tabs[name];
+      button.setAttribute("aria-selected", String(name === tab));
+      button.tabIndex = name === tab ? 0 : -1;
+      pane.hidden = name !== tab;
+    }
+    this.#requests.setVisible(!this.#panel.hidden && tab === "requests");
+    if (!this.#panel.hidden && tab === "context" && !this.#profile) void this.#loadProfile();
   }
 
   #setOpen(open: boolean) {
@@ -110,9 +153,10 @@ export class ContextSettings {
     this.#panel.hidden = !open;
     this.#toggle.setAttribute("aria-expanded", String(open));
     if (open) {
-      element<HTMLButtonElement>("context-tab").focus();
-      void this.#loadProfile();
+      this.#selectTab(this.#tab);
+      this.#tabs[this.#tab].button.focus();
     } else {
+      this.#requests.setVisible(false);
       this.#clearProfile();
       if (wasOpen) this.#toggle.focus();
     }
