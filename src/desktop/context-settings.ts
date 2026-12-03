@@ -1,8 +1,6 @@
-import { ContextCatalogEditSchema } from "../api/contracts.ts";
+import { ContextCatalogEditSchema, ContextUsageSchema } from "../api/contracts.ts";
 import type { ContextCatalogEdit, ContextCatalogItem, ContextConfigValue, ContextProfile, ContextSelection, ContextUsage } from "../api/contracts.ts";
-import type { ModelRequestScope } from "../api/contracts.ts";
 import type { BridgeResult, DesktopBridge } from "./bridge.ts";
-import { RequestRecords } from "./request-records.ts";
 
 const groups = [
   { kind: "system-prompt", label: "系统提示词", empty: "暂无提示词" },
@@ -15,8 +13,10 @@ const prefixModes = [
   [0, "关"], [1, "临时"], [2, "永久"],
   [3, "间隔超过 30 分钟时临时注入"], [4, "间隔超过 30 分钟时永久注入"],
 ] as const;
-const sidebarTabs = ["context", "requests"] as const;
-type SidebarTab = typeof sidebarTabs[number];
+const profileUsages: Record<ContextUsage, { label: string; scope: string }> = {
+  "session-chat": { label: "普通对话", scope: "适用于所有普通对话" },
+  "persistent-chat": { label: "常驻对话", scope: "适用于常驻对话" },
+};
 
 function element<T extends HTMLElement>(id: string): T {
   const found = document.getElementById(id);
@@ -67,13 +67,7 @@ function profileControl(item: ContextCatalogItem, value: ContextConfigValue | un
 }
 
 export class ContextSettings {
-  readonly #toggle = element<HTMLButtonElement>("open-context");
-  readonly #panel = element<HTMLElement>("context-sidebar");
-  readonly #tabs = {
-    context: { button: element<HTMLButtonElement>("context-tab"), pane: element("context-pane") },
-    requests: { button: element<HTMLButtonElement>("request-records-tab"), pane: element("request-records-pane") },
-  };
-  readonly #requests: RequestRecords;
+  readonly #usageSelect = element<HTMLSelectElement>("context-profile-usage");
   readonly #scope = element<HTMLElement>("context-scope");
   readonly #profileForm = element<HTMLFormElement>("context-profile-form");
   readonly #choices = element<HTMLElement>("context-choices");
@@ -85,8 +79,9 @@ export class ContextSettings {
   readonly #onBusyChanged: () => void;
   readonly #saves = new Map<ContextUsage, Promise<BridgeResult<ContextProfile>>>();
   readonly #readers = new Map<string, () => ContextConfigValue>();
-  #tab: SidebarTab = "context";
-  #usage: ContextUsage = "session-chat";
+  #profileVisible = false;
+  #conversationUsage: ContextUsage = "session-chat";
+  #chosenUsage: ContextUsage | undefined;
   #profileGeneration = 0;
   #directoryGeneration = 0;
   #profileItems: ContextCatalogItem[] = [];
@@ -97,69 +92,47 @@ export class ContextSettings {
   constructor(bridge: DesktopBridge, onBusyChanged: () => void) {
     this.#bridge = bridge;
     this.#onBusyChanged = onBusyChanged;
-    this.#requests = new RequestRecords(bridge);
-    this.#toggle.addEventListener("click", () => this.#setOpen(Boolean(this.#panel.hidden)));
-    element<HTMLButtonElement>("close-context").addEventListener("click", () => this.#setOpen(false));
+    for (const usage of ContextUsageSchema.options) this.#usageSelect.add(new Option(profileUsages[usage].label, usage));
+    this.#usageSelect.addEventListener("change", () => {
+      const choice = ContextUsageSchema.safeParse(this.#usageSelect.value);
+      if (!choice.success) {
+        this.#usageSelect.value = this.#usage;
+        return;
+      }
+      this.#chosenUsage = choice.data;
+      void this.#loadProfile();
+    });
     this.#profileForm.addEventListener("submit", event => { event.preventDefault(); void this.#saveProfile(); });
-    for (const tab of sidebarTabs) {
-      const { button } = this.#tabs[tab];
-      button.addEventListener("click", () => this.#selectTab(tab));
-      button.addEventListener("keydown", event => {
-        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-        event.preventDefault();
-        const next = event.key === "Home" ? "context" : event.key === "End" ? "requests" : tab === "context" ? "requests" : "context";
-        this.#selectTab(next);
-        this.#tabs[next].button.focus();
-      });
-    }
   }
 
   get busy() { return this.#savingItem; }
+  get #usage(): ContextUsage { return this.#chosenUsage ?? this.#conversationUsage; }
 
   reset() {
-    this.#usage = "session-chat";
+    this.#conversationUsage = "session-chat";
+    this.#chosenUsage = undefined;
     this.#saves.clear();
     this.#savingItem = false;
-    this.#setOpen(false);
-    this.#selectTab("context");
-    this.#requests.setScope(undefined);
+    this.#profileVisible = false;
+    this.#clearProfile();
     this.discardDirectory();
   }
 
-  setUsage(usage: ContextUsage) {
-    if (this.#usage === usage) return;
-    this.#usage = usage;
-    if (!this.#panel.hidden && this.#tab === "context") void this.#loadProfile();
+  setConversationUsage(usage: ContextUsage): void {
+    const previous = this.#usage;
+    this.#conversationUsage = usage;
+    if (this.#usage === previous) return;
+    if (this.#profileVisible) void this.#loadProfile();
     else this.#clearProfile();
   }
 
-  setRequestScope(scope: ModelRequestScope): void { this.#requests.setScope(scope); }
-  refreshRequestRecords(): void { void this.#requests.refresh(); }
-
-  #selectTab(tab: SidebarTab): void {
-    this.#tab = tab;
-    for (const name of sidebarTabs) {
-      const { button, pane } = this.#tabs[name];
-      button.setAttribute("aria-selected", String(name === tab));
-      button.tabIndex = name === tab ? 0 : -1;
-      pane.hidden = name !== tab;
-    }
-    this.#requests.setVisible(!this.#panel.hidden && tab === "requests");
-    if (!this.#panel.hidden && tab === "context" && !this.#profile) void this.#loadProfile();
-  }
-
-  #setOpen(open: boolean) {
-    const wasOpen = !this.#panel.hidden;
-    this.#panel.hidden = !open;
-    this.#toggle.setAttribute("aria-expanded", String(open));
-    if (open) {
-      this.#selectTab(this.#tab);
-      this.#tabs[this.#tab].button.focus();
-    } else {
-      this.#requests.setVisible(false);
+  setPanelState(state: "visible" | "hidden" | "closed"): void {
+    this.#profileVisible = state === "visible";
+    if (state === "closed") {
+      this.#chosenUsage = undefined;
       this.#clearProfile();
-      if (wasOpen) this.#toggle.focus();
     }
+    if (this.#profileVisible && !this.#profile) void this.#loadProfile();
   }
 
   #clearProfile() {
@@ -176,8 +149,9 @@ export class ContextSettings {
     this.#clearProfile();
     const generation = this.#profileGeneration;
     const usage = this.#usage;
-    this.#scope.textContent = usage === "session-chat" ? "适用于所有普通对话" : "适用于常驻对话";
-    feedback(this.#profileFeedback, "正在读取上下文配置…");
+    this.#usageSelect.value = usage;
+    this.#scope.textContent = profileUsages[usage].scope;
+    feedback(this.#profileFeedback, "正在读取组装规则…");
     try {
       const saving = this.#saves.get(usage);
       if (saving) await saving.catch(() => undefined);
@@ -189,7 +163,7 @@ export class ContextSettings {
       this.#renderChoices(this.#profile);
       feedback(this.#profileFeedback);
     } catch (error) {
-      if (generation === this.#profileGeneration) feedback(this.#profileFeedback, error instanceof Error ? error.message : "无法读取上下文配置。", true);
+      if (generation === this.#profileGeneration) feedback(this.#profileFeedback, error instanceof Error ? error.message : "无法读取组装规则。", true);
     }
   }
 
@@ -239,9 +213,9 @@ export class ContextSettings {
   }
 
   async #saveProfile() {
-    if (!this.#profile || this.#saves.has(this.#usage)) return;
-    const generation = this.#profileGeneration;
     const usage = this.#usage;
+    if (!this.#profile || this.#saves.has(usage)) return;
+    const generation = this.#profileGeneration;
     const selection = this.#selectedItems();
     let visible: ContextSelection = selection;
     const request = this.#bridge.saveContextProfile(usage, selection);
@@ -253,9 +227,9 @@ export class ContextSettings {
       if (generation !== this.#profileGeneration) return;
       this.#profile = profile;
       visible = profile;
-      feedback(this.#profileFeedback, "已保存，下次发送时生效。");
+      feedback(this.#profileFeedback, `已保存，${profileUsages[usage].label}的后续任务将使用此配置。`);
     } catch (error) {
-      if (generation === this.#profileGeneration) feedback(this.#profileFeedback, error instanceof Error ? error.message : "无法保存上下文配置。", true);
+      if (generation === this.#profileGeneration) feedback(this.#profileFeedback, error instanceof Error ? error.message : "无法保存组装规则。", true);
     } finally {
       if (this.#saves.get(usage) === request) this.#saves.delete(usage);
       if (generation === this.#profileGeneration) this.#renderChoices(visible);
@@ -362,7 +336,7 @@ export class ContextSettings {
         const selection = this.#selectedItems();
         this.#profileItems = this.#profileItems.map(current => current.id === updated.id ? updated : current);
         this.#renderChoices(selection);
-      } else if (!this.#panel.hidden) void this.#loadProfile();
+      } else if (this.#profileVisible) void this.#loadProfile();
       this.#renderDirectory();
       feedback(this.#directoryFeedback, "已保存。");
     } catch (error) {

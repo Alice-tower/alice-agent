@@ -409,9 +409,8 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   assert.equal(call?.body.verbosity, "low");
   assert.equal(cheap.requests.filter(request => request.path.endsWith("/chat/completions")).length, 0, "ordinary chat uses its own assignment");
   const showDailyRequest = async () => {
-    await page.getByTestId("open-context").click();
-    await tab("请求记录");
-    const pane = page.getByRole("tabpanel", { name: "请求记录", exact: true });
+    await page.getByRole("button", { name: "请求记录", exact: true }).click();
+    const pane = page.getByRole("region", { name: "请求记录", exact: true });
     await pane.locator(".request-group > summary").filter({ hasText: "你好" }).click();
     const round = pane.locator(".request-entry");
     await round.locator(":scope > summary").click();
@@ -420,7 +419,7 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   const dailyRequest = await showDailyRequest();
   await dailyRequest.getByText("模型策略 · 日常助手", { exact: true }).click();
   await dailyRequest.getByText(/思考强度 high.*思考预算 16 Token.*回答详略 简洁/).waitFor();
-  await page.getByRole("button", { name: "关闭上下文侧栏" }).click();
+  await page.getByRole("button", { name: "收起侧栏", exact: true }).click();
 
   await openModels(); await tab("供应商");
   const editMainProvider = page.getByTestId("provider-list").getByRole("button", { name: "编辑 主要服务", exact: true });
@@ -457,7 +456,7 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await page.getByTestId("messages").getByText("首选策略已生效。", { exact: true }).waitFor();
   const historicalRequest = await showDailyRequest();
   await historicalRequest.getByText("模型策略 · 日常助手", { exact: true }).waitFor();
-  await page.getByRole("button", { name: "关闭上下文侧栏" }).click();
+  await page.getByRole("button", { name: "收起侧栏", exact: true }).click();
   await openModels(); await tab("模型策略");
   await page.getByTestId("policy-list").getByRole("button", { name: "删除策略 日常助手", exact: true }).click();
   await refreshFailure(() => page.getByTestId("confirm-model-delete").click(), "配置已删除。");

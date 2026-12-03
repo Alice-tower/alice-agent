@@ -161,7 +161,33 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.ok(!saved.includes(token));
   assert.deepEqual(Object.keys(JSON.parse(saved)), ["baseUrl", "encryptedToken"]);
   assert.equal(await page.getByTestId("access-token").inputValue(), "");
-  const contextDrawer = () => page.getByRole("tabpanel", { name: "上下文" });
+  const sidebar = () => page.getByRole("complementary", { name: "右侧栏", exact: true });
+  const sidebarTools = () => page.getByRole("navigation", { name: "右侧工具", exact: true });
+  const sidebarButton = (name: string) => sidebarTools().getByRole("button", { name, exact: true });
+  const scheduleButton = sidebarButton("定时任务");
+  const schedulePane = page.getByRole("region", { name: "定时任务", exact: true });
+  assert.ok(!await sidebar().isVisible());
+  assert.equal(await page.getByText("你的后端 · 你的数据", { exact: true }).count(), 0);
+  await scheduleButton.press("Enter");
+  await schedulePane.getByText("定时任务尚未开放", { exact: true }).waitFor();
+  assert.equal(await scheduleButton.getAttribute("aria-expanded"), "true");
+  assert.equal(await sidebar().evaluate(panel => getComputedStyle(panel).position), "static");
+  await scheduleButton.click();
+  assert.ok(!await sidebar().isVisible());
+  assert.ok(await scheduleButton.isVisible());
+  await sidebarButton("展开侧栏").click();
+  assert.ok(await schedulePane.isVisible());
+  await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setSize(960, 760));
+  await page.waitForFunction(() => matchMedia("(width <= 1100px)").matches);
+  assert.equal(await sidebar().evaluate(panel => getComputedStyle(panel).position), "absolute");
+  await scheduleButton.press("Escape");
+  assert.ok(!await sidebar().isVisible());
+  assert.ok(await scheduleButton.evaluate(button => button === document.activeElement));
+  await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setSize(1180, 820));
+  await page.waitForFunction(() => matchMedia("(width > 1100px)").matches);
+
+  const contextDrawer = () => page.getByRole("region", { name: "组装规则", exact: true });
+  const rulesUsage = () => contextDrawer().getByRole("combobox", { name: "规则用途", exact: true });
   const contextOption = (name: string) => contextDrawer().getByRole("checkbox", { name, exact: true });
   const contextGroups = ["系统提示词", "会话历史", "用户消息前置", "可用工具"] as const;
   const contextGroup = (name: typeof contextGroups[number]) => contextDrawer().getByRole("group", { name, exact: true });
@@ -171,7 +197,9 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
     await page.getByTestId("save-context-profile").click();
     await page.getByTestId("context-profile-feedback").filter({ hasText: "已保存" }).waitFor();
   };
-  await page.getByTestId("open-context").click();
+  await sidebarButton("组装规则").click();
+  assert.deepEqual(await rulesUsage().locator("option").allTextContents(), ["普通对话", "常驻对话"]);
+  assert.equal(await rulesUsage().inputValue(), "session-chat");
   assert.equal(await page.getByTestId("context-scope").innerText(), "适用于所有普通对话");
   assert.ok(await contextDrawer().getByRole("heading", { name: "自动包含" }).isVisible());
   assert.ok(await contextDrawer().getByText(/本次任务的工具请求和结果/).isVisible());
@@ -198,7 +226,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
     usage: "session-chat",
     items: { "rule.system-prompt": false, "rule.tool-instructions": true, "rule.history": false, "rule.message-time": 1, "tool.backend-time": true },
   });
-  await page.getByRole("button", { name: "关闭上下文侧栏" }).click();
+  await sidebarButton("收起侧栏").click();
   await page.getByTestId("message-input").fill("读取后端当前时间，计算今天还剩多久");
   await page.getByTestId("send").click();
   const contentOrder = () => page.locator(".message.assistant").last().evaluate(article =>
@@ -424,8 +452,25 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.getByTestId("messages").getByText("在常驻对话中读取时间", { exact: true }).waitFor();
   assert.ok(!await firstReasoning.evaluate(details => (details as HTMLDetailsElement).open));
   assert.ok(!await ordinaryArticle.evaluate(article => article.isConnected));
-  await page.getByTestId("open-context").click();
+  await sidebarButton("组装规则").click();
+  assert.equal(await rulesUsage().inputValue(), "persistent-chat");
   assert.equal(await page.getByTestId("context-scope").innerText(), "适用于常驻对话");
+  await rulesUsage().selectOption("session-chat");
+  await contextOption("助手基础提示").waitFor();
+  assert.ok(!await contextOption("助手基础提示").isChecked());
+  assert.equal(await messageTime().inputValue(), "1");
+  await messageTime().selectOption("3");
+  await saveContext();
+  assert.equal(context.profile("session-chat").items["rule.message-time"], 3);
+  assert.equal(context.profile("persistent-chat").items["rule.message-time"], 0);
+  assert.ok(await page.getByRole("heading", { name: "常驻对话", exact: true }).isVisible());
+
+  await sidebarButton("定时任务").click();
+  await sidebarButton("组装规则").click();
+  assert.equal(await rulesUsage().inputValue(), "session-chat");
+  await sidebarButton("收起侧栏").click();
+  await sidebarButton("展开侧栏").click();
+  assert.equal(await rulesUsage().inputValue(), "persistent-chat");
   await contextOption("助手基础提示").waitFor();
   assert.deepEqual(await systemPromptOrder(), ["rule.tool-instructions", "rule.system-prompt"]);
   assert.ok(await contextOption("助手基础提示").isChecked());
@@ -438,15 +483,16 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.equal(context.profile("persistent-chat").items["rule.message-time"], 4);
   await page.getByTestId("conversation-item").first().click();
   await page.getByTestId("context-scope").filter({ hasText: "所有普通对话" }).waitFor();
+  assert.equal(await rulesUsage().inputValue(), "session-chat");
   await contextOption("助手基础提示").waitFor();
   assert.ok(!await contextOption("助手基础提示").isChecked());
   assert.ok(!await contextOption("已完成对话历史").isChecked());
   assert.ok(await contextOption("查询时间").isChecked());
-  assert.equal(await messageTime().inputValue(), "1");
+  assert.equal(await messageTime().inputValue(), "3");
   assert.equal(await page.getByTestId("messages").getByText(/模型策略/).count(), 0);
   assert.equal(await page.locator(".message.assistant > .run-notice, .message.assistant > .run-details").count(), 0);
-  await page.getByRole("tab", { name: "请求记录" }).click();
-  const requestPane = page.getByRole("tabpanel", { name: "请求记录" });
+  await sidebarButton("请求记录").click();
+  const requestPane = page.getByRole("region", { name: "请求记录", exact: true });
   const normalRequestGroup = requestPane.locator(".request-group > summary").filter({ hasText: "读取后端当前时间，计算今天还剩多久" });
   await normalRequestGroup.click();
   assert.match(await normalRequestGroup.innerText(), /3 次请求/);

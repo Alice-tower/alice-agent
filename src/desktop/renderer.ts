@@ -3,6 +3,8 @@ import { isRunActive } from "../api/contracts.ts";
 import type { ChatMessage, DeveloperSettings, Conversation, ExecutionSnapshot, ServerInfo } from "../api/contracts.ts";
 import { ModelSettings } from "./model-settings.ts";
 import { ContextSettings } from "./context-settings.ts";
+import { RequestRecords } from "./request-records.ts";
+import { WorkspaceSidebar } from "./workspace-sidebar.ts";
 import { renderMarkdown } from "./markdown.ts";
 
 declare global { interface Window { alice: DesktopBridge } }
@@ -82,6 +84,11 @@ const modelSettings = new ModelSettings(window.alice, async () => {
   catch (error) { showError(error); throw error; }
 }, updateControls);
 const contextSettings = new ContextSettings(window.alice, updateControls);
+const requestRecords = new RequestRecords(window.alice);
+const workspaceSidebar = new WorkspaceSidebar(pane => {
+  contextSettings.setPanelState(pane === "context" ? "visible" : pane === undefined ? "closed" : "hidden");
+  requestRecords.setVisible(pane === "request-records");
+});
 
 // Requests can arrive in a different order. Terminal snapshots are final.
 function acceptRun(next: ExecutionSnapshot | undefined) {
@@ -453,8 +460,8 @@ async function loadChat(target: ChatTarget) {
       ui.messages.replaceChildren();
     }
     selected = target;
-    contextSettings.setUsage(target === persistentChat ? "persistent-chat" : "session-chat");
-    contextSettings.setRequestScope(target === persistentChat ? "persistent-chat" : target);
+    contextSettings.setConversationUsage(target === persistentChat ? "persistent-chat" : "session-chat");
+    requestRecords.setScope(target === persistentChat ? "persistent-chat" : target);
     acceptHistory(target, next);
     showError(policyHint());
     renderConversations();
@@ -554,7 +561,9 @@ function closeSettings() {
 async function enterWorkspace(nextInfo: ServerInfo) {
   info = nextInfo; connected = true; configured = true;
   modelSettings.reset();
+  workspaceSidebar.reset();
   contextSettings.reset();
+  requestRecords.setScope(undefined);
   developerBusy = false; developerSettings = undefined; resetDeveloperDraft();
   // A backend switch must not carry the previous backend's transient business state.
   const initialSelection = ++selectionGeneration;
@@ -607,7 +616,9 @@ function clearWorkspace() {
   conversations = []; pendingSubmits.clear(); occupancyId = undefined;
   ui.input.value = ""; ui.token.value = "";
   modelSettings.reset();
+  workspaceSidebar.reset();
   contextSettings.reset();
+  requestRecords.setScope(undefined);
   developerBusy = false; developerSettings = undefined; resetDeveloperDraft();
   ui.occupied.close(); ui.settingsDialog.close(); ui.dialog.close();
   ui.workspace.hidden = true; ui.setup.hidden = false;
@@ -742,7 +753,7 @@ window.alice.onRun(({ scope, run }) => {
   if (target === undefined || scope !== runScope(target) || run.id !== currentRun?.id) return;
   acceptRun(run); renderMessages();
   if (!isRunActive(run.status)) {
-    contextSettings.refreshRequestRecords();
+    void requestRecords.refresh();
     void refreshChat(target);
   }
 });
