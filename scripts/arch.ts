@@ -78,14 +78,14 @@ export const MODULE_SPECS: Readonly<Record<string, ModuleSpec>> = {
   },
   api: {
     layer: "contract",
-    publicEntries: ["contracts.ts", "application-error.ts"],
+    publicEntries: ["contracts.ts", "scheduled-tasks.ts", "application-error.ts"],
     allowValueDeps: [],
     allowTypeDeps: [],
   },
   backend: {
     layer: "entry",
     publicEntries: ["index.ts"],
-    allowValueDeps: ["api", "context", "provider", "runtime", "tools", "storage", "runs", "persistent-chat", "secrets"],
+    allowValueDeps: ["api", "context", "provider", "runtime", "tools", "storage", "runs", "persistent-chat", "scheduled-tasks", "secrets"],
     allowTypeDeps: [],
   },
   runs: {
@@ -99,6 +99,12 @@ export const MODULE_SPECS: Readonly<Record<string, ModuleSpec>> = {
     publicEntries: ["index.ts"],
     allowValueDeps: ["api", "run-execution"],
     allowTypeDeps: ["context", "provider", "storage"],
+  },
+  "scheduled-tasks": {
+    layer: "orchestration",
+    publicEntries: ["index.ts"],
+    allowValueDeps: ["api"],
+    allowTypeDeps: [],
   },
   context: {
     layer: "orchestration",
@@ -134,7 +140,7 @@ export const MODULE_SPECS: Readonly<Record<string, ModuleSpec>> = {
     layer: "infra",
     publicEntries: ["index.ts"],
     allowValueDeps: ["api", "context", "provider", "run-execution"],
-    allowTypeDeps: ["runtime", "backend"],
+    allowTypeDeps: ["runtime", "backend", "scheduled-tasks"],
   },
   secrets: {
     layer: "infra",
@@ -149,6 +155,7 @@ function packageOrSubpath(...packages: string[]): PackageBoundaryRule["match"] {
 }
 
 export const PACKAGE_BOUNDARIES: readonly PackageBoundaryRule[] = [
+  { label: "Croner", match: packageOrSubpath("croner"), modules: ["scheduled-tasks"] },
   { label: "Pi Agent Core", match: packageOrSubpath("@earendil-works/pi-agent-core"), modules: ["runtime"] },
   { label: "Pi AI", match: packageOrSubpath("@earendil-works/pi-ai"), modules: ["provider", "runtime"] },
   { label: "Pi Schema", match: packageOrSubpath("@earendil-works/pi-schema"), modules: ["provider", "runtime"] },

@@ -1,12 +1,13 @@
 import { z } from "zod";
+import { ScheduledTaskSourceSchema } from "./scheduled-tasks.ts";
 
-export const API_VERSION = 13;
+export const API_VERSION = 14;
 export const API_VERSION_MISMATCH = "version-mismatch";
 export const CLIENT_HEARTBEAT_INTERVAL_MS = 10_000;
 export const DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS = 30;
 export const DeveloperSettingsSchema = z.strictObject({ clientSessionTimeoutSeconds: z.number().int().min(20).max(300) });
 export type DeveloperSettings = z.infer<typeof DeveloperSettingsSchema>;
-export const ContextUsageSchema = z.enum(["session-chat", "persistent-chat"]);
+export const ContextUsageSchema = z.enum(["session-chat", "persistent-chat", "scheduled-task"]);
 export const ContextItemIdSchema = z.string().max(128).regex(/^[a-z][a-z0-9.-]*$/);
 export const ContextCatalogEditSchema = z.strictObject({
   displayName: z.string().trim().min(1).max(80).refine(value => value.isWellFormed()),
@@ -167,6 +168,7 @@ export const RunContentSchema = z.discriminatedUnion("type", [
   }),
 ]);
 export const ExecutionSnapshotSchema = z.object({
+  scheduledTask: ScheduledTaskSourceSchema.optional(),
   id: RunIdSchema, requestId: z.string(), providerId: z.string(), model: z.string(),
   policy: PolicySnapshotSchema.optional(),
   status: RunStatusSchema, turns: z.number(),

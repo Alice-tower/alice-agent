@@ -9,6 +9,8 @@ import { openSqliteStorage, FileContextProfileStore, FileModelConfigurationStore
 import { ClientSessions } from "./client-sessions.ts";
 import { RunService } from "../runs/index.ts";
 import { PersistentChatService } from "../persistent-chat/index.ts";
+import { ScheduledTaskService } from "../scheduled-tasks/index.ts";
+import { scheduledChatAdapter } from "./scheduled-chat.ts";
 import { createBackendServer } from "./server.ts";
 import { LocalSecretStore } from "../secrets/index.ts";
 
@@ -41,19 +43,21 @@ await models.initialize();
 const runtime = createPiRuntime();
 const service = new RunService({ store: storage.chat, models, runtime, context });
 const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, context });
+const scheduledTasks = new ScheduledTaskService({ store: storage.scheduledTasks, chats: scheduledChatAdapter(service, persistentChat) });
 const sessions = new ClientSessions(() => performance.now(), new FileDeveloperSettingsStore(resolve(dataDir, "developer-settings.json")));
 await sessions.initialize();
-const server = createBackendServer({ token, service, persistentChat, models, sessions, context });
+const server = createBackendServer({ token, service, persistentChat, models, sessions, context, scheduledTasks });
 let stopping = false;
 const stop = () => {
   if (stopping) return;
   stopping = true;
   const closed = new Promise<void>(resolve => server.close(() => resolve()));
   server.closeAllConnections();
-  void Promise.all([closed, service.stop(), persistentChat.stop()]).then(() => storage.close());
+  void Promise.all([closed, scheduledTasks.stop(), service.stop(), persistentChat.stop()]).then(() => storage.close());
 };
 server.on("error", error => { console.error("Backend could not listen:", error.message); process.exitCode = 1; stop(); });
 server.listen(config.port, config.host, () => {
+  scheduledTasks.start();
   const address = server.address();
   console.log(`Alice backend listening on ${config.host}:${typeof address === "object" && address ? address.port : config.port}`);
   console.log(process.env.ALICE_ACCESS_TOKEN ? "Access token supplied by environment." : `Access token file: ${tokenPath}`);

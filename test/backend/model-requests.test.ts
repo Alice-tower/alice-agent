@@ -137,7 +137,7 @@ test("SQLite upgrades v8 and retains the newest 200 model sends across chats", a
   initial.persistentChat.finishRun({ ...persistent, ...completed });
   initial.close();
   const legacy = new DatabaseSync(path);
-  legacy.exec("DROP TABLE model_request_records; PRAGMA user_version=8;");
+  legacy.exec("DROP TABLE scheduled_task_runs; DROP TABLE scheduled_task_plans; DROP TABLE model_request_records; PRAGMA user_version=8;");
   legacy.close();
 
   const storage = openSqliteStorage(path);

@@ -9,6 +9,8 @@ import { ClientSessions, ClientSessionError } from "./client-sessions.ts";
 import { ProviderError, ModelConfigurationError, type ModelConfiguration } from "../provider/index.ts";
 import type { PersistentChatService } from "../persistent-chat/index.ts";
 import type { RunService } from "../runs/index.ts";
+import type { ScheduledTaskService } from "../scheduled-tasks/index.ts";
+import { scheduledTaskRoute } from "./scheduled-task-routes.ts";
 
 function authenticate(request: IncomingMessage, token: string): boolean {
   const value = request.headers.authorization;
@@ -32,6 +34,7 @@ async function body(request: IncomingMessage): Promise<unknown> {
 
 export function createBackendServer(options: {
   token: string; service: RunService; persistentChat: PersistentChatService; models: ModelConfiguration; context: ContextService; sessions?: ClientSessions;
+  scheduledTasks?: ScheduledTaskService;
 }) {
   if (options.token.length < 24) throw new Error("Backend token must contain at least 24 characters");
   const { service, persistentChat, models, context } = options;
@@ -67,6 +70,10 @@ export function createBackendServer(options: {
       }
       if (parts.length === 4 && parts[2] === "client-session" && parts[3] === "heartbeat" && method === "POST") {
         z.strictObject({}).parse(await readBody()); sessions.heartbeat(credential); return json(200, {});
+      }
+      if (parts[2] === "scheduled-tasks" && options.scheduledTasks) {
+        const result = await scheduledTaskRoute(options.scheduledTasks, parts.slice(3), method, url.searchParams, readBody);
+        if (result) return json(result.status, result.body);
       }
       if (parts.length === 3 && parts[2] === "developer-settings") {
         if (method === "GET") return json(200, sessions.developerSettings());

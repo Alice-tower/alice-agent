@@ -48,9 +48,10 @@ test("fresh databases store assistant content once and keep only current tables"
   } finally { storage.close(); }
   const db = new DatabaseSync(path, { readOnly: true });
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 9);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 11);
     assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => row.name),
-      ["context_items", "model_request_records", "persistent_chat_events", "persistent_chat_state", "session_chat_events", "session_chat_state"]);
+      ["context_items", "model_request_records", "persistent_chat_events", "persistent_chat_state",
+        "scheduled_task_plans", "scheduled_task_runs", "session_chat_events", "session_chat_state"]);
     const eventColumns = [
       "id", "run_id", "ref_event_id", "request_id", "direction", "kind", "turn", "created_at", "updated_at",
       "started_at", "finished_at", "tool_name", "text", "payload_json", "extra_json",
@@ -96,7 +97,7 @@ for (const version of [5, 6, 7]) {
     const retired = { id: "rule.retired-clock", kind: "system-prompt", configType: "boolean", displayName: "Retired rule", sortOrder: 4 } as const;
     const legacy = new DatabaseSync(path);
     try {
-      legacy.exec("DROP TABLE model_request_records; DROP TABLE context_items");
+      legacy.exec("DROP TABLE scheduled_task_runs; DROP TABLE scheduled_task_plans; DROP TABLE model_request_records; DROP TABLE context_items");
       if (version >= 6) {
         const allowedKinds = version === 6 ? "'rule', 'tool'" : "'run-rule', 'inference-rule', 'tool'";
         legacy.exec(`
@@ -136,7 +137,7 @@ for (const version of [5, 6, 7]) {
 
     const db = new DatabaseSync(path, { readOnly: true });
     try {
-      assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 9);
+      assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 11);
       assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE name='legacy_context_items'").get(), undefined);
     } finally { db.close(); }
   });
@@ -165,7 +166,7 @@ test("both chat stores retain raw user messages and replay only permanent prefix
     temporary: [{ ruleId: "rule.temporary", position: 1, data: { temporaryMarker: true } }],
     permanent: [timePart],
   };
-  const replay = `【系统注入】\n{"timestamp":"2026-11-28T00:00:00.000Z"}\n\n【主人的话】\n${text}`;
+  const replay = `【系统注入】\n{"timestamp":"2026-11-28T00:00:00.000Z"}\n\n【输入内容】\n${text}`;
   try {
     const conversationId = storage.chat.createConversation().id;
     const runFields = { providerId: "mock", model: "mock", status: "running" as const, turns: 0, createdAt: 1, updatedAt: 1, content: [] };
@@ -208,6 +209,74 @@ test("both chat stores retain raw user messages and replay only permanent prefix
       assert.deepEqual(JSON.parse(payload), prefix);
       assert.equal(rows[1]?.payload_json, null);
     }
+  } finally { db.close(); }
+});
+
+test("v10 scheduled inputs keep their original source and prefix history after upgrade", async t => {
+  const path = await databasePath(t);
+  const source = {
+    planId: randomUUID(), runId: randomUUID(), planName: "复盘", scheduledAt: 8_640_000_000_000_000, retryOfRunId: null,
+  };
+  const retrySource = {
+    ...source, runId: randomUUID(), scheduledAt: Date.parse("2026-11-28T00:00:00.000Z"), retryOfRunId: source.runId,
+  };
+  const runFields = { providerId: "mock", model: "mock", status: "running" as const, turns: 0, createdAt: 1, updatedAt: 1, content: [] };
+  const completed = { status: "completed" as const, finishedAt: 2, updatedAt: 2 };
+  const temporary = { ruleId: "rule.temporary", position: 1, data: { temporaryMarker: true } };
+  const permanent = { ruleId: "rule.message-time", position: 0, data: { timestamp: "2026-11-28T00:01:00.000Z" } };
+  const initial = openSqliteStorage(path);
+  let sessionId: string;
+  try {
+    sessionId = initial.chat.createConversation().id;
+    const session = initial.chat.startRun({
+      ...runFields, conversationId: sessionId, requestId: source.runId, scheduledTask: source,
+    }, { requestId: source.runId, text: "普通输入" });
+    const persistent = initial.persistentChat.startRun({
+      ...runFields, requestId: retrySource.runId, scheduledTask: retrySource,
+    }, "常驻输入", { temporary: [temporary], permanent: [permanent] });
+    initial.chat.finishRun({ ...session, ...completed });
+    initial.persistentChat.finishRun({ ...persistent, ...completed });
+  } finally { initial.close(); }
+
+  const tables = ["session_chat_events", "persistent_chat_events"] as const;
+  const legacy = new DatabaseSync(path);
+  const previousMetadata = tables.map(table => legacy.prepare(`SELECT extra_json FROM ${table}`).get()?.extra_json);
+  try {
+    assert.equal(legacy.prepare("SELECT payload_json FROM session_chat_events").get()?.payload_json, null);
+    legacy.exec("PRAGMA user_version=10");
+  } finally { legacy.close(); }
+
+  const ordinaryData = { scheduledTask: { planName: "复盘", scheduledAt: "+275760-09-13T00:00:00.000Z", retry: false } };
+  const retryData = { scheduledTask: { planName: "复盘", scheduledAt: "2026-11-28T00:00:00.000Z", retry: true } };
+  const expectedOrdinaryHistory = [{ role: "user", content: `【系统注入】\n${JSON.stringify(ordinaryData)}\n\n【输入内容】\n普通输入` }];
+  const expectedPersistentHistory = [{
+    role: "user", content: `【系统注入】\n${JSON.stringify({ ...retryData, ...permanent.data })}\n\n【输入内容】\n常驻输入`,
+  }];
+  // Opening twice also checks that a completed migration never prepends another source part.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const upgraded = openSqliteStorage(path);
+    try {
+      assert.deepEqual(upgraded.chat.history(sessionId), expectedOrdinaryHistory);
+      assert.deepEqual(upgraded.persistentChat.history(), expectedPersistentHistory);
+      assert.deepEqual(upgraded.chat.findRequest(sessionId, source.runId)?.run.scheduledTask, source);
+      assert.deepEqual(upgraded.persistentChat.findRequest(retrySource.runId)?.run.scheduledTask, retrySource);
+    } finally { upgraded.close(); }
+  }
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 11);
+    assert.deepEqual(tables.map(table => db.prepare(`SELECT extra_json FROM ${table}`).get()?.extra_json), previousMetadata);
+    const payloads = tables.map(table => {
+      const payload = db.prepare(`SELECT payload_json FROM ${table}`).get()?.payload_json;
+      assert.ok(typeof payload === "string");
+      return JSON.parse(payload);
+    });
+    assert.deepEqual(payloads, [
+      { temporary: [], permanent: [{ ruleId: "rule.input-source", position: 0, data: ordinaryData }] },
+      { temporary: [{ ...temporary, position: 2 }], permanent: [
+        { ruleId: "rule.input-source", position: 0, data: retryData }, { ...permanent, position: 1 },
+      ] },
+    ]);
   } finally { db.close(); }
 });
 

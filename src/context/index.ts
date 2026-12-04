@@ -1,5 +1,5 @@
 import type { ContextAssembly } from "../api/contracts.ts";
-import type { ProviderMessage } from "../provider/index.ts";
+import type { JsonObject, ProviderMessage } from "../provider/index.ts";
 import type { RuntimeServices, RuntimeTool } from "../runtime/index.ts";
 import { runContextRules } from "./rules.ts";
 import { formatUserMessage, type UserMessagePrefix } from "./user-message.ts";
@@ -7,11 +7,13 @@ import { formatUserMessage, type UserMessagePrefix } from "./user-message.ts";
 export { formatUserMessage };
 export type { UserMessagePrefix, UserMessagePrefixPart } from "./user-message.ts";
 
-const usages = ["session-chat", "persistent-chat"] as const;
+const conversationUsages = ["session-chat", "persistent-chat"] as const;
+const usages = [...conversationUsages, "scheduled-task"] as const;
 const catalogKindOrder = { "system-prompt": 0, "conversation-history": 1, "user-prefix": 2, tool: 3 } as const;
 const inputGapThresholdMs = 30 * 60_000;
 export type ContextUsage = typeof usages[number];
 export type ContextConfigValue = boolean | number | string;
+export type InputSourceReader = () => JsonObject | undefined;
 
 export interface ContextCatalogEdit {
   displayName: string;
@@ -71,6 +73,7 @@ interface ContextRunInput {
   readPreviousInputAt(): number | undefined;
   userMessage: string;
   createdAt: number;
+  readInputSource?: InputSourceReader;
 }
 
 interface PreparedRun extends Pick<RuntimeServices, "tools" | "allowedTools" | "prepareContext"> {
@@ -124,7 +127,7 @@ export class ContextService {
     const definitions = [
       ...runContextRules.map(rule => ({
         item: {
-          ...catalogItem(rule.kind, rule, rule.description, rule.kind === "user-prefix" ? "integer" : "boolean"),
+          ...catalogItem(rule.kind, rule, rule.description, typeof rule.defaultValue === "number" ? "integer" : "boolean"),
           ...(rule.kind === "conversation-history" && { fixedPosition: "after-system" as const }),
         },
         defaultValue: rule.defaultValue,
@@ -141,19 +144,23 @@ export class ContextService {
     }));
     this.#defaultItems = new Map(definitions.filter(({ item }) => this.#catalog.has(item.id)).map(({ item, defaultValue }) => [item.id, defaultValue]));
     const saved = await this.#profileStore.load();
-    if (saved && (saved.length !== usages.length || usages.some(usage => saved.filter(profile => profile.usage === usage).length !== 1))) {
-      throw new Error("Invalid context profiles: each usage must appear once.");
+    const savedUsages = new Set(saved?.map(profile => profile.usage));
+    if (saved && (savedUsages.size !== saved.length || conversationUsages.some(usage => !savedUsages.has(usage)))) {
+      throw new Error("Invalid context profiles: each conversation usage must appear once and the scheduled usage cannot repeat.");
     }
     const profiles = saved?.map(profile => profile.version === 2
       ? { usage: profile.usage, items: profile.items }
-      : this.#migrateProfile(profile)) ?? usages.map(usage => ({ usage, items: Object.fromEntries(this.#defaultItems) }));
+      : this.#migrateProfile(profile)) ?? [];
+    for (const usage of usages) {
+      if (!savedUsages.has(usage)) profiles.push({ usage, items: Object.fromEntries(this.#defaultsFor(usage)) });
+    }
     for (const { items } of profiles) {
       for (const [id, value] of Object.entries(items)) {
         const item = this.#catalog.get(id);
         if (item && !validValue(item, value)) throw new Error(`Invalid stored context value for ${id}.`);
       }
     }
-    if (!saved || saved.some(profile => profile.version !== 2)) await this.#profileStore.save(profiles);
+    if (savedUsages.size < usages.length || saved?.some(profile => profile.version !== 2)) await this.#profileStore.save(profiles);
     this.#profiles = profiles;
   }
 
@@ -162,15 +169,21 @@ export class ContextService {
     if (new Set(selected).size !== selected.length) throw new Error("Invalid context profile: duplicate item IDs.");
     const items: ContextSelection["items"] = Object.fromEntries(selected.map(id => [id, true]));
     for (const [id, defaultValue] of this.#defaultItems) {
-      if (typeof defaultValue !== "boolean") {
+      const kind = this.#catalog.get(id)?.kind;
+      if (kind === "user-prefix" || typeof defaultValue !== "boolean") {
         items[id] = defaultValue;
-      } else if (this.#catalog.get(id)?.kind === "tool") {
+      } else if (kind === "tool") {
         items[id] = toolIds.includes(id);
       } else {
         items[id] = ruleIds.includes(id) || (version === undefined && defaultValue);
       }
     }
     return { usage, items };
+  }
+
+  #defaultsFor(usage: ContextUsage) {
+    return [...this.#defaultItems].map(([id, value]) =>
+      [id, usage === "scheduled-task" && this.#tools.has(id) ? false : value] as const);
   }
 
   catalog(): ContextCatalogItem[] {
@@ -201,18 +214,20 @@ export class ContextService {
     if (!profile) throw new Error(`Missing context profile for ${usage}.`);
     return {
       usage,
-      items: Object.fromEntries([...this.#defaultItems].map(([id, defaultValue]) => [id, profile.items[id] ?? defaultValue])),
+      items: Object.fromEntries(this.#defaultsFor(usage).map(([id, defaultValue]) => [id, profile.items[id] ?? defaultValue])),
     };
   }
 
   saveProfile(usage: ContextUsage, selection: ContextSelection): Promise<ContextProfile> {
     const items = { ...selection.items };
     const save = this.#pending.then(async () => {
+      const values = this.profile(usage).items;
       for (const [id, value] of Object.entries(items)) {
         const item = this.#catalog.get(id);
-        if (!item || !validValue(item, value)) throw new ContextConfigurationError(400, "上下文条目不存在或配置值无效。");
+        if (!item || !Object.hasOwn(values, id) || !validValue(item, value)) {
+          throw new ContextConfigurationError(400, "当前用途的上下文条目不存在或配置值无效。");
+        }
       }
-      const values = this.profile(usage).items;
       const next = this.#profiles.map(profile => profile.usage === usage
         ? { usage, items: { ...profile.items, ...values, ...items } } : profile);
       await this.#profileStore.save(next);
@@ -223,7 +238,7 @@ export class ContextService {
     return save;
   }
 
-  prepareRun({ usage, readHistory, readPreviousInputAt, userMessage, createdAt }: ContextRunInput): PreparedRun {
+  prepareRun({ usage, readHistory, readPreviousInputAt, userMessage, createdAt, readInputSource }: ContextRunInput): PreparedRun {
     const { items } = this.profile(usage);
     const catalog = this.catalog();
     const rules = catalog.map(item => this.#runRules.get(item.id)).filter(rule => rule !== undefined);
@@ -232,7 +247,7 @@ export class ContextService {
       ? readHistory() : { messages: [], runs: [] };
     const systemSections = rules.filter(rule => rule.kind === "system-prompt")
       .filter(rule => items[rule.id] === true)
-      .map(rule => ({ id: rule.id, text: rule.systemSection({ usage, tools: selectedTools }) }))
+      .map(rule => ({ id: rule.id, text: rule.systemSection(selectedTools) }))
       .filter(section => section.text);
     const systemPrompt = systemSections.map(section => section.text).join("\n\n");
     const systemMessages: ProviderMessage[] = systemPrompt ? [{ role: "system", content: systemPrompt }] : [];
@@ -245,9 +260,11 @@ export class ContextService {
     let position = 0;
     for (const rule of prefixRules) {
       const mode = items[rule.id];
-      if (mode === 1 || mode === 2 || (afterInputGap && (mode === 3 || mode === 4))) {
+      if (mode === true || mode === 1 || mode === 2 || (afterInputGap && (mode === 3 || mode === 4))) {
+        const data = rule.data({ createdAt, readInputSource });
+        if (!data || Object.keys(data).length === 0) continue;
         const lifetime = mode === 1 || mode === 3 ? "temporary" : "permanent";
-        userPrefix[lifetime].push({ ruleId: rule.id, position: position++, data: rule.data(createdAt) });
+        userPrefix[lifetime].push({ ruleId: rule.id, position: position++, data });
       }
     }
     const parts = [...userPrefix.temporary, ...userPrefix.permanent];

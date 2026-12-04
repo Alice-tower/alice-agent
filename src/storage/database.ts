@@ -1,16 +1,21 @@
 import { DatabaseSync } from "node:sqlite";
 import type { ContextCatalogStore } from "../context/index.ts";
+import type { ScheduledTaskStore } from "../scheduled-tasks/index.ts";
 import { SqliteChatEvents } from "./chat-events.ts";
 import { SqliteContextCatalogStore } from "./context-catalog.ts";
 import type { ChatStore, PersistentChatStore } from "./contracts.ts";
 import { createModelRequestTable } from "./model-requests.ts";
+import { migrateScheduledInputSource } from "./scheduled-source-migration.ts";
+import { createScheduledTaskTables, SqliteScheduledTaskStore } from "./scheduled-tasks.ts";
 import { SqliteChatStore } from "./sqlite.ts";
 
-const schemaVersion = 9;
+const schemaVersion = 11;
 const chatSchemaVersion = 5;
 const firstCatalogSchemaVersion = 6;
 const phasedCatalogSchemaVersion = 7;
 const contextCatalogSchemaVersion = 8;
+const modelRequestsSchemaVersion = 9;
+const scheduledTasksSchemaVersion = 10;
 const chatEventFields = `
   direction TEXT NOT NULL,
   kind TEXT NOT NULL,
@@ -40,7 +45,8 @@ const activeRunCheck = "CHECK ((run_status = 'idle') = (active_run_id IS NULL))"
 function supportedVersion(db: DatabaseSync) {
   const version = db.prepare("PRAGMA user_version").get()?.user_version;
   if (version !== 0 && version !== chatSchemaVersion && version !== firstCatalogSchemaVersion
-    && version !== phasedCatalogSchemaVersion && version !== contextCatalogSchemaVersion && version !== schemaVersion) {
+    && version !== phasedCatalogSchemaVersion && version !== contextCatalogSchemaVersion
+    && version !== modelRequestsSchemaVersion && version !== scheduledTasksSchemaVersion && version !== schemaVersion) {
     throw new Error("Unsupported database version; refusing to modify user data.");
   }
   return version;
@@ -124,10 +130,10 @@ function initialize(db: DatabaseSync): void {
         DROP TABLE legacy_context_items;
       `);
     }
-    if (version < schemaVersion) {
-      createModelRequestTable(db);
-      db.exec(`PRAGMA user_version=${schemaVersion}`);
-    }
+    if (version < modelRequestsSchemaVersion) createModelRequestTable(db);
+    if (version < scheduledTasksSchemaVersion) createScheduledTaskTables(db);
+    if (version === scheduledTasksSchemaVersion) migrateScheduledInputSource(db);
+    if (version < schemaVersion) db.exec(`PRAGMA user_version=${schemaVersion}`);
     db.exec("COMMIT");
   } catch (error) {
     if (db.isTransaction) db.exec("ROLLBACK");
@@ -139,6 +145,7 @@ export function openSqliteStorage(path: string): {
   chat: ChatStore;
   persistentChat: PersistentChatStore;
   contextCatalog: ContextCatalogStore;
+  scheduledTasks: ScheduledTaskStore;
   close(): void;
 } {
   const db = new DatabaseSync(path);
@@ -148,6 +155,7 @@ export function openSqliteStorage(path: string): {
       chat: new SqliteChatStore(db),
       persistentChat: new SqliteChatEvents(db),
       contextCatalog: new SqliteContextCatalogStore(db),
+      scheduledTasks: new SqliteScheduledTaskStore(db),
       close: () => db.close(),
     };
   } catch (error) {

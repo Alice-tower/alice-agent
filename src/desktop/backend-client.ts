@@ -9,6 +9,8 @@ import {
 import type { ClientSessionResult, DeveloperSettings, ExecutionSnapshot, ModelPolicyInput, ModelUsage, ModelUsageInput, ProviderInput, ProviderTestInput, SubmitMessage } from "../api/contracts.ts";
 import type { ContextCatalogEdit, ContextSelection, ContextUsage } from "../api/contracts.ts";
 import type { ModelRequestScope } from "../api/contracts.ts";
+import { ScheduledTaskPlanPageSchema, ScheduledTaskPlanSchema, ScheduledTaskRunPageSchema, ScheduledTaskRunSchema, ScheduledTaskSummarySchema, ScheduledTaskUpcomingSchema } from "../api/scheduled-tasks.ts";
+import type { ScheduledTaskPlanInput, ScheduledTaskPlanQuery, ScheduledTaskRunQuery } from "../api/scheduled-tasks.ts";
 import type { ConnectionInput, RunReference } from "./bridge.ts";
 
 function runResource(target: RunReference) {
@@ -192,6 +194,7 @@ export class BackendClient {
       if (code === API_VERSION_MISMATCH) throw new ClientError("前后端协议版本不一致，请更新到相同版本后重新连接。", "version");
       throw new ClientError("客户端连接已失效，可能已被其他客户端接管，请重新连接。", "session");
     }
+    if (path.startsWith("/scheduled-tasks/") && payload.success) throw new ClientError(payload.data.error.message);
     if (code === "model-configuration" && payload.success) throw new ClientError(payload.data.error.message);
     if (response.status === 502) {
       const messages: Record<string, string> = {
@@ -263,6 +266,36 @@ export class BackendClient {
   requestRecords(scope: ModelRequestScope) { return this.#request(requestRecordsPath(scope), ModelRequestGroupsSchema); }
   requestRecord(scope: ModelRequestScope, id: string) {
     return this.#request(`${requestRecordsPath(scope)}/${encodeURIComponent(id)}`, ModelRequestDetailSchema);
+  }
+  scheduledTaskSummary() { return this.#request("/scheduled-tasks/summary", ScheduledTaskSummarySchema); }
+  scheduledTaskUpcoming() { return this.#request("/scheduled-tasks/upcoming", ScheduledTaskUpcomingSchema); }
+  scheduledTaskRuns({ page, unreadOnly }: ScheduledTaskRunQuery) {
+    const params = new URLSearchParams({ page: String(page) });
+    if (unreadOnly !== undefined) params.set("unreadOnly", String(unreadOnly));
+    return this.#request(`/scheduled-tasks/runs?${params}`, ScheduledTaskRunPageSchema);
+  }
+  scheduledTaskRun(id: string) {
+    return this.#request(`/scheduled-tasks/runs/${encodeURIComponent(id)}`, ScheduledTaskRunSchema);
+  }
+  scheduledTaskPlans({ page, status, executorKind, scheduleKind }: ScheduledTaskPlanQuery) {
+    const params = new URLSearchParams({ page: String(page) });
+    if (status) params.set("status", status);
+    if (executorKind) params.set("executorKind", executorKind);
+    if (scheduleKind) params.set("scheduleKind", scheduleKind);
+    return this.#request(`/scheduled-tasks/plans?${params}`, ScheduledTaskPlanPageSchema);
+  }
+  saveScheduledTaskPlan(input: ScheduledTaskPlanInput, id?: string) {
+    return this.#request(id ? `/scheduled-tasks/plans/${encodeURIComponent(id)}` : "/scheduled-tasks/plans", ScheduledTaskPlanSchema, id ? "PUT" : "POST", input);
+  }
+  enableScheduledTaskPlan(id: string, enabled: boolean) {
+    return this.#request(`/scheduled-tasks/plans/${encodeURIComponent(id)}/status`, ScheduledTaskPlanSchema, "PUT", { enabled });
+  }
+  acknowledgeScheduledTaskFailures(ids: string[]) {
+    return this.#request("/scheduled-tasks/runs/ack", ScheduledTaskSummarySchema, "POST", { ids });
+  }
+  retryScheduledTaskRun(id: string, requestId: string) {
+    const path = `/scheduled-tasks/runs/${encodeURIComponent(id)}/retry`;
+    return this.#request(path, ScheduledTaskRunSchema, "POST", { requestId });
   }
   submit(id: string, input: SubmitMessage) {
     return this.#submit(`/conversations/${encodeURIComponent(id)}/messages`, RunSchema, input);

@@ -1,6 +1,6 @@
 # SQLite 数据库结构
 
-当前数据库格式为 v9，默认文件为 `data/alice.sqlite`。普通会话和常驻对话各用一张状态表和一张流水表。时间字段使用 Unix 毫秒。后端在启动时以事务升级版本 5 至 8 并保留已有会话和执行数据。版本 5 新建 `context_items`，版本 6 和 7 保留已有目录条目的 ID、显示名和排序，将历史规则映射到 `conversation-history`，其余已有规则映射到 `system-prompt`，工具保留 `tool`。迁移后的目录项配置类型初始为 `boolean`。升级到 v9 时新增 `model_request_records`。建表约束以源码为准。 [后端与存储](../backend.md) · [建表源码](../../../src/storage/database.ts)
+当前数据库格式为 v11，默认文件为 `data/alice.sqlite`。普通会话和常驻对话各用一张状态表和一张流水表。时间字段使用 Unix 毫秒。后端在启动时以事务升级版本 5 至 10 并保留已有会话和执行数据。版本 5 新建 `context_items`，版本 6 和 7 保留已有目录条目的 ID、显示名和排序，将历史规则映射到 `conversation-history`，其余已有规则映射到 `system-prompt`，工具保留 `tool`。迁移后的目录项配置类型初始为 `boolean`。升级到 v9 时新增 `model_request_records`，升级到 v10 时新增定时计划与执行记录，升级到 v11 时将既有定时输入的来源补入永久前置快照。建表约束以源码为准。 [后端与存储](../backend.md) · [建表源码](../../../src/storage/database.ts)
 
 ## `session_chat_state`
 
@@ -54,7 +54,7 @@
 
 | `direction` | `kind` | 正文与附加信息 |
 | --- | --- | --- |
-| `input` | `user_message` | `text` 保存用户原文。有前置项时，`payload_json` 保存前置快照。任务触发行的 `extra_json` 保存 `providerId`、`model`、策略快照 `policy`、轮数 `turns`，以及适用的活动 `activity`、错误 `error`（含 `code` 和 `message`）、助手消息和首个输出的时间。`pendingContent` 暂存未发布的片段，供异常结束时恢复。任务结束后写入 `outcome`。 |
+| `input` | `user_message` | `text` 保存输入原文。有前置项时，`payload_json` 保存前置快照。任务触发行的 `extra_json` 保存 `providerId`、`model`、策略快照 `policy`、轮数 `turns`，以及适用的活动 `activity`、错误 `error`（含 `code` 和 `message`）、助手消息和首个输出的时间。定时触发的输入保存 `scheduledTask` 来源。`pendingContent` 暂存未发布的片段，供异常结束时恢复。任务结束后写入 `outcome`。 |
 | `output` | `assistant_text` | `text` 保存助手正文。`extra_json` 保存轮内位置 `index`，以及适用的来源、签名、未完成或空消息标记。 |
 | `output` | `assistant_reasoning` | `text` 保存助手思考内容。`extra_json` 保存轮内位置 `index`，以及适用的来源、签名或未完成标记。 |
 | `output` | `tool_call` | `tool_name` 是工具名，`payload_json` 保存模型提出的参数。`extra_json.providerCallId` 保存供应商返回的调用标识。`extra_json.registeredAt` 是执行登记时间，提交登记后运行时才可调用工具。附加信息还可记录来源、续聊签名、跳过事实和结果状态。 |
@@ -90,6 +90,33 @@
 | `config_type` | `TEXT`，必填，取 `boolean`、`integer` 或 `string` | 目录条目的配置值类型。 |
 | `display_name` | `TEXT`，必填 | 设置和对话侧栏使用的显示名称。 |
 | `sort_order` | `INTEGER`，必填 | 可排序条目按该值升序排列，相同值按 ID 排序。会话历史保留已有数值，显示及组装位置由规则定义固定。 |
+
+## `scheduled_task_plans`
+
+每条规则一行。`id` 使用 UUID，`name` 作为显示名称。`status` 为 `enabled`、`paused` 或 `exhausted`，启用时 `next_run_at` 保存下一次触发时刻。
+
+| 字段 | 类型与含义 |
+| --- | --- |
+| `schedule_kind`、`timezone` | `TEXT`。触发类型为一次性 `once` 或周期 `cron`，时区用于解析周期规则和显示时间。 |
+| `once_at`、`cron_expr` | 分别为 `INTEGER` 与 `TEXT`，按触发类型二选一。 |
+| `executor_kind`、`script_path` | `TEXT`。`script` 规则必填后端脚本路径。 |
+| `input_text`、`target_kind`、`target_session_id` | `TEXT`。`llm` 规则保存输入和目标类型。指向已有普通会话时引用 `session_chat_state.session_id`。 |
+| `created_at`、`updated_at` | `INTEGER`。创建和最后更新时间。 |
+
+## `scheduled_task_runs`
+
+每次触发或手动补发一行。`id` 为执行 UUID，`plan_id` 引用计划。`plan_name` 和 `action_snapshot_json` 记录当时的执行配置。
+
+| 字段 | 类型与含义 |
+| --- | --- |
+| `status` | `TEXT`。`pending`、`running`、`completed`、`failed`、`skipped`、`interrupted` 或 `cancelled`。 |
+| `scheduled_at`、`created_at`、`started_at`、`finished_at` | `INTEGER`。原定时间、登记时间、实际开始时间和终态时间。未开始时 `started_at` 可空。 |
+| `retry_of_run_id` | `TEXT`，可空。手动补发时引用来源执行 UUID。常规触发按 `(plan_id, scheduled_at)` 使用部分唯一索引去重。 |
+| `chat_scope`、`chat_run_id` | 分别为 `TEXT` 与 `INTEGER`。目标会话和任务触发行。LLM 提交复用执行 UUID 作为会话 `request_id`。 |
+| `exit_code`、`stdout`、`stderr`、`output_truncated` | 脚本退出码、限长输出与截断标记。 |
+| `reason_code`、`reason_message`、`failure_seen_at` | 异常原因和异常被用户确认已读的时间。 |
+
+启用计划按 `next_run_at` 建部分索引，历史记录另有排序、活动执行和未读异常索引。触发登记和计划推进原子提交。 [定时任务存储](../../../src/storage/scheduled-tasks.ts)
 
 ## `sqlite_sequence`
 

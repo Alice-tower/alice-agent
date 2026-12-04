@@ -6,13 +6,19 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { API_VERSION, CLIENT_SESSION_HEADER, ClientSessionResultSchema } from "../../src/api/contracts.ts";
+import {
+  ScheduledTaskPlanPageSchema, ScheduledTaskPlanSchema, ScheduledTaskRunPageSchema, ScheduledTaskSummarySchema,
+  ScheduledTaskUpcomingSchema, type ScheduledTaskPlanInput,
+} from "../../src/api/scheduled-tasks.ts";
 import { ClientSessions } from "../../src/backend/client-sessions.ts";
+import { scheduledChatAdapter } from "../../src/backend/scheduled-chat.ts";
 import { createBackendServer } from "../../src/backend/server.ts";
 import { RunService } from "../../src/runs/index.ts";
 import { PersistentChatService } from "../../src/persistent-chat/index.ts";
 import { openSqliteStorage } from "../../src/storage/index.ts";
 import { ProviderRegistry, type AssistantMessage, type LlmProvider, type ProviderMessage } from "../../src/provider/index.ts";
 import type { AgentRuntime, RuntimeRequest, RuntimeServices } from "../../src/runtime/index.ts";
+import { ScheduledTaskService } from "../../src/scheduled-tasks/index.ts";
 import { ConversationSchema, ExecutionSnapshotSchema, PersistentChatDetailSchema, RunSchema, type ExecutionSnapshot, type RunSnapshot } from "../../src/api/contracts.ts";
 
 import { mockContext } from "./context-fixture.ts";
@@ -94,13 +100,14 @@ async function fixture(t: TestContext, runtime: AgentRuntime, storage = openSqli
   const context = await mockContext(storage.contextCatalog);
   const service = new RunService({ store: storage.chat, models, runtime, context });
   const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, context });
-  const server = createBackendServer({ token, service, persistentChat, models, context, sessions });
+  const scheduledTasks = new ScheduledTaskService({ store: storage.scheduledTasks, chats: scheduledChatAdapter(service, persistentChat) });
+  const server = createBackendServer({ token, service, persistentChat, models, context, sessions, scheduledTasks });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing address");
   const base = `http://127.0.0.1:${address.port}/api/v${API_VERSION}`;
   t.after(async () => {
-    await Promise.all([service.stop(), persistentChat.stop()]);
+    await Promise.all([service.stop(), persistentChat.stop(), scheduledTasks.stop()]);
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
     storage.close();
@@ -145,6 +152,98 @@ test("API requires bearer authentication, reports version and validates requests
   assert.equal((await api.request(`/providers/${randomUUID()}/models`)).status, 404);
   const conversation = await api.create();
   assert.equal((await api.request(`/conversations/${conversation.id}/messages`, { ...input(), text: "" })).status, 400);
+  assert.equal(controlled.requests.length, 0);
+});
+
+test("scheduled task routes enforce the client lease, validate plan updates and filter persisted state", async t => {
+  const controlled = controlledRuntime();
+  const api = await fixture(t, controlled.runtime);
+  const endpoint = "/scheduled-tasks";
+  const request = (path: string, method = "GET", body?: unknown, credential: string | null = api.credential) =>
+    fetch(api.base + endpoint + path, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`, ...(credential && { [CLIENT_SESSION_HEADER]: credential }),
+        ...(body !== undefined && { "Content-Type": "application/json" }),
+      },
+      ...(body !== undefined && { body: JSON.stringify(body) }),
+    });
+  const conversation = await api.create();
+  const planInput = {
+    name: "早间汇总",
+    schedule: { kind: "once", at: Date.now() + 86_400_000, timezone: "Asia/Shanghai" },
+    action: { kind: "llm", text: "整理早报", target: { kind: "existing-session", sessionId: conversation.id } },
+  } satisfies ScheduledTaskPlanInput;
+  const plans = async (query = "", credential = api.credential) => {
+    const response = await request(`/plans${query}`, "GET", undefined, credential);
+    assert.equal(response.status, 200);
+    return ScheduledTaskPlanPageSchema.parse(await response.json());
+  };
+
+  assert.equal((await api.request(`${endpoint}/plans`, planInput, "wrong-token")).status, 401);
+  const missingSession = await request("/plans", "POST", planInput, null);
+  assert.equal(missingSession.status, 410);
+  assert.equal((await missingSession.json()).error.code, "client-session-invalid");
+  assert.equal((await plans()).total, 0);
+
+  const createdResponse = await request("/plans", "POST", planInput);
+  assert.equal(createdResponse.status, 201);
+  const created = ScheduledTaskPlanSchema.parse(await createdResponse.json());
+  assert.equal(created.status, "enabled");
+  assert.equal(created.nextRunAt, planInput.schedule.at);
+  assert.deepEqual(created.action, planInput.action);
+
+  const edit = {
+    ...planInput, name: "每日上午汇总",
+    schedule: { kind: "cron", expression: "0 9 * * *", timezone: "Asia/Shanghai" },
+  } satisfies ScheduledTaskPlanInput;
+  const editedResponse = await request(`/plans/${created.id}`, "PUT", edit);
+  assert.equal(editedResponse.status, 200);
+  const edited = ScheduledTaskPlanSchema.parse(await editedResponse.json());
+  assert.equal(edited.id, created.id);
+  assert.equal(edited.createdAt, created.createdAt);
+  assert.equal(edited.name, edit.name);
+  assert.deepEqual(edited.schedule, edit.schedule);
+  assert.ok(edited.nextRunAt !== null && edited.nextRunAt > edited.updatedAt);
+  assert.equal(new Date(edited.nextRunAt).getUTCHours(), 1);
+
+  for (const [method, path, body, code] of [
+    ["POST", "/plans", { ...planInput, unexpected: true }, "invalid-request"],
+    ["POST", "/plans", { ...planInput, schedule: { ...planInput.schedule, timezone: "Invalid/Timezone" } }, "schedule-timezone"],
+    ["POST", "/plans", { ...planInput, action: { ...planInput.action, target: { kind: "existing-session", sessionId: randomUUID() } } }, "scheduled-session-not-found"],
+    ["PUT", `/plans/${created.id}`, { ...edit, schedule: { ...edit.schedule, expression: "invalid cron" } }, "schedule-expression"],
+    ["PUT", `/plans/${created.id}/status`, { enabled: "false" }, "invalid-request"],
+    ["POST", "/runs/ack", { ids: ["invalid-id"] }, "invalid-request"],
+    ["GET", "/plans?page=0", undefined, "invalid-request"],
+  ] as const) {
+    const response = await request(path, method, body);
+    assert.equal(response.status, 400, `${method} ${path}`);
+    assert.equal((await response.json()).error.code, code);
+  }
+  assert.deepEqual((await plans()).items, [edited]);
+
+  const script = { ...planInput, name: "纯脚本", action: { kind: "script", path: resolve("tmp", "unused-script.sh") } } satisfies ScheduledTaskPlanInput;
+  const scriptResponse = await request("/plans", "POST", script);
+  assert.equal(scriptResponse.status, 201);
+  const scriptPlan = ScheduledTaskPlanSchema.parse(await scriptResponse.json());
+  const pausedResponse = await request(`/plans/${created.id}/status`, "PUT", { enabled: false });
+  assert.equal(pausedResponse.status, 200);
+  const paused = ScheduledTaskPlanSchema.parse(await pausedResponse.json());
+  assert.equal(paused.status, "paused");
+  assert.equal(paused.nextRunAt, null);
+  assert.deepEqual((await plans("?status=paused&executorKind=llm&scheduleKind=cron")).items, [paused]);
+  assert.deepEqual((await plans("?status=enabled&executorKind=script&scheduleKind=once")).items, [scriptPlan]);
+  assert.equal((await plans("?status=enabled&executorKind=llm")).total, 0);
+  const upcoming = ScheduledTaskUpcomingSchema.parse(await (await request("/upcoming")).json());
+  assert.deepEqual(upcoming.plans, [scriptPlan]);
+  assert.equal(ScheduledTaskRunPageSchema.parse(await (await request("/runs?unreadOnly=true")).json()).total, 0);
+  assert.deepEqual(ScheduledTaskSummarySchema.parse(await (await request("/summary")).json()), { hasUnreadFailures: false });
+
+  api.sessions.release(api.credential);
+  assert.equal((await request(`/plans/${created.id}/status`, "PUT", { enabled: true })).status, 410);
+  const replacement = api.sessions.acquire({ attemptId: randomUUID() });
+  assert.equal(replacement.status, "connected");
+  assert.deepEqual((await plans("?status=paused", replacement.credential)).items, [paused]);
   assert.equal(controlled.requests.length, 0);
 });
 

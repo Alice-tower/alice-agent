@@ -3,6 +3,7 @@ import { RunIdSchema } from "../api/contracts.ts";
 import type { DeveloperSettings, ModelSettings, ModelPolicyInput, ModelPolicy, ModelUsage, ModelUsageInput, Conversation, ConversationDetail, ExecutionSnapshot, PersistentChatDetail, ProviderDetails, ProviderInput, ProviderTestInput, RunSnapshot, ServerInfo, SubmitMessage } from "../api/contracts.ts";
 import type { ContextCatalogEdit, ContextCatalogItem, ContextProfile, ContextSelection, ContextUsage } from "../api/contracts.ts";
 import type { ModelRequestDetail, ModelRequestGroup, ModelRequestScope } from "../api/contracts.ts";
+import type { ScheduledTaskPlan, ScheduledTaskPlanInput, ScheduledTaskPlanPage, ScheduledTaskPlanQuery, ScheduledTaskRun, ScheduledTaskRunPage, ScheduledTaskRunQuery, ScheduledTaskSummary, ScheduledTaskUpcoming } from "../api/scheduled-tasks.ts";
 
 export interface ConnectionInput { baseUrl: string; token: string }
 export interface ConnectionState { state: "connected" | "disconnected" | "reconnecting"; message?: string }
@@ -43,6 +44,15 @@ export interface DesktopBridge {
   conversation(id: string): Promise<BridgeResult<ConversationDetail>>;
   requestRecords(scope: ModelRequestScope): Promise<BridgeResult<ModelRequestGroup[]>>;
   requestRecord(scope: ModelRequestScope, id: string): Promise<BridgeResult<ModelRequestDetail>>;
+  scheduledTaskSummary(): Promise<BridgeResult<ScheduledTaskSummary>>;
+  scheduledTaskUpcoming(): Promise<BridgeResult<ScheduledTaskUpcoming>>;
+  scheduledTaskRuns(query: ScheduledTaskRunQuery): Promise<BridgeResult<ScheduledTaskRunPage>>;
+  scheduledTaskRun(id: string): Promise<BridgeResult<ScheduledTaskRun>>;
+  scheduledTaskPlans(query: ScheduledTaskPlanQuery): Promise<BridgeResult<ScheduledTaskPlanPage>>;
+  saveScheduledTaskPlan(input: ScheduledTaskPlanInput, id?: string): Promise<BridgeResult<ScheduledTaskPlan>>;
+  enableScheduledTaskPlan(id: string, enabled: boolean): Promise<BridgeResult<ScheduledTaskPlan>>;
+  acknowledgeScheduledTaskFailures(ids: string[]): Promise<BridgeResult<ScheduledTaskSummary>>;
+  retryScheduledTaskRun(id: string, requestId: string): Promise<BridgeResult<ScheduledTaskRun>>;
   submit(id: string, message: SubmitMessage): Promise<BridgeResult<RunSnapshot>>;
   persistentChat(): Promise<BridgeResult<PersistentChatDetail>>;
   submitPersistentChat(message: SubmitMessage): Promise<BridgeResult<ExecutionSnapshot>>;

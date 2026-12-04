@@ -13,7 +13,7 @@ import { writeTransaction } from "./transaction.ts";
 const RecordSchema = ExecutionSnapshotSchema.extend({ pendingContent: PendingRunContentSchema.optional() });
 const RunMetadataSchema = ExecutionSnapshotSchema.pick({
   providerId: true, model: true, policy: true, turns: true, activity: true,
-  error: true, messageCreatedAt: true, firstOutputAt: true,
+  error: true, messageCreatedAt: true, firstOutputAt: true, scheduledTask: true,
 }).extend({
   outcome: RunStatusSchema.exclude(["running", "cancelling"]).optional(),
   pendingContent: PendingRunContentSchema.optional(),
@@ -73,8 +73,8 @@ function decode(row: Pick<EventRow, "extra_json">): unknown {
 }
 
 function metadata(run: Omit<ExecutionRecord, "id">) {
-  const { providerId, model, policy, turns, activity, error, messageCreatedAt, firstOutputAt, pendingContent } = run;
-  return { providerId, model, policy, turns, activity, error, messageCreatedAt, firstOutputAt, pendingContent };
+  const { providerId, model, policy, turns, activity, error, messageCreatedAt, firstOutputAt, pendingContent, scheduledTask } = run;
+  return { providerId, model, policy, turns, activity, error, messageCreatedAt, firstOutputAt, pendingContent, scheduledTask };
 }
 
 function groupRuns(rows: EventRow[]) {

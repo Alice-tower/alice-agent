@@ -16,6 +16,7 @@ const prefixModes = [
 const profileUsages: Record<ContextUsage, { label: string; scope: string }> = {
   "session-chat": { label: "普通对话", scope: "适用于所有普通对话" },
   "persistent-chat": { label: "常驻对话", scope: "适用于常驻对话" },
+  "scheduled-task": { label: "定时任务", scope: "适用于定时触发的 LLM 对话" },
 };
 
 function element<T extends HTMLElement>(id: string): T {

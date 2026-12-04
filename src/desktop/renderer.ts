@@ -4,6 +4,7 @@ import type { ChatMessage, DeveloperSettings, Conversation, ExecutionSnapshot, S
 import { ModelSettings } from "./model-settings.ts";
 import { ContextSettings } from "./context-settings.ts";
 import { RequestRecords } from "./request-records.ts";
+import { ScheduledTasks } from "./scheduled-tasks.ts";
 import { WorkspaceSidebar } from "./workspace-sidebar.ts";
 import { renderMarkdown } from "./markdown.ts";
 
@@ -85,9 +86,13 @@ const modelSettings = new ModelSettings(window.alice, async () => {
 }, updateControls);
 const contextSettings = new ContextSettings(window.alice, updateControls);
 const requestRecords = new RequestRecords(window.alice);
+const scheduledTasks = new ScheduledTasks(window.alice, scope => {
+  void loadChat(scope === "persistent-chat" ? persistentChat : scope).then(refreshConversations).catch(showError);
+});
 const workspaceSidebar = new WorkspaceSidebar(pane => {
   contextSettings.setPanelState(pane === "context" ? "visible" : pane === undefined ? "closed" : "hidden");
   requestRecords.setVisible(pane === "request-records");
+  scheduledTasks.setVisible(pane === "scheduled-tasks");
 });
 
 // Requests can arrive in a different order. Terminal snapshots are final.
@@ -172,9 +177,9 @@ function renderConversations() {
   }
 }
 
-function message(role: "user" | "assistant", text: string) {
+function message(role: "user" | "assistant", text: string, author?: string) {
   const article = document.createElement("article"); article.className = `message ${role}`; article.dataset.role = role;
-  const label = document.createElement("div"); label.className = "message-label"; label.textContent = role === "user" ? "你" : "Alice";
+  const label = document.createElement("div"); label.className = "message-label"; label.textContent = author ?? (role === "user" ? "你" : "Alice");
   const body = document.createElement("div"); body.className = "message-body"; body.textContent = text;
   article.append(label, body);
   return article;
@@ -362,7 +367,11 @@ function renderMessages() {
   for (const item of detail?.messages ?? []) {
     const run = runs.get(item.runId);
     if (item.role === "assistant" && run) { children.push(assistantMessage(run)); renderedRuns.add(run.id); }
-    else if (item.role === "user") children.push(reuseChild(ui.messages, `user:${item.id}`, item.text, () => message("user", item.text)));
+    else if (item.role === "user") {
+      const scheduled = run?.scheduledTask;
+      const author = scheduled ? `定时任务 · ${scheduled.planName}` : undefined;
+      children.push(reuseChild(ui.messages, `user:${item.id}`, JSON.stringify([item.text, author]), () => message("user", item.text, author)));
+    }
   }
   if (currentRun && !renderedRuns.has(currentRun.id)) {
     children.push(assistantMessage(currentRun));
@@ -564,6 +573,7 @@ async function enterWorkspace(nextInfo: ServerInfo) {
   workspaceSidebar.reset();
   contextSettings.reset();
   requestRecords.setScope(undefined);
+  scheduledTasks.connect();
   developerBusy = false; developerSettings = undefined; resetDeveloperDraft();
   // A backend switch must not carry the previous backend's transient business state.
   const initialSelection = ++selectionGeneration;
@@ -619,6 +629,7 @@ function clearWorkspace() {
   workspaceSidebar.reset();
   contextSettings.reset();
   requestRecords.setScope(undefined);
+  scheduledTasks.reset();
   developerBusy = false; developerSettings = undefined; resetDeveloperDraft();
   ui.occupied.close(); ui.settingsDialog.close(); ui.dialog.close();
   ui.workspace.hidden = true; ui.setup.hidden = false;

@@ -6,6 +6,7 @@ import { BackendClient, ClientError, validateConnection } from "./backend-client
 import { RunReferenceSchema, type BridgeResult, type ConnectionInput, type ConnectionState, type ConnectResult, type RunReference, type RunUpdate } from "./bridge.ts";
 import { DeveloperSettingsSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
 import { ContextCatalogEditSchema, ContextItemIdSchema, ContextSelectionSchema, ContextUsageSchema, ModelRequestScopeSchema, RunIdSchema } from "../api/contracts.ts";
+import { ScheduledTaskAcknowledgeSchema, ScheduledTaskPlanInputSchema, ScheduledTaskPlanQuerySchema, ScheduledTaskPlanStatusInputSchema, ScheduledTaskRetryInputSchema, ScheduledTaskRunQuerySchema } from "../api/scheduled-tasks.ts";
 import { ConnectionSettings, type PreparedConnectionSettings } from "./settings.ts";
 import { externalUrl } from "./external-url.ts";
 
@@ -195,6 +196,15 @@ handle("createConversation", () => requireClient().createConversation());
 handle("conversation", input => requireClient().conversation(idSchema.parse(input)));
 handle("requestRecords", scope => requireClient().requestRecords(ModelRequestScopeSchema.parse(scope)));
 handle("requestRecord", (scope, id) => requireClient().requestRecord(ModelRequestScopeSchema.parse(scope), RunIdSchema.parse(id)));
+handle("scheduledTaskSummary", () => requireClient().scheduledTaskSummary());
+handle("scheduledTaskUpcoming", () => requireClient().scheduledTaskUpcoming());
+handle("scheduledTaskRuns", input => requireClient().scheduledTaskRuns(ScheduledTaskRunQuerySchema.parse(input)));
+handle("scheduledTaskRun", id => requireClient().scheduledTaskRun(idSchema.parse(id)));
+handle("scheduledTaskPlans", input => requireClient().scheduledTaskPlans(ScheduledTaskPlanQuerySchema.parse(input)));
+handle("saveScheduledTaskPlan", (input, id) => requireClient().saveScheduledTaskPlan(ScheduledTaskPlanInputSchema.parse(input), idSchema.optional().parse(id)));
+handle("enableScheduledTaskPlan", (id, enabled) => requireClient().enableScheduledTaskPlan(idSchema.parse(id), ScheduledTaskPlanStatusInputSchema.parse({ enabled }).enabled));
+handle("acknowledgeScheduledTaskFailures", ids => requireClient().acknowledgeScheduledTaskFailures(ScheduledTaskAcknowledgeSchema.parse({ ids }).ids));
+handle("retryScheduledTaskRun", (id, requestId) => requireClient().retryScheduledTaskRun(idSchema.parse(id), ScheduledTaskRetryInputSchema.parse({ requestId }).requestId));
 handle("submit", (id, input) => requireClient().submit(idSchema.parse(id), SubmitMessageSchema.parse(input)));
 handle("persistentChat", () => requireClient().persistentChat());
 handle("submitPersistentChat", input => requireClient().submitPersistentChat(SubmitMessageSchema.parse(input)));

@@ -1,6 +1,7 @@
 import { ApplicationError } from "../api/application-error.ts";
 import { ExecutionSnapshotSchema, PersistentChatDetailSchema, type ExecutionSnapshot, type PersistentChatDetail, type SubmitMessage } from "../api/contracts.ts";
-import type { ContextService } from "../context/index.ts";
+import type { ScheduledTaskSource } from "../api/scheduled-tasks.ts";
+import type { ContextService, InputSourceReader } from "../context/index.ts";
 import type { ModelResolver } from "../provider/index.ts";
 import { RunExecution, type ExecutionOptions } from "../run-execution/index.ts";
 import type { PersistentChatStore } from "../storage/index.ts";
@@ -23,10 +24,20 @@ export class PersistentChatService {
     return PersistentChatDetailSchema.parse({ entries: this.#store.entries() });
   }
 
-  submit(input: SubmitMessage): ExecutionSnapshot {
+  findRequest(requestId: string): ExecutionSnapshot | undefined {
+    const existing = this.#store.findRequest(requestId);
+    return existing && ExecutionSnapshotSchema.parse(existing.run);
+  }
+
+  submit(input: SubmitMessage, source?: {
+    scheduledTask?: ScheduledTaskSource; readInputSource?: InputSourceReader;
+  }): ExecutionSnapshot {
+    const scheduledTask = source?.scheduledTask;
     const existing = this.#store.findRequest(input.requestId);
     if (existing) {
-      if (existing.text !== input.text) throw new ApplicationError(409, "request-conflict", "请求标识已用于其他内容。");
+      if (existing.text !== input.text || existing.run.scheduledTask?.runId !== scheduledTask?.runId) {
+        throw new ApplicationError(409, "request-conflict", "请求标识已用于其他内容。");
+      }
       return ExecutionSnapshotSchema.parse(existing.run);
     }
     if (this.#store.runStatus() !== "idle") throw new ApplicationError(409, "conversation-busy", "常驻对话仍在执行，请等待或停止后再发送。");
@@ -34,13 +45,15 @@ export class PersistentChatService {
     const { provider, policy } = resolved;
     const now = Date.now();
     const context = this.#context.prepareRun({
-      usage: "persistent-chat", userMessage: input.text, createdAt: now,
+      usage: scheduledTask ? "scheduled-task" : "persistent-chat", userMessage: input.text, createdAt: now,
+      readInputSource: source?.readInputSource,
       readHistory: () => this.#store.contextHistory(),
       readPreviousInputAt: () => this.#store.latestInputAt(),
     });
     const run = this.#store.startRun({
       requestId: input.requestId, providerId: provider.id, model: policy.model, policy,
       status: "running", turns: 0, content: [], createdAt: now, updatedAt: now,
+      ...(scheduledTask && { scheduledTask }),
     }, input.text, context.userPrefix);
     return this.#execution.start(run, context, resolved);
   }

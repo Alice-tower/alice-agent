@@ -210,6 +210,7 @@
       </button>
       <button id="open-scheduled-tasks" class="workspace-tool" type="button" aria-label="定时任务" aria-expanded="false" aria-controls="scheduled-tasks-pane">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>
+        <span id="scheduled-task-sidebar-dot" class="scheduled-task-dot" aria-hidden="true" hidden></span>
       </button>
     </div>
   </nav>
@@ -224,7 +225,7 @@
         </div>
         <div class="context-included">
           <h3>自动包含</h3>
-          <p>本次用户消息。调用工具后，续轮会带上本次任务的工具请求和结果。</p>
+          <p>本次输入。调用工具后，续轮会带上本次任务的工具请求和结果。</p>
         </div>
         <form id="context-profile-form">
           <div id="context-choices"></div>
@@ -246,9 +247,99 @@
     </section>
     <section id="scheduled-tasks-pane" class="workspace-pane" aria-labelledby="scheduled-tasks-pane-title" hidden>
       <header class="workspace-pane-header"><h2 id="scheduled-tasks-pane-title">定时任务</h2></header>
-      <div class="workspace-pane-content"><p class="scheduled-tasks-empty">定时任务尚未开放</p></div>
+      <div class="scheduled-task-tabs" role="tablist" aria-label="定时任务视图">
+        <button id="scheduled-upcoming-tab" type="button" role="tab" aria-selected="true" aria-controls="scheduled-upcoming-panel">即将执行</button>
+        <button id="scheduled-runs-tab" type="button" role="tab" aria-selected="false" aria-controls="scheduled-runs-panel" tabindex="-1">执行记录<span id="scheduled-task-runs-dot" class="scheduled-task-dot" aria-hidden="true" hidden></span></button>
+        <button id="scheduled-plans-tab" type="button" role="tab" aria-selected="false" aria-controls="scheduled-plans-panel" tabindex="-1">定时规则</button>
+      </div>
+      <div class="workspace-pane-content scheduled-task-content">
+        <p id="scheduled-task-feedback" class="provider-feedback" role="status" hidden></p>
+        <div id="scheduled-upcoming-panel" role="tabpanel" aria-labelledby="scheduled-upcoming-tab" tabindex="0">
+          <div id="scheduled-upcoming-list" class="scheduled-task-list"></div>
+        </div>
+        <div id="scheduled-runs-panel" role="tabpanel" aria-labelledby="scheduled-runs-tab" hidden>
+          <div id="scheduled-runs-list" class="scheduled-task-list"></div>
+          <nav class="scheduled-task-pages" aria-label="执行记录分页" hidden>
+            <button id="scheduled-runs-previous" class="settings-secondary" type="button">上一页</button>
+            <span id="scheduled-runs-page" aria-live="polite"></span>
+            <button id="scheduled-runs-next" class="settings-secondary" type="button">下一页</button>
+          </nav>
+        </div>
+        <div id="scheduled-plans-panel" role="tabpanel" aria-labelledby="scheduled-plans-tab" hidden>
+          <div class="scheduled-task-plan-tools">
+            <button id="new-scheduled-plan" class="settings-primary" type="button">新建规则</button>
+            <div class="scheduled-task-filters">
+              <select id="scheduled-status-filter" aria-label="按规则状态筛选">
+                <option value="">全部状态</option><option value="enabled">已启用</option><option value="paused">已暂停</option><option value="exhausted">已耗尽</option>
+              </select>
+              <select id="scheduled-action-filter" aria-label="按执行类型筛选">
+                <option value="">全部类型</option><option value="script">脚本</option><option value="llm">LLM 对话</option>
+              </select>
+              <select id="scheduled-kind-filter" aria-label="按触发方式筛选">
+                <option value="">全部触发</option><option value="once">一次性</option><option value="cron">Cron 周期</option>
+              </select>
+            </div>
+          </div>
+          <div id="scheduled-plans-list" class="scheduled-task-list"></div>
+          <nav class="scheduled-task-pages" aria-label="定时规则分页" hidden>
+            <button id="scheduled-plans-previous" class="settings-secondary" type="button">上一页</button>
+            <span id="scheduled-plans-page" aria-live="polite"></span>
+            <button id="scheduled-plans-next" class="settings-secondary" type="button">下一页</button>
+          </nav>
+        </div>
+      </div>
     </section>
   </aside>
+  <dialog id="scheduled-plan-dialog" class="scheduled-task-dialog" aria-labelledby="scheduled-plan-dialog-title">
+    <h2 id="scheduled-plan-dialog-title"></h2>
+    <form id="scheduled-plan-form">
+      <fieldset id="scheduled-plan-fields">
+        <label for="scheduled-plan-name">规则名称</label>
+        <input id="scheduled-plan-name" required maxlength="120" autofocus>
+        <label for="scheduled-plan-kind">触发方式</label>
+        <select id="scheduled-plan-kind"><option value="once">一次性</option><option value="cron">Cron 周期</option></select>
+        <fieldset id="scheduled-plan-once-fields">
+          <label for="scheduled-plan-once">执行时间</label>
+          <input id="scheduled-plan-once" type="datetime-local" step="1" required aria-describedby="scheduled-plan-once-zone">
+          <small id="scheduled-plan-once-zone"></small>
+        </fieldset>
+        <fieldset id="scheduled-plan-cron-fields" hidden disabled>
+          <label for="scheduled-plan-cron">Cron 表达式</label>
+          <input id="scheduled-plan-cron" required maxlength="180" placeholder="0 9 * * *" aria-describedby="scheduled-cron-hint">
+          <small id="scheduled-cron-hint">五段式，依次为分、时、日、月、星期。</small>
+          <label for="scheduled-plan-timezone">时区</label>
+          <input id="scheduled-plan-timezone" placeholder="Asia/Shanghai" maxlength="80" required>
+        </fieldset>
+        <label for="scheduled-plan-action">执行类型</label>
+        <select id="scheduled-plan-action"><option value="script">脚本</option><option value="llm">LLM 对话</option></select>
+        <fieldset id="scheduled-plan-script-fields">
+          <label for="scheduled-plan-script">脚本路径</label>
+          <input id="scheduled-plan-script" required maxlength="4096" aria-describedby="scheduled-script-hint">
+          <small id="scheduled-script-hint">填写后端机器上脚本的绝对路径。</small>
+        </fieldset>
+        <fieldset id="scheduled-plan-llm-fields" hidden disabled>
+          <label for="scheduled-plan-target">目标对话</label>
+          <select id="scheduled-plan-target"><option value="persistent-chat">常驻对话</option><option value="existing-session">已有普通会话</option><option value="new-session">每次新建普通会话</option></select>
+          <fieldset id="scheduled-plan-session-fields" hidden disabled>
+            <label for="scheduled-plan-session">普通会话</label>
+            <select id="scheduled-plan-session" required></select>
+          </fieldset>
+          <label for="scheduled-plan-input">指令</label>
+          <textarea id="scheduled-plan-input" rows="4" maxlength="32000" required></textarea>
+        </fieldset>
+      </fieldset>
+      <p id="scheduled-plan-feedback" class="provider-feedback" role="status" hidden></p>
+      <div class="dialog-actions">
+        <button id="scheduled-plan-cancel" class="settings-secondary" type="button">取消</button>
+        <button id="scheduled-plan-save" class="settings-primary" type="submit">保存规则</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="scheduled-run-dialog" class="scheduled-task-dialog" aria-labelledby="scheduled-run-dialog-title">
+    <h2 id="scheduled-run-dialog-title">执行详情</h2>
+    <div id="scheduled-run-detail" class="scheduled-run-detail"></div>
+    <div class="dialog-actions"><button id="close-scheduled-run" class="settings-secondary" type="button">关闭</button></div>
+  </dialog>
   <dialog id="request-record-dialog" class="request-record-dialog" aria-labelledby="request-record-dialog-title">
     <div class="request-record-dialog-header">
       <h2 id="request-record-dialog-title">请求详情</h2>
