@@ -27,7 +27,10 @@ export function scheduledChatAdapter(service: RunService, persistentChat: Persis
         throw error;
       }
     },
-    findRequest: (scope, id) => scope === "persistent-chat" ? persistentChat.findRequest(id) : service.findRequest(scope, id),
+    findRequest(scope, id) {
+      const existing = scope === "persistent-chat" ? persistentChat.findRequest(id) : service.findRequest(scope, id);
+      return existing?.scheduledTask?.runId === id ? existing : undefined;
+    },
     waitForUpdate: (scope, id, after, signal) => (scope === "persistent-chat" ? persistentChat : service).waitForUpdate(id, after, signal),
   };
 }

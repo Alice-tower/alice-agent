@@ -1,6 +1,7 @@
 import { isScheduledTaskFailure, ScheduledTaskPlanQuerySchema } from "../api/scheduled-tasks.ts";
-import type { ScheduledTaskPlan, ScheduledTaskRun, ScheduledTaskUpcoming } from "../api/scheduled-tasks.ts";
+import type { ScheduledTaskPlan, ScheduledTaskRun, ScheduledTaskSummary, ScheduledTaskUpcoming } from "../api/scheduled-tasks.ts";
 import type { BridgeResult, DesktopBridge } from "./bridge.ts";
+import { reconcileChildren, reuseChild } from "./dom-reconcile.ts";
 import { countdownLabel, scheduledPlanCard, scheduledRunCard, scheduledRunDetails, taskText, upcomingTaskCard } from "./scheduled-task-cards.ts";
 import { ScheduledTaskEditor } from "./scheduled-task-editor.ts";
 
@@ -31,6 +32,7 @@ function pagination(tab: PaginatedTab) {
 export class ScheduledTasks {
   readonly #bridge: DesktopBridge;
   readonly #openChat: (scope: string) => void;
+  readonly #refreshChats: () => Promise<boolean>;
   readonly #editor: ScheduledTaskEditor;
   readonly #tabs = tabNames.map(name => ({ name, button: element<HTMLButtonElement>(`scheduled-${name}-tab`),
     panel: element(`scheduled-${name}-panel`), list: element(`scheduled-${name}-list`) }));
@@ -46,6 +48,7 @@ export class ScheduledTasks {
   readonly #retryIds = new Map<string, string>();
   #summaryWork: Promise<void> = Promise.resolve();
   #summaryRequested = false;
+  #chatRevision = 0;
   #connected = false;
   #visible = false;
   #epoch = 0;
@@ -59,10 +62,14 @@ export class ScheduledTasks {
   #countdownTimer?: number;
   #upcoming?: { at: number; serverNow: number; items: { countdown: HTMLElement; next: number }[] };
 
-  constructor(bridge: DesktopBridge, openChat: (scope: string) => void) {
+  constructor(bridge: DesktopBridge, openChat: (scope: string) => void, refreshChats: () => Promise<boolean>) {
     this.#bridge = bridge;
     this.#openChat = openChat;
-    this.#editor = new ScheduledTaskEditor(bridge, () => { void this.#refresh(false); });
+    this.#refreshChats = refreshChats;
+    this.#editor = new ScheduledTaskEditor(bridge, () => {
+      this.#pollSummary();
+      void this.#refresh(false);
+    });
     for (const [index, tab] of this.#tabs.entries()) {
       tab.button.addEventListener("click", () => this.#activate(tab.name));
       tab.button.addEventListener("keydown", event => {
@@ -106,6 +113,7 @@ export class ScheduledTasks {
     this.#retryIds.clear();
     this.#summaryWork = Promise.resolve();
     this.#summaryRequested = false;
+    this.#chatRevision = 0;
     clearInterval(this.#refreshTimer);
     clearInterval(this.#countdownTimer);
     this.#setRedDot(false);
@@ -161,23 +169,27 @@ export class ScheduledTasks {
 
   #poll() {
     this.#pollSummary();
-    if (!this.#mutating && (this.#tab === "upcoming" || (this.#tab === "runs" && this.#page.runs === 1))) void this.#refresh(true);
+    if (!this.#mutating && (this.#tab !== "runs" || this.#page.runs === 1)) void this.#refresh(true);
   }
 
   #pollSummary() {
     if (!this.#connected || this.#summaryRequested) return;
     this.#summaryRequested = true;
-    this.#summaryOperation(async () => unwrap(await this.#bridge.scheduledTaskSummary()).hasUnreadFailures,
+    this.#summaryOperation(async () => unwrap(await this.#bridge.scheduledTaskSummary()),
       () => { this.#summaryRequested = false; });
   }
 
-  #summaryOperation(action: () => Promise<boolean>, cleanup: () => void, reportErrors = false) {
+  #summaryOperation(action: () => Promise<ScheduledTaskSummary>, cleanup: () => void, reportErrors = false) {
     const epoch = this.#epoch;
     this.#summaryWork = this.#summaryWork.then(async () => {
       if (epoch !== this.#epoch) return;
       try {
-        const value = await action();
-        if (epoch === this.#epoch) this.#setRedDot(value);
+        const summary = await action();
+        if (epoch !== this.#epoch) return;
+        this.#setRedDot(summary.hasUnreadFailures);
+        if (summary.chatRevision !== this.#chatRevision && await this.#refreshChats() && epoch === this.#epoch) {
+          this.#chatRevision = summary.chatRevision;
+        }
       } catch (error) {
         // A transient request failure leaves the last confirmed server value visible.
         if (epoch === this.#epoch && this.#visible && reportErrors) this.#showFeedback(error);
@@ -199,14 +211,14 @@ export class ScheduledTasks {
     const ids = runs.filter(run => isScheduledTaskFailure(run.status) && run.failureSeenAt === null && !this.#acknowledging.has(run.id)).map(run => run.id);
     if (!ids.length) return;
     for (const id of ids) this.#acknowledging.add(id);
-    this.#summaryOperation(async () => unwrap(await this.#bridge.acknowledgeScheduledTaskFailures(ids)).hasUnreadFailures,
+    this.#summaryOperation(async () => unwrap(await this.#bridge.acknowledgeScheduledTaskFailures(ids)),
       () => { for (const id of ids) this.#acknowledging.delete(id); }, true);
   }
 
   #historyExposed() { return !document.hidden && !document.querySelector("dialog[open]"); }
 
   async #refresh(background: boolean) {
-    if (!this.#connected || !this.#visible || this.#viewToken) return;
+    if (!this.#connected || !this.#visible || (background && this.#viewToken)) return;
     const token = this.#viewToken = Symbol();
     const { name, list } = this.#targetTab();
     if (!background) this.#showFeedback("正在读取…", false);
@@ -291,9 +303,13 @@ export class ScheduledTasks {
   }
 
   #renderPlans(list: HTMLElement, plans: ScheduledTaskPlan[]) {
-    this.#replaceList(list, plans.map(plan => scheduledPlanCard(plan, () => this.#editor.open(plan), button => {
-      void this.#mutate(button, async () => { unwrap(await this.#bridge.enableScheduledTaskPlan(plan.id, plan.status !== "enabled")); });
-    })), "暂无符合条件的规则");
+    const rows = plans.map(plan => {
+      const signature = JSON.stringify([plan.name, plan.status, plan.schedule, plan.action]);
+      return reuseChild(list, plan.id, signature, () => scheduledPlanCard(plan, () => this.#editor.open(plan), button => {
+        void this.#mutate(button, async () => { unwrap(await this.#bridge.enableScheduledTaskPlan(plan.id, plan.status !== "enabled")); });
+      }));
+    });
+    reconcileChildren(list, rows.length ? rows : [reuseChild(list, "empty", "", () => taskText("p", "暂无符合条件的规则", "scheduled-task-empty"))]);
   }
 
   #replaceList(list: HTMLElement, rows: HTMLElement[], empty: string) {

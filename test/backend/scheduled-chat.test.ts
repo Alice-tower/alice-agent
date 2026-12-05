@@ -11,6 +11,7 @@ import { PersistentChatService } from "../../src/persistent-chat/index.ts";
 import { ProviderRegistry, type CompletionRequest } from "../../src/provider/index.ts";
 import { RunService } from "../../src/runs/index.ts";
 import { createPiRuntime } from "../../src/runtime/index.ts";
+import { ScheduledTaskService } from "../../src/scheduled-tasks/index.ts";
 import { FileContextProfileStore, openSqliteStorage } from "../../src/storage/index.ts";
 import { registerBackendTimeTool } from "../../src/tools/index.ts";
 import { configureChat, memoryModelConfiguration } from "./model-fixture.ts";
@@ -87,7 +88,7 @@ test("scheduled inputs persist source choices and execute explicitly enabled too
   const manual = await complete(services.sessions.submit(conversationId, { requestId: randomUUID(), text: "手动消息" }), services.sessions);
   assert.equal(manual.scheduledTask, undefined);
   assert.deepEqual(requests.at(-1)?.tools?.map(tool => tool.name), ["get_backend_time"]);
-  await complete(services.persistent.submit({ requestId: randomUUID(), text: "常驻历史" }), services.persistent);
+  const persistentManual = await complete(services.persistent.submit({ requestId: randomUUID(), text: "常驻历史" }), services.persistent);
 
   const scheduledTask: ScheduledTaskSource = {
     planId: randomUUID(), runId: randomUUID(), planName: "发送早报", scheduledAt: Date.UTC(2026, 11, 4, 1), retryOfRunId: null,
@@ -136,6 +137,34 @@ test("scheduled inputs persist source choices and execute explicitly enabled too
   assert.deepEqual(services.sessions.findRequest(conversationId, sessionInput.requestId)?.scheduledTask, scheduledTask);
   assert.deepEqual(services.sessions.findRequest(conversationId, omittedSource.runId)?.scheduledTask, omittedSource);
   assert.deepEqual(services.persistent.findRequest(persistentInput.requestId)?.scheduledTask, retry);
+  assert.equal(services.chats.findRequest(conversationId, manual.requestId), undefined);
+  assert.equal(services.chats.findRequest("persistent-chat", persistentManual.requestId), undefined);
+  assert.equal(services.chats.findRequest(conversationId, sessionInput.requestId)?.id, sessionRun.id);
+  assert.equal(services.chats.findRequest("persistent-chat", persistentInput.requestId)?.id, persistentRun.id);
+
+  // Retrying with an existing manual message's requestId must fail with request-conflict instead of adopting that chat run.
+  let now = Date.UTC(2026, 11, 4, 2);
+  const scheduler = new ScheduledTaskService({ store: services.storage.scheduledTasks, chats: services.chats, now: () => now });
+  t.after(() => scheduler.stop());
+  const plan = scheduler.savePlan({
+    name: "冲突测试",
+    schedule: { kind: "once", at: now + 1_000, timezone: "Asia/Shanghai" },
+    action: { kind: "llm", text: "手动消息", target: { kind: "existing-session", sessionId: conversationId } },
+  });
+  scheduler.setEnabled(plan.id, false);
+  scheduler.start();
+  const failedRun = {
+    id: randomUUID(), planId: plan.id, planName: plan.name, action: plan.action, scheduledAt: now, createdAt: now,
+    startedAt: null, finishedAt: now, retryOfRunId: null, status: "skipped" as const, chatScope: conversationId, chatRunId: null,
+    scriptResult: null, reason: { code: "missed-on-restart", message: "错过" }, failureSeenAt: null,
+  };
+  services.storage.scheduledTasks.addRun(failedRun);
+  const acceptedRetry = scheduler.retry(failedRun.id, manual.requestId);
+  await Promise.resolve();
+  const collidedRetry = scheduler.run(acceptedRetry.id);
+  assert.equal(collidedRetry.status, "failed");
+  assert.equal(collidedRetry.reason?.code, "request-conflict");
+  assert.equal(collidedRetry.chatRunId, null);
   const restoredConversation = services.sessions.conversation(conversationId);
   assert.deepEqual(restoredConversation.runs.map(run => run.scheduledTask), [undefined, scheduledTask, omittedSource]);
   assert.deepEqual(restoredConversation.messages.filter(message => message.role === "user").map(message => message.text),
@@ -157,4 +186,86 @@ test("scheduled inputs persist source choices and execute explicitly enabled too
   await complete(services.sessions.submit(conversationId, { requestId: randomUUID(), text: "继续" }), services.sessions);
   assert.deepEqual(requests.at(-1)?.tools?.map(tool => tool.name), ["get_backend_time"]);
   assert.deepEqual(userInputs(), ["手动消息", scheduledMessage, omittedText, "继续"]);
+});
+
+test("a scheduled chat interrupted by backend shutdown can be resent after restart", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const started = Promise.withResolvers<void>();
+  let submissions = 0;
+  const registry = new ProviderRegistry([{ protocol: "openai-chat", create: config => ({
+    id: config.id, protocol: config.protocol,
+    listModels: async () => [{ id: "test-model", name: "普通模型" }],
+    complete: async () => { throw new Error("Expected streaming"); },
+    async *stream(_request, options) {
+      if (++submissions === 1) {
+        started.resolve();
+        await new Promise<void>(resolve => {
+          if (options?.signal?.aborted) { resolve(); return; }
+          options?.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      }
+      yield { type: "done", result: {
+        providerId: config.id, model: "test-model", finishReason: "stop",
+        message: { role: "assistant", content: [{ type: "text", text: "完成" }] },
+      } };
+    },
+  }) }]);
+  const { models } = await memoryModelConfiguration(registry);
+  await configureChat(models);
+
+  await mkdir(resolve("tmp"), { recursive: true });
+  const directory = await mkdtemp(resolve("tmp/scheduled-shutdown-"));
+  const database = resolve(directory, "alice.sqlite");
+  const profiles = new FileContextProfileStore(resolve(directory, "context-profiles.json"));
+  let now = Date.UTC(2026, 11, 4, 3);
+  const open = async () => {
+    const storage = openSqliteStorage(database);
+    const context = new ContextService({ catalog: storage.contextCatalog, profiles, tools: [] });
+    await context.initialize();
+    const runtime = createPiRuntime();
+    const sessions = new RunService({ store: storage.chat, models, runtime, context });
+    const persistent = new PersistentChatService({ store: storage.persistentChat, models, runtime, context });
+    const scheduler = new ScheduledTaskService({ store: storage.scheduledTasks, chats: scheduledChatAdapter(sessions, persistent), now: () => now });
+    return { storage, sessions, persistent, scheduler };
+  };
+  let app = await open();
+  t.after(async () => {
+    await Promise.all([app.scheduler.stop(), app.sessions.stop(), app.persistent.stop()]);
+    app.storage.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const conversationId = app.sessions.createConversation().id;
+  const plan = app.scheduler.savePlan({
+    name: "停机对账",
+    schedule: { kind: "once", at: now + 1_000, timezone: "Asia/Shanghai" },
+    action: { kind: "llm", text: "运行中停机", target: { kind: "existing-session", sessionId: conversationId } },
+  });
+  app.scheduler.start();
+  now += 1_000;
+  t.mock.timers.tick(1);
+  const [original] = app.scheduler.runs({ page: 1 }).items;
+  assert.ok(original);
+  assert.equal(original.planId, plan.id);
+  assert.equal(original.status, "running");
+  assert.ok(original.chatRunId);
+  await started.promise;
+
+  // Mirror src/backend/main.ts shutdown ordering: stop scheduler and chat services concurrently.
+  await Promise.all([app.scheduler.stop(), app.sessions.stop(), app.persistent.stop()]);
+  assert.equal(app.sessions.run(original.chatRunId).status, "interrupted");
+  app.storage.close();
+
+  app = await open();
+  app.scheduler.start();
+  const reconciled = app.scheduler.run(original.id);
+  assert.equal(reconciled.status, "interrupted");
+  assert.equal(reconciled.chatRunId, original.chatRunId);
+  assert.equal(reconciled.reason?.code, "interrupted");
+  assert.equal(app.scheduler.summary().hasUnreadFailures, true);
+  const resent = app.scheduler.retry(reconciled.id, randomUUID());
+  assert.equal(resent.retryOfRunId, original.id);
+  assert.equal(resent.chatScope, conversationId);
+  assert.ok(resent.chatRunId);
+  await complete({ id: resent.chatRunId }, app.sessions);
+  assert.equal(app.scheduler.run(resent.id).status, "completed");
 });

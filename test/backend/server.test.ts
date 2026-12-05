@@ -237,7 +237,7 @@ test("scheduled task routes enforce the client lease, validate plan updates and 
   const upcoming = ScheduledTaskUpcomingSchema.parse(await (await request("/upcoming")).json());
   assert.deepEqual(upcoming.plans, [scriptPlan]);
   assert.equal(ScheduledTaskRunPageSchema.parse(await (await request("/runs?unreadOnly=true")).json()).total, 0);
-  assert.deepEqual(ScheduledTaskSummarySchema.parse(await (await request("/summary")).json()), { hasUnreadFailures: false });
+  assert.deepEqual(ScheduledTaskSummarySchema.parse(await (await request("/summary")).json()), { hasUnreadFailures: false, chatRevision: 0 });
 
   api.sessions.release(api.credential);
   assert.equal((await request(`/plans/${created.id}/status`, "PUT", { enabled: true })).status, 410);

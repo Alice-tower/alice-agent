@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
@@ -669,6 +669,112 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.getByTestId("connection-error").waitFor();
   assert.ok(await page.getByTestId("connection-dialog").isVisible());
   assert.ok(!await page.getByTestId("workspace").isVisible());
+});
+
+test("Electron discovers scheduled chats and updates open rule cards without reopening a view", { timeout: 45_000 }, async t => {
+  const slowInput = "定时发送的长任务";
+  const fastInput = "定时发送的短任务";
+  const newSessionInput = "定时新建会话";
+  const registry = new ProviderRegistry([{ protocol: "openai-chat", create: config => ({
+    id: config.id, protocol: config.protocol,
+    listModels: async () => [{ id: "test-model", name: "测试模型" }],
+    complete: async () => { throw new Error("Expected streaming"); },
+    async *stream(request, options) {
+      const input = request.messages.at(-1);
+      if (input?.role === "user" && typeof input.content === "string" && input.content.endsWith(slowInput)) {
+        const signal = options?.signal;
+        assert.ok(signal);
+        if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      }
+      yield { type: "done", result: { providerId: config.id, model: request.model, finishReason: "stop",
+        message: { role: "assistant", content: [{ type: "text", text: "定时任务回复" }] } } };
+    },
+  }) }]);
+  const { models } = await memoryModelConfiguration(registry);
+  const { policy } = await configureChat(models);
+  await models.setUsage("persistent-chat", { primaryPolicyId: policy.id });
+  const storage = openSqliteStorage(":memory:");
+  const context = await mockContext(storage.contextCatalog);
+  const runtime = createPiRuntime();
+  const service = new RunService({ store: storage.chat, models, runtime, context });
+  const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, context });
+  const conversation = service.createConversation();
+  let now = Date.UTC(2031, 11, 4);
+  const scheduledTasks = new ScheduledTaskService({ store: storage.scheduledTasks, chats: scheduledChatAdapter(service, persistentChat), now: () => now });
+  const at = (offset: number) => ({ kind: "once", at: now + offset, timezone: "Asia/Shanghai" } as const);
+  scheduledTasks.savePlan({ name: "定时长回复", schedule: at(1_000),
+    action: { kind: "llm", text: slowInput, target: { kind: "persistent-chat" } } });
+  scheduledTasks.savePlan({ name: "定时短回复", schedule: at(2_000),
+    action: { kind: "llm", text: fastInput, target: { kind: "existing-session", sessionId: conversation.id } } });
+  scheduledTasks.savePlan({ name: "定时新会话规则", schedule: at(2_000),
+    action: { kind: "llm", text: newSessionInput, target: { kind: "new-session" } } });
+  scheduledTasks.start();
+  const token = randomUUID() + randomUUID();
+  const server = createBackendServer({ token, service, persistentChat, models, context, scheduledTasks });
+  const directory = resolve("tmp/e2e", randomUUID());
+  await mkdir(directory, { recursive: true });
+  let application: Awaited<ReturnType<typeof _electron.launch>> | undefined;
+  t.after(async () => {
+    try { await application?.close(); }
+    finally {
+      await Promise.all([scheduledTasks.stop(), service.stop(), persistentChat.stop()]);
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      storage.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const env: Record<string, string> = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
+  env.ALICE_E2E_URL = `http://127.0.0.1:${address.port}`;
+  env.ALICE_DESKTOP_DATA_DIR = directory;
+  delete env.ELECTRON_RUN_AS_NODE;
+  application = await _electron.launch({ args: [resolve("dist/desktop/main.cjs")], env });
+  const page = await application.firstWindow();
+  await page.getByTestId("access-token").fill(token);
+  await page.getByTestId("connect").click();
+  await page.getByTestId("workspace").waitFor();
+  const pin = page.getByTestId("persistent-chat");
+  await pin.click();
+  await page.locator('#persistent-chat[aria-current="true"]').waitFor();
+  const messages = page.getByTestId("messages");
+  const schedulePane = page.getByRole("region", { name: "定时任务", exact: true });
+  assert.equal(await schedulePane.isVisible(), false);
+  const ordinaryChat = page.getByTestId("conversation-item");
+  const conversationButton = (id: string) => ordinaryChat.and(page.locator(`[data-conversation-id="${id}"]`));
+  const originalConversation = conversationButton(conversation.id);
+  await originalConversation.focus();
+  const newConversation = service.createConversation();
+  assert.equal(await conversationButton(newConversation.id).count(), 0);
+
+  now += 1_000;
+  await messages.getByText(slowInput, { exact: true }).waitFor({ timeout: 12_000 });
+  await messages.getByText("定时任务 · 定时长回复", { exact: true }).waitFor();
+  await conversationButton(newConversation.id).waitFor();
+  assert.ok(await originalConversation.evaluate(button => document.activeElement === button));
+  await page.getByTestId("cancel").click();
+  await page.getByTestId("run-status").filter({ hasText: "已停止" }).waitFor();
+  assert.equal(persistentChat.detail().entries.at(-1)?.run.status, "cancelled");
+
+  await originalConversation.click();
+  await originalConversation.and(page.locator(".selected")).waitFor();
+  await page.getByRole("button", { name: "定时任务", exact: true }).click();
+  await schedulePane.getByRole("tab", { name: "定时规则" }).click();
+  const plans = schedulePane.getByRole("tabpanel", { name: "定时规则" });
+  const card = plans.locator("article").filter({ has: page.getByRole("heading", { name: "定时短回复", exact: true }) });
+  await card.getByText("已启用", { exact: true }).waitFor();
+  const unchangedEdit = plans.getByRole("button", { name: "编辑 定时长回复" });
+  await unchangedEdit.focus();
+
+  now += 1_000;
+  await card.getByText("已耗尽", { exact: true }).waitFor({ timeout: 12_000 });
+  assert.equal(await card.getByRole("button", { name: "暂停" }).count(), 0);
+  assert.ok(await unchangedEdit.evaluate(button => document.activeElement === button));
+  await messages.getByText(fastInput, { exact: true }).waitFor({ timeout: 12_000 });
+  await messages.getByText("定时任务回复", { exact: true }).waitFor();
+  await ordinaryChat.filter({ hasText: newSessionInput }).waitFor();
 });
 
 test("Electron keeps the unknown-tool warning visible and identifies a skipped tool", { timeout: 30_000 }, async t => {

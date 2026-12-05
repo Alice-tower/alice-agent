@@ -49,13 +49,20 @@ function finishContent(run: ExecutionRecord): void {
   }
 }
 
-export function markRunInterrupted(run: ExecutionRecord): void {
+const backendShutdown = Symbol("backend-shutdown");
+type RunOutcome = Exclude<ExecutionSnapshot["status"], "running" | "cancelling">;
+
+function finishSnapshot(run: ExecutionRecord, status: RunOutcome, error?: ExecutionSnapshot["error"]): void {
   const finishedAt = Date.now();
-  run.status = "interrupted";
+  run.status = status;
   run.finishedAt = finishedAt;
   run.updatedAt = Math.max(finishedAt, run.updatedAt + 1);
-  run.error = { code: "interrupted", message: "后端上次停止时任务仍在执行，已标记中断；未自动重放工具。" };
+  if (error) run.error = error;
   finishContent(run);
+}
+
+export function markRunInterrupted(run: ExecutionRecord): void {
+  finishSnapshot(run, "interrupted", { code: "interrupted", message: "后端停止时任务仍在执行。已保留执行记录，未自动重放工具。" });
 }
 
 /** Tracks one service's runtime events, cancellation and public snapshots. */
@@ -177,13 +184,8 @@ export class RunExecution<Snapshot extends ExecutionSnapshot> {
             toolUpdate = { type: "skipped", turn, callId, name, finishedAt };
             delete run.activity;
           } else if (event.type === "done") {
-            run.status = event.result.status;
-            run.finishedAt = Date.now();
             run.turns = event.result.turns;
-            finishContent(run);
-            if (event.result.error) run.error = event.result.error;
-            run.updatedAt = Math.max(run.finishedAt, run.updatedAt + 1);
-            this.#publish(this.#store.finishRun(run));
+            this.#finish(run, event.result.status, event.result.error, controller.signal);
             return;
           }
           run.updatedAt = Math.max(Date.now(), run.updatedAt + 1);
@@ -193,12 +195,9 @@ export class RunExecution<Snapshot extends ExecutionSnapshot> {
         throw new Error("Runtime ended without a result");
       } catch (error) {
         const saved = this.#store.run(run.id) ?? run;
-        saved.status = controller.signal.aborted ? "cancelled" : "failed";
-        saved.finishedAt = Date.now();
-        finishContent(saved);
-        saved.error = { code: error instanceof ProviderError ? error.code : "execution", message: "执行未能完成，请检查模型连接或重新发送。" };
-        saved.updatedAt = Math.max(saved.finishedAt, saved.updatedAt + 1);
-        this.#publish(this.#store.finishRun(saved));
+        this.#finish(saved, controller.signal.aborted ? "cancelled" : "failed", {
+          code: error instanceof ProviderError ? error.code : "execution", message: "执行未能完成，请检查模型连接或重新发送。",
+        }, controller.signal);
       }
     }).finally(() => { this.#active.delete(run.id); });
     this.#active.set(run.id, { record: run, controller, settled });
@@ -252,6 +251,12 @@ export class RunExecution<Snapshot extends ExecutionSnapshot> {
     });
   }
 
+  #finish(run: ExecutionRecord<Snapshot>, status: RunOutcome, error: ExecutionSnapshot["error"], signal: AbortSignal): void {
+    if (status === "cancelled" && signal.reason === backendShutdown) markRunInterrupted(run);
+    else finishSnapshot(run, status, error);
+    this.#publish(this.#store.finishRun(run));
+  }
+
   #publish(run: ExecutionRecord<Snapshot>): void {
     const listeners = this.#listeners.get(run.id);
     if (!listeners) return;
@@ -267,7 +272,7 @@ export class RunExecution<Snapshot extends ExecutionSnapshot> {
 
   async stop(): Promise<void> {
     const active = [...this.#active.values()];
-    for (const run of active) run.controller.abort();
+    for (const run of active) run.controller.abort(backendShutdown);
     await Promise.allSettled(active.map(run => run.settled));
   }
 }

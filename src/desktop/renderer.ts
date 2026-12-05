@@ -1,6 +1,7 @@
 import type { DesktopBridge, BridgeResult, ConnectResult, RunReference } from "./bridge.ts";
 import { isRunActive } from "../api/contracts.ts";
 import type { ChatMessage, DeveloperSettings, Conversation, ExecutionSnapshot, ServerInfo } from "../api/contracts.ts";
+import { reconcileChildren, reuseChild } from "./dom-reconcile.ts";
 import { ModelSettings } from "./model-settings.ts";
 import { ContextSettings } from "./context-settings.ts";
 import { RequestRecords } from "./request-records.ts";
@@ -69,6 +70,7 @@ let savedUrl = "";
 let selectionGeneration = 0;
 let backendGeneration = 0;
 let historyGeneration = 0;
+let conversationsGeneration = 0;
 let draftRevision = 0;
 const pendingSubmits = new Map<ChatTarget, Map<string, PendingSubmit>>();
 const pendingCancels = new Set<string>();
@@ -88,7 +90,7 @@ const contextSettings = new ContextSettings(window.alice, updateControls);
 const requestRecords = new RequestRecords(window.alice);
 const scheduledTasks = new ScheduledTasks(window.alice, scope => {
   void loadChat(scope === "persistent-chat" ? persistentChat : scope).then(refreshConversations).catch(showError);
-});
+}, refreshScheduledChats);
 const workspaceSidebar = new WorkspaceSidebar(pane => {
   contextSettings.setPanelState(pane === "context" ? "visible" : pane === undefined ? "closed" : "hidden");
   requestRecords.setVisible(pane === "request-records");
@@ -158,22 +160,37 @@ function updateControls() {
 function renderConversations() {
   ui.persistentChat.classList.toggle("selected", selected === persistentChat);
   ui.persistentChat.setAttribute("aria-current", String(selected === persistentChat));
-  ui.list.replaceChildren();
   if (!conversations.length) {
     const empty = document.createElement("p"); empty.className = "list-empty"; empty.textContent = connected ? "开始第一段对话" : "连接后查看你的会话";
-    ui.list.append(empty);
+    ui.list.replaceChildren(empty);
+    return;
   }
-  for (const conversation of conversations) {
-    const button = document.createElement("button");
-    button.className = `conversation-item${selected === conversation.id ? " selected" : ""}`;
+
+  const focused = document.activeElement;
+  const existing = new Map(Array.from(ui.list.querySelectorAll<HTMLButtonElement>("button[data-conversation-id]"),
+    button => [button.dataset.conversationId, button] as const));
+  const buttons = conversations.map(conversation => {
+    const previous = existing.get(conversation.id);
+    const button = previous ?? document.createElement("button");
+    const title = previous?.firstElementChild ?? document.createElement("span");
+    const date = previous?.lastElementChild ?? document.createElement("small");
+    if (!previous) {
+      button.className = "conversation-item";
+      button.dataset.conversationId = conversation.id;
+      button.dataset.testid = "conversation-item";
+      button.append(title, date);
+      button.addEventListener("click", () => { void loadChat(conversation.id).catch(showError); });
+    }
+    button.classList.toggle("selected", selected === conversation.id);
     button.disabled = !connected || sending;
-    button.dataset.conversationId = conversation.id;
-    button.dataset.testid = "conversation-item";
-    const title = document.createElement("span"); title.textContent = conversation.title;
-    const date = document.createElement("small"); date.textContent = new Date(conversation.updatedAt).toLocaleDateString("zh-CN", { month: "short", day: "numeric" });
-    button.append(title, date);
-    button.addEventListener("click", () => { void loadChat(conversation.id).catch(showError); });
-    ui.list.append(button);
+    if (title.textContent !== conversation.title) title.textContent = conversation.title;
+    const dateLabel = new Date(conversation.updatedAt).toLocaleDateString("zh-CN", { month: "short", day: "numeric" });
+    if (date.textContent !== dateLabel) date.textContent = dateLabel;
+    return button;
+  });
+  reconcileChildren(ui.list, buttons);
+  if (focused instanceof HTMLButtonElement && !focused.disabled && ui.list.contains(focused) && document.activeElement !== focused) {
+    focused.focus({ preventScroll: true });
   }
 }
 
@@ -208,28 +225,6 @@ function disclosure(key: string, open = false) {
     }
   });
   return details;
-}
-
-const contentSignatures = new WeakMap<HTMLElement, string>();
-
-function reuseChild(parent: HTMLElement, key: string, signature: string, create: () => HTMLElement): HTMLElement {
-  const previous = Array.from(parent.children).find((child): child is HTMLElement => child instanceof HTMLElement && child.dataset.renderKey === key);
-  if (previous && contentSignatures.get(previous) === signature) return previous;
-  const child = create();
-  child.dataset.renderKey = key;
-  contentSignatures.set(child, signature);
-  return child;
-}
-
-/** Keep unchanged nodes attached so selection, focus and nested scroll positions survive updates. */
-function reconcileChildren(parent: HTMLElement, children: HTMLElement[]) {
-  const retained = new Set<Element>(children);
-  for (const child of Array.from(parent.children)) if (!retained.has(child)) child.remove();
-  let next = parent.firstElementChild;
-  for (const child of children) {
-    if (child === next) next = next.nextElementSibling;
-    else parent.insertBefore(child, next);
-  }
 }
 
 type ToolContent = Extract<ExecutionSnapshot["content"][number], { type: "tool" }>;
@@ -387,9 +382,13 @@ function renderMessages() {
   updateControls();
 }
 
-async function refreshConversations() {
-  conversations = await unwrap(window.alice.conversations());
+async function refreshConversations(): Promise<boolean> {
+  const generation = ++conversationsGeneration;
+  const next = await unwrap(window.alice.conversations());
+  if (generation !== conversationsGeneration) return false;
+  conversations = next;
   renderConversations();
+  return true;
 }
 
 function confirmSubmissions(target: ChatTarget, runs: ExecutionSnapshot[]) {
@@ -425,15 +424,16 @@ async function readChat(target: ChatTarget): Promise<ChatView> {
   return { title: "常驻对话", messages, runs: entries.map(entry => entry.run) };
 }
 
-function acceptHistory(target: ChatTarget, next: ChatView) {
+function acceptHistory(target: ChatTarget, next: ChatView): boolean {
   confirmSubmissions(target, next.runs);
   // A history request can precede the receipt of a newer submission.
-  if (currentRun && !next.runs.some(run => run.id === currentRun?.id)) return;
+  if (currentRun && !next.runs.some(run => run.id === currentRun?.id)) return false;
   detail = next;
   acceptRun(next.runs.findLast(run => isRunActive(run.status)) ?? next.runs.at(-1));
   if (currentRun && !next.messages.some(item => item.runId === currentRun?.id && item.role === "assistant")) {
     next.messages.push(assistantEntry(currentRun));
   }
+  return true;
 }
 
 function watchChat(target: ChatTarget) {
@@ -441,19 +441,33 @@ function watchChat(target: ChatTarget) {
   return unwrap(window.alice.watch(watched));
 }
 
-async function refreshChat(target: ChatTarget) {
+async function refreshChat(target: ChatTarget, background = false): Promise<boolean> {
   const generation = ++historyGeneration;
   const selection = selectionGeneration;
   const isCurrent = () => generation === historyGeneration && selection === selectionGeneration && target === selected;
   try {
     const next = await readChat(target);
-    if (!isCurrent()) return;
+    if (!isCurrent()) return false;
     const previousRun = currentRun?.id;
-    acceptHistory(target, next);
+    if (!acceptHistory(target, next)) return false;
     renderMessages();
-    if (currentRun?.id !== previousRun && isRunActive(currentRun?.status)) await watchChat(target);
-    if (target !== persistentChat) await refreshConversations();
-  } catch (error) { if (isCurrent()) showError(error); }
+    if (currentRun?.id !== previousRun) {
+      if (isRunActive(currentRun?.status)) await watchChat(target);
+      else if (background) void requestRecords.refresh();
+    }
+    if (!background && target !== persistentChat) await refreshConversations();
+    return isCurrent();
+  } catch (error) {
+    if (!background && isCurrent()) showError(error);
+    return false;
+  }
+}
+
+async function refreshScheduledChats(): Promise<boolean> {
+  if (!entered || !connected || connecting || loadingChat) return false;
+  const target = selected;
+  const [listRefreshed, chatRefreshed] = await Promise.all([refreshConversations(), target === undefined || refreshChat(target, true)]);
+  return listRefreshed && chatRefreshed;
 }
 
 async function loadChat(target: ChatTarget) {

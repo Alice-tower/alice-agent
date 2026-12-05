@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { ScheduledTaskSourceSchema } from "./scheduled-tasks.ts";
 
-export const API_VERSION = 14;
+export const API_VERSION = 15;
 export const API_VERSION_MISMATCH = "version-mismatch";
 export const CLIENT_HEARTBEAT_INTERVAL_MS = 10_000;
 export const DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS = 30;

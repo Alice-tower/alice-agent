@@ -49,15 +49,14 @@ export function executeScript(path: string, signal: AbortSignal): Promise<Script
     let finished = false;
     let termination: "timeout" | "shutdown" | undefined;
     let forceStop: ReturnType<typeof setTimeout> | undefined;
-    const send = (signal: NodeJS.Signals) => {
-      if (child.pid === undefined) return;
+    const send = (signal: NodeJS.Signals | 0): boolean => {
+      if (child.pid === undefined) return false;
       try {
-        if (ownGroup) process.kill(-child.pid, signal);
-        else child.kill(signal);
+        return ownGroup ? process.kill(-child.pid, signal) : child.kill(signal);
       } catch (error) {
-        if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) {
-          console.error("Could not send a signal to a scheduled script.");
-        }
+        if (error instanceof Error && "code" in error && error.code === "ESRCH") return false;
+        console.error("Could not send a signal to a scheduled script.");
+        return true; // The process group may still exist.
       }
     };
     const terminate = (cause: typeof termination) => {
@@ -71,7 +70,7 @@ export function executeScript(path: string, signal: AbortSignal): Promise<Script
         child.stderr.destroy();
         child.unref();
         finish(child.exitCode);
-      }, 1_000).unref();
+      }, 1_000);
     };
     const shutdown = () => terminate("shutdown");
     const timeout = setTimeout(() => terminate("timeout"), timeoutMs).unref();
@@ -101,6 +100,10 @@ export function executeScript(path: string, signal: AbortSignal): Promise<Script
       });
       else resolve({ status: "completed", started, output, reason: null });
     };
-    child.once("close", finish);
+    child.once("close", exitCode => {
+      // Closing the leader's pipes does not mean its process group has exited.
+      if (termination && ownGroup && send(0)) return;
+      finish(exitCode);
+    });
   });
 }

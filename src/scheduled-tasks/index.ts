@@ -30,7 +30,7 @@ export interface ScheduledTaskStore {
   hasUnreadFailures(): boolean;
 }
 
-type ChatRun = Pick<ExecutionSnapshot, "id" | "status" | "error" | "createdAt" | "updatedAt" | "finishedAt">;
+type ChatRun = Pick<ExecutionSnapshot, "id" | "status" | "error" | "createdAt" | "updatedAt" | "finishedAt" | "scheduledTask">;
 
 export interface ScheduledTaskChats {
   hasConversation(id: string): boolean;
@@ -78,6 +78,7 @@ export class ScheduledTaskService {
   readonly #running = new Set<Promise<void>>();
   #startedAt: number | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined;
+  #chatRevision = 0;
 
   constructor(options: { store: ScheduledTaskStore; chats: ScheduledTaskChats; now?: () => number }) {
     this.#store = options.store;
@@ -101,7 +102,9 @@ export class ScheduledTaskService {
   plans(query: ScheduledTaskPlanQuery): ScheduledTaskPlanPage { return this.#store.plans(query); }
   runs(query: ScheduledTaskRunQuery): ScheduledTaskRunPage { return this.#store.runs(query); }
   upcoming(): ScheduledTaskUpcoming { return { serverNow: this.#now(), plans: this.#store.upcoming() }; }
-  summary(): ScheduledTaskSummary { return { hasUnreadFailures: this.#store.hasUnreadFailures() }; }
+  summary(): ScheduledTaskSummary {
+    return { hasUnreadFailures: this.#store.hasUnreadFailures(), chatRevision: this.#chatRevision };
+  }
 
   run(id: string): ScheduledTaskRun {
     const run = this.#store.run(id);
@@ -286,8 +289,10 @@ export class ScheduledTaskService {
       }
     } catch (error) {
       // Only read back an already accepted conversation input. It must never be submitted again.
-      const conversationRun = run.chatScope && this.#chats.findRequest(run.chatScope, run.id);
+      const conversationRun = this.#findChatRun(run);
       if (conversationRun) {
+        if (run.chatRunId === null) this.#chatRevision++;
+        if (this.#shutdown.signal.aborted && isRunActive(conversationRun.status)) return;
         this.#recoverChat(run, conversationRun);
         return;
       }
@@ -307,6 +312,7 @@ export class ScheduledTaskService {
     let chat = this.#chats.submit(scope, action.text, {
       planId: run.planId, planName: run.planName, runId: run.id, scheduledAt: run.scheduledAt, retryOfRunId: run.retryOfRunId,
     });
+    this.#chatRevision++;
     run.chatRunId = chat.id;
     run.startedAt = chat.createdAt;
     run.status = "running";
@@ -315,11 +321,19 @@ export class ScheduledTaskService {
     while (isRunActive(chat.status) && !signal.aborted) {
       chat = await this.#chats.waitForUpdate(scope, chat.id, chat.updatedAt, signal);
     }
+    // Leave a still-running conversation task open across shutdown so startup reconciles its settled outcome.
+    if (isRunActive(chat.status)) return;
     this.#recoverChat(run, chat);
   }
 
+  #findChatRun(run: ScheduledTaskRun): ChatRun | undefined {
+    if (!run.chatScope) return undefined;
+    const chat = this.#chats.findRequest(run.chatScope, run.id);
+    return chat?.scheduledTask?.runId === run.id ? chat : undefined;
+  }
+
   #recover(run: ScheduledTaskRun): void {
-    const chat = run.chatScope && this.#chats.findRequest(run.chatScope, run.id);
+    const chat = this.#findChatRun(run);
     if (chat) this.#recoverChat(run, chat);
     else if (run.status === "pending") this.#finish(run, "skipped", missedOnRestart);
     else this.#finish(run, "interrupted", interrupted);
