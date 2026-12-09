@@ -356,17 +356,29 @@
     <div id="scheduled-run-detail" class="scheduled-run-detail"></div>
     <div class="dialog-actions"><button id="close-scheduled-run" class="settings-secondary" type="button">关闭</button></div>
   </dialog>
-  <dialog id="request-record-dialog" class="request-record-dialog" aria-labelledby="request-record-dialog-title">
-    <div class="request-record-dialog-header">
-      <h2 id="request-record-dialog-title">请求详情</h2>
-      <form method="dialog"><button class="settings-secondary" type="submit">关闭</button></form>
+  <dialog id="request-record-dialog" class="detail-dialog detail-dialog-wide" aria-labelledby="request-record-dialog-title">
+    <header class="detail-header">
+      <h2 id="request-record-dialog-title" aria-live="polite">请求详情</h2>
+      <div class="detail-actions">
+        <div id="request-record-round-actions" class="detail-actions">
+          <button id="request-record-previous" class="settings-secondary" type="button">上一条</button>
+          <button id="request-record-next" class="settings-secondary" type="button">下一条</button>
+        </div>
+        <form method="dialog"><button class="settings-secondary" type="submit" autofocus>关闭</button></form>
+      </div>
+    </header>
+    <div class="detail-layout">
+      <div id="request-record-sections" class="detail-nav" role="tablist" aria-label="请求详情栏目" aria-orientation="vertical"></div>
+      <div id="request-record-pane" class="detail-pane" role="tabpanel" tabindex="0">
+        <p id="request-record-feedback" class="detail-feedback" role="status" hidden></p>
+        <div id="request-record-dialog-content" class="request-record-content"></div>
+      </div>
     </div>
-    <div id="request-record-dialog-content"></div>
   </dialog>
-  <dialog id="context-preview-dialog" class="context-preview-dialog" aria-labelledby="context-preview-title">
-    <header class="context-preview-header">
+  <dialog id="context-preview-dialog" class="detail-dialog" aria-labelledby="context-preview-title">
+    <header class="detail-header">
       <h2 id="context-preview-title">整体预览</h2>
-      <div class="context-preview-actions">
+      <div class="detail-actions">
         <div id="context-preview-plan-field" class="context-preview-plan" hidden>
           <label for="context-preview-plan">定时计划</label>
           <select id="context-preview-plan"></select>
@@ -374,11 +386,11 @@
         <button id="close-context-preview" class="settings-secondary" type="button" autofocus>关闭</button>
       </div>
     </header>
-    <div class="context-preview-layout">
-      <div id="context-preview-rules" class="context-preview-rules" role="tablist" aria-label="组装内容" aria-orientation="vertical" hidden></div>
-      <div id="context-preview-pane" class="context-preview-pane" tabindex="0">
-        <p id="context-preview-plan-feedback" class="context-preview-feedback" role="status" hidden></p>
-        <p id="context-preview-feedback" class="context-preview-feedback" role="status" hidden></p>
+    <div class="detail-layout">
+      <div id="context-preview-rules" class="detail-nav" role="tablist" aria-label="组装内容" aria-orientation="vertical" hidden></div>
+      <div id="context-preview-pane" class="detail-pane" tabindex="0">
+        <p id="context-preview-plan-feedback" class="detail-feedback" role="status" hidden></p>
+        <p id="context-preview-feedback" class="detail-feedback" role="status" hidden></p>
         <div id="context-preview-content"></div>
       </div>
     </div>

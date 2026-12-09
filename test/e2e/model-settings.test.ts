@@ -412,13 +412,13 @@ test("desktop manages backend developer options, suppliers, reusable model polic
     await page.getByRole("button", { name: "请求记录", exact: true }).click();
     const pane = page.getByRole("region", { name: "请求记录", exact: true });
     await pane.locator(".request-group > summary").filter({ hasText: "你好" }).click();
-    const round = pane.locator(".request-entry");
-    await round.locator(":scope > summary").click();
-    return round;
+    await pane.getByRole("button", { name: /^第 1 轮/ }).click();
+    return page.getByRole("dialog", { name: /^请求详情/ });
   };
   const dailyRequest = await showDailyRequest();
-  await dailyRequest.getByText("模型策略 · 日常助手", { exact: true }).click();
+  await dailyRequest.getByText("日常助手", { exact: true }).waitFor();
   await dailyRequest.getByText(/思考强度 high.*思考预算 16 Token.*回答详略 简洁/).waitFor();
+  await dailyRequest.getByRole("button", { name: "关闭", exact: true }).click();
   await page.getByRole("button", { name: "收起侧栏", exact: true }).click();
 
   await openModels(); await tab("供应商");
@@ -455,7 +455,8 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await page.getByTestId("conversation-item").first().click();
   await page.getByTestId("messages").getByText("首选策略已生效。", { exact: true }).waitFor();
   const historicalRequest = await showDailyRequest();
-  await historicalRequest.getByText("模型策略 · 日常助手", { exact: true }).waitFor();
+  await historicalRequest.getByText("日常助手", { exact: true }).waitFor();
+  await historicalRequest.getByRole("button", { name: "关闭", exact: true }).click();
   await page.getByRole("button", { name: "收起侧栏", exact: true }).click();
   await openModels(); await tab("模型策略");
   await page.getByTestId("policy-list").getByRole("button", { name: "删除策略 日常助手", exact: true }).click();

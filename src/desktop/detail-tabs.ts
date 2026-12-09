@@ -1,0 +1,22 @@
+export function selectDetailTab(tabs: Iterable<HTMLButtonElement>, selected: HTMLButtonElement, pane: HTMLElement): void {
+  for (const tab of tabs) {
+    const active = tab === selected;
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+  }
+  pane.setAttribute("aria-labelledby", selected.id);
+}
+
+export function navigateDetailTabs(event: KeyboardEvent): void {
+  if (!(event.currentTarget instanceof HTMLElement)) return;
+  const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="tab"]:not(:disabled)'));
+  const index = tabs.findIndex(tab => tab === event.target);
+  if (index < 0) return;
+  const offsets: Record<string, number> = { ArrowUp: -1, ArrowDown: 1, Home: -index, End: tabs.length - 1 - index };
+  const offset = offsets[event.key];
+  if (typeof offset !== "number") return;
+  event.preventDefault();
+  const next = tabs[(index + offset + tabs.length) % tabs.length];
+  next?.focus();
+  next?.click();
+}

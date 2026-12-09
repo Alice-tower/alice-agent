@@ -1,5 +1,6 @@
 import type { ContextPreview, ContextPreviewInput } from "../api/contracts.ts";
 import type { BridgeResult, DesktopBridge } from "./bridge.ts";
+import { navigateDetailTabs, selectDetailTab } from "./detail-tabs.ts";
 
 interface PreviewSession {
   input: ContextPreviewInput;
@@ -29,7 +30,7 @@ function showFeedback(target: HTMLElement, message = "", warning = false) {
 
 function previewText(content: string): HTMLPreElement {
   const body = document.createElement("pre");
-  body.className = "context-preview-text";
+  body.className = "detail-text";
   body.textContent = content;
   return body;
 }
@@ -44,7 +45,7 @@ function previewBlock(id: string, name: string, content: string | undefined, not
   section.append(heading);
   if (note) {
     const status = document.createElement("p");
-    status.className = "context-preview-feedback";
+    status.className = "detail-feedback";
     showFeedback(status, note, content === undefined);
     section.append(status);
   }
@@ -86,7 +87,7 @@ export class ContextPreviewDialog {
       const session = this.#session;
       if (session) void this.#load(session, this.#plan.value || undefined);
     });
-    this.#rules.addEventListener("keydown", event => this.#navigateRules(event));
+    this.#rules.addEventListener("keydown", navigateDetailTabs);
   }
 
   open(input: ContextPreviewInput, title: string, unsaved: boolean, draftFeedback?: string): void {
@@ -94,7 +95,7 @@ export class ContextPreviewDialog {
     this.#session = session;
     this.#selectedRuleId = undefined;
     const overall = input.itemId === undefined;
-    this.#dialog.dataset.mode = overall ? "overall" : "single";
+    this.#dialog.classList.toggle("detail-dialog-wide", overall);
     this.#title.textContent = title;
     this.#rules.hidden = !overall;
     this.#plan.replaceChildren(new Option("请选择定时计划", ""));
@@ -152,19 +153,6 @@ export class ContextPreviewDialog {
     }
   }
 
-  #navigateRules(event: KeyboardEvent): void {
-    const tabs = [...this.#rules.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
-    const index = tabs.findIndex(tab => tab === event.target);
-    if (index < 0) return;
-    const offsets: Record<string, number> = { ArrowUp: -1, ArrowDown: 1, Home: -index, End: tabs.length - 1 - index };
-    const offset = offsets[event.key];
-    if (offset === undefined) return;
-    event.preventDefault();
-    const next = tabs[(index + offset + tabs.length) % tabs.length];
-    next?.focus();
-    next?.click();
-  }
-
   #render(preview: ContextPreview, session: PreviewSession): void {
     const { input, unsaved, draftFeedback } = session;
     const scheduled = input.usage === "scheduled-task";
@@ -193,7 +181,7 @@ export class ContextPreviewDialog {
       const label = section?.displayName ?? "整体组装";
       const tab = document.createElement("button");
       tab.type = "button";
-      tab.className = "context-preview-tab";
+      tab.className = section ? "detail-tab" : "detail-tab detail-tab-primary";
       tab.id = section ? `context-preview-tab-rule-${section.id}` : "context-preview-tab-overall";
       tab.setAttribute("role", "tab");
       tab.setAttribute("aria-label", label);
@@ -212,11 +200,7 @@ export class ContextPreviewDialog {
       tab.addEventListener("click", () => {
         if (tab.getAttribute("aria-selected") === "true") return;
         this.#selectedRuleId = section?.id;
-        for (const entry of tabs) {
-          entry.setAttribute("aria-selected", String(entry === tab));
-          entry.tabIndex = entry === tab ? 0 : -1;
-        }
-        this.#pane.setAttribute("aria-labelledby", tab.id);
+        selectDetailTab(tabs, tab, this.#pane);
         if (section) this.#showRule(section, scheduled, notes);
         else this.#showAssembly(preview, scheduled, notes, draftFeedback);
       });

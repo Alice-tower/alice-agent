@@ -15,7 +15,7 @@
 | `ModelSettings` | 管理供应商列表、模型策略和功能使用，通过桌面接驳访问后端。见 [model-settings.ts](../../src/desktop/model-settings.ts) |
 | `WorkspaceSidebar` | 管理右侧工具栏的展开、切换与键盘关闭，将内容可见状态交给各视图。见 [workspace-sidebar.ts](../../src/desktop/workspace-sidebar.ts) |
 | `ContextSettings` | 按用途读取和保存右栏的组装规则，管理设置面板的目录编辑。见 [context-settings.ts](../../src/desktop/context-settings.ts) |
-| `RequestRecords` | 按当前会话展示各轮模型请求，展开时读取完整记录。见 [request-records.ts](../../src/desktop/request-records.ts) |
+| `RequestRecords` | 按当前会话列出模型请求，在详情对话框读取记录和切换轮次。见 [request-records.ts](../../src/desktop/request-records.ts) |
 | `ScheduledTasks` | 管理右侧定时任务页签、倒计时、分页历史、异常红点与手动补发。见 [scheduled-tasks.ts](../../src/desktop/scheduled-tasks.ts) |
 | `ScheduledTaskEditor` | 管理定时规则的新建与编辑表单、目标会话加载与时区校验。见 [scheduled-task-editor.ts](../../src/desktop/scheduled-task-editor.ts) |
 | `ProviderForm` | 管理各协议的连接字段、凭据编辑和连接测试。见 [provider-form.ts](../../src/desktop/provider-form.ts) |
@@ -69,7 +69,9 @@ Markdown 使用打包在客户端内的 Marked 解析与 DOMPurify 清理，不�
 
 ## 请求记录
 
-右侧栏的「请求记录」只显示当前会话中仍有记录的触发消息。展开消息选择某轮，查看当轮的模型策略、组装决策、历史来源、方法、脱敏请求地址和完整请求体，可复制原始 JSON 或放大查看。模型策略读取该轮请求保存的快照，默认折叠。切换会话时重新读取该会话的列表。后端全库保留最近 200 次模型请求。 [存储与保留策略](backend/database.md#model_request_records)
+右侧栏的「请求记录」按当前会话的触发消息列出请求。展开消息后点击一条即可打开详情，可以在标题栏切换同组上一条或下一条请求，并继续查看当前栏目。切换会话时重新读取列表。后端全库保留最近 200 次模型请求。 [存储与保留策略](backend/database.md#model_request_records)
+
+详情左侧可用鼠标或上下方向键切换内容。顶部「请求总览」显示当时的模型策略、参数和脱敏请求地址。「初始组装」列出每条规则的配置和是否加入，带有前置字段或间隔记录的规则可展开，历史来源也在这里查看。「本轮消息与工具」展示该轮的消息顺序、可用工具和带入的工具结果。「原始 JSON」可切换请求体与组装快照，并复制原始请求体。
 
 ## 设置面板
 
