@@ -1,8 +1,13 @@
 import { ApplicationError } from "../api/application-error.ts";
+import type { ScheduledTaskSource } from "../api/scheduled-tasks.ts";
 import type { PersistentChatService } from "../persistent-chat/index.ts";
 import { ModelConfigurationError } from "../provider/index.ts";
 import type { RunService } from "../runs/index.ts";
 import type { ScheduledTaskChats } from "../scheduled-tasks/index.ts";
+
+export function scheduledInputSource({ planName, scheduledAt, retryOfRunId }: Pick<ScheduledTaskSource, "planName" | "scheduledAt" | "retryOfRunId">) {
+  return { scheduledTask: { planName, scheduledAt: new Date(scheduledAt).toISOString(), retry: retryOfRunId !== null } };
+}
 
 export function scheduledChatAdapter(service: RunService, persistentChat: PersistentChatService): ScheduledTaskChats {
   return {
@@ -12,13 +17,7 @@ export function scheduledChatAdapter(service: RunService, persistentChat: Persis
       const input = { requestId: source.runId, text };
       const origin = {
         scheduledTask: source,
-        readInputSource: () => ({
-          scheduledTask: {
-            planName: source.planName,
-            scheduledAt: new Date(source.scheduledAt).toISOString(),
-            retry: source.retryOfRunId !== null,
-          },
-        }),
+        readInputSource: () => scheduledInputSource(source),
       };
       try {
         return scope === "persistent-chat" ? persistentChat.submit(input, origin) : service.submit(scope, input, origin);

@@ -24,6 +24,13 @@ export class PersistentChatService {
     return PersistentChatDetailSchema.parse({ entries: this.#store.entries() });
   }
 
+  contextReaders() {
+    return {
+      readHistory: () => this.#store.contextHistory(),
+      readPreviousInputAt: () => this.#store.latestInputAt(),
+    };
+  }
+
   findRequest(requestId: string): ExecutionSnapshot | undefined {
     const existing = this.#store.findRequest(requestId);
     return existing && ExecutionSnapshotSchema.parse(existing.run);
@@ -47,8 +54,7 @@ export class PersistentChatService {
     const context = this.#context.prepareRun({
       usage: scheduledTask ? "scheduled-task" : "persistent-chat", userMessage: input.text, createdAt: now,
       readInputSource: source?.readInputSource,
-      readHistory: () => this.#store.contextHistory(),
-      readPreviousInputAt: () => this.#store.latestInputAt(),
+      ...this.contextReaders(),
     });
     const run = this.#store.startRun({
       requestId: input.requestId, providerId: provider.id, model: policy.model, policy,

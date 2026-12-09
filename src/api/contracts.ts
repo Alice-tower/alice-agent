@@ -1,7 +1,10 @@
 import { z } from "zod";
+import { MessageTextSchema } from "./message-text.ts";
 import { ScheduledTaskSourceSchema } from "./scheduled-tasks.ts";
 
-export const API_VERSION = 15;
+export { MAX_MESSAGE_TEXT_BYTES, MessageTextSchema } from "./message-text.ts";
+
+export const API_VERSION = 20;
 export const API_VERSION_MISMATCH = "version-mismatch";
 export const CLIENT_HEARTBEAT_INTERVAL_MS = 10_000;
 export const DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS = 30;
@@ -9,14 +12,16 @@ export const DeveloperSettingsSchema = z.strictObject({ clientSessionTimeoutSeco
 export type DeveloperSettings = z.infer<typeof DeveloperSettingsSchema>;
 export const ContextUsageSchema = z.enum(["session-chat", "persistent-chat", "scheduled-task"]);
 export const ContextItemIdSchema = z.string().max(128).regex(/^[a-z][a-z0-9.-]*$/);
+export const ContextCatalogKindSchema = z.enum(["system-prompt", "conversation-history", "user-prefix", "tool"]);
+export const ContextCatalogOrderSchema = z.strictObject({ itemIds: z.array(ContextItemIdSchema).min(1) });
 export const ContextCatalogEditSchema = z.strictObject({
   displayName: z.string().trim().min(1).max(80).refine(value => value.isWellFormed()),
   sortOrder: z.number().int().optional(),
 });
 export const ContextCatalogItemSchema = ContextCatalogEditSchema.extend({
-  id: ContextItemIdSchema, kind: z.enum(["system-prompt", "conversation-history", "user-prefix", "tool"]), description: z.string().optional(),
+  id: ContextItemIdSchema, kind: ContextCatalogKindSchema,
   configType: z.enum(["boolean", "integer", "string"]),
-  sortOrder: ContextCatalogEditSchema.shape.sortOrder.unwrap(), fixedPosition: z.literal("after-system").optional(),
+  sortOrder: ContextCatalogEditSchema.shape.sortOrder.unwrap(),
 });
 export const ContextConfigValueSchema = z.union([z.boolean(), z.number().int(), z.string()]);
 export const ContextSelectionSchema = z.strictObject({ items: z.record(ContextItemIdSchema, ContextConfigValueSchema) });
@@ -194,7 +199,7 @@ export const ConversationDetailSchema = z.object({
 export const PersistentChatEntrySchema = z.object({ text: z.string(), run: ExecutionSnapshotSchema });
 export const PersistentChatDetailSchema = z.object({ entries: z.array(PersistentChatEntrySchema) });
 export const SubmitMessageSchema = z.strictObject({
-  requestId: z.uuid(), text: z.string().trim().min(1).max(32_000),
+  requestId: z.uuid(), text: MessageTextSchema,
 });
 export type ServerInfo = z.infer<typeof ServerInfoSchema>;
 export type Conversation = z.infer<typeof ConversationSchema>;
@@ -204,6 +209,28 @@ export type ChatMessage = z.infer<typeof ChatMessageSchema>;
 export type ExecutionSnapshot = z.infer<typeof ExecutionSnapshotSchema>;
 export type RunSnapshot = z.infer<typeof RunSchema>;
 export type SubmitMessage = z.infer<typeof SubmitMessageSchema>;
+
+const ContextPreviewTargetSchema = ContextProfileSchema.extend({
+  conversationId: ConversationSchema.shape.id.optional(),
+  scheduledPlanId: ScheduledTaskSourceSchema.shape.planId.optional(),
+});
+export const ContextPreviewInputSchema = z.union([
+  ContextPreviewTargetSchema.extend({ itemId: ContextItemIdSchema, userMessage: z.never().optional() }),
+  ContextPreviewTargetSchema.extend({ itemId: z.never().optional(), userMessage: MessageTextSchema.optional() }),
+]);
+export const ContextPreviewSchema = z.strictObject({
+  evaluatedAt: z.number().int().nonnegative(),
+  targetLabel: z.string().optional(),
+  userMessage: z.string().optional(),
+  sections: z.array(ContextCatalogItemSchema.pick({ id: true, kind: true, displayName: true }).extend({
+    value: ContextConfigValueSchema,
+    status: z.enum(["applied", "disabled", "no-content", "target-required", "gap-not-met"]),
+    text: z.string().optional(),
+    lifetime: z.enum(["temporary", "permanent"]).optional(),
+  })),
+});
+export type ContextPreviewInput = z.infer<typeof ContextPreviewInputSchema>;
+export type ContextPreview = z.infer<typeof ContextPreviewSchema>;
 
 export const ModelRequestScopeSchema = z.union([ConversationSchema.shape.id, z.literal("persistent-chat")]);
 export type ModelRequestScope = z.infer<typeof ModelRequestScopeSchema>;

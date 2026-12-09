@@ -5,7 +5,7 @@ import { request as httpRequest } from "node:http";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { API_VERSION, CLIENT_SESSION_HEADER, ClientSessionResultSchema } from "../../src/api/contracts.ts";
+import { API_VERSION, CLIENT_SESSION_HEADER, ClientSessionResultSchema, ContextPreviewSchema, MAX_MESSAGE_TEXT_BYTES } from "../../src/api/contracts.ts";
 import {
   ScheduledTaskPlanPageSchema, ScheduledTaskPlanSchema, ScheduledTaskRunPageSchema, ScheduledTaskSummarySchema,
   ScheduledTaskUpcomingSchema, type ScheduledTaskPlanInput,
@@ -155,6 +155,47 @@ test("API requires bearer authentication, reports version and validates requests
   assert.equal(controlled.requests.length, 0);
 });
 
+test("chat submissions, previews and LLM plans share the UTF-8 input limit", async t => {
+  const controlled = controlledRuntime();
+  const api = await fixture(t, controlled.runtime);
+  await api.models.setUsage("persistent-chat", { primaryPolicyId: api.policy.id });
+  controlled.gate.resolve();
+
+  const conversation = await api.create();
+  const chineseText = "长文".repeat(20_000);
+  const text = chineseText + "\x01".repeat(MAX_MESSAGE_TEXT_BYTES - Buffer.byteLength(chineseText));
+  const overLimit = text + "字";
+  const preview = await api.request("/context/preview", { usage: "session-chat", items: {}, userMessage: text });
+  assert.equal(preview.status, 200);
+  assert.ok(ContextPreviewSchema.parse(await preview.json()).userMessage === text);
+  assert.equal((await api.request("/context/preview", { usage: "session-chat", items: {}, userMessage: overLimit })).status, 400);
+
+  for (const path of [`/conversations/${conversation.id}/messages`, "/persistent-chat/messages"]) {
+    assert.equal((await api.request(path, { ...input(), text: overLimit })).status, 400);
+    const submitted = await api.request(path, { ...input(), text: `\n${text}\n` });
+    assert.equal(submitted.status, 202);
+    await submitted.json();
+  }
+  assert.equal(controlled.requests.length, 2);
+  for (const request of controlled.requests) {
+    const last = request.messages.at(-1);
+    assert.ok(last?.role === "user" && last.content === text);
+  }
+
+  const plan = {
+    name: "长指令", schedule: { kind: "once", at: Date.now() + 60_000, timezone: "Asia/Shanghai" },
+    action: { kind: "llm", text, target: { kind: "persistent-chat" } },
+  } satisfies ScheduledTaskPlanInput;
+  assert.equal((await api.request("/scheduled-tasks/plans", { ...plan, action: { ...plan.action, text: overLimit } })).status, 400);
+  const saved = await api.request("/scheduled-tasks/plans", plan);
+  assert.equal(saved.status, 201);
+  const created = ScheduledTaskPlanSchema.parse(await saved.json());
+  const stored = ScheduledTaskPlanPageSchema.parse(await (await api.request("/scheduled-tasks/plans")).json());
+  assert.equal(stored.total, 1);
+  assert.equal(stored.items[0]?.id, created.id);
+  assert.ok(stored.items[0]?.action.kind === "llm" && stored.items[0].action.text === text);
+});
+
 test("scheduled task routes enforce the client lease, validate plan updates and filter persisted state", async t => {
   const controlled = controlledRuntime();
   const api = await fixture(t, controlled.runtime);
@@ -196,6 +237,7 @@ test("scheduled task routes enforce the client lease, validate plan updates and 
   const edit = {
     ...planInput, name: "每日上午汇总",
     schedule: { kind: "cron", expression: "0 9 * * *", timezone: "Asia/Shanghai" },
+    action: { ...planInput.action, text: "整理材料".repeat(12_000) },
   } satisfies ScheduledTaskPlanInput;
   const editedResponse = await request(`/plans/${created.id}`, "PUT", edit);
   assert.equal(editedResponse.status, 200);
@@ -204,6 +246,7 @@ test("scheduled task routes enforce the client lease, validate plan updates and 
   assert.equal(edited.createdAt, created.createdAt);
   assert.equal(edited.name, edit.name);
   assert.deepEqual(edited.schedule, edit.schedule);
+  assert.deepEqual(edited.action, edit.action);
   assert.ok(edited.nextRunAt !== null && edited.nextRunAt > edited.updatedAt);
   assert.equal(new Date(edited.nextRunAt).getUTCHours(), 1);
 
@@ -281,8 +324,11 @@ test("oversized request bodies return a bounded API error without starting a tas
   const controlled = controlledRuntime();
   const api = await fixture(t, controlled.runtime);
   const conversation = await api.create();
-  const response = await api.request(`/conversations/${conversation.id}/messages`, { ...input(), text: "a".repeat(140_000) });
-  assert.equal(response.status, 413);
+  const standard = await api.request("/conversations", { extra: "a".repeat(128 * 1024) });
+  assert.equal(standard.status, 413);
+  const message = await api.request(`/conversations/${conversation.id}/messages`, { ...input(), text: "a".repeat(2 * 1024 * 1024) });
+  assert.equal(message.status, 413);
+  assert.equal((await message.json()).error.code, "body-too-large");
   assert.equal(controlled.requests.length, 0);
 });
 

@@ -89,7 +89,7 @@
 | `kind` | `TEXT`，必填，取 `system-prompt`、`conversation-history`、`user-prefix` 或 `tool` | 分别对应系统提示词、会话历史、用户消息前置和可用工具。 |
 | `config_type` | `TEXT`，必填，取 `boolean`、`integer` 或 `string` | 目录条目的配置值类型。 |
 | `display_name` | `TEXT`，必填 | 设置和对话侧栏使用的显示名称。 |
-| `sort_order` | `INTEGER`，必填 | 可排序条目按该值升序排列，相同值按 ID 排序。会话历史保留已有数值，显示及组装位置由规则定义固定。 |
+| `sort_order` | `INTEGER`，必填 | 同组条目按该值升序排列，相同值按 ID 排序。 |
 
 ## `scheduled_task_plans`
 

@@ -23,6 +23,12 @@ export class RunService {
   listConversations() { return this.#store.listConversations(); }
   createConversation() { return this.#store.createConversation(); }
   hasConversation(id: string): boolean { return this.#store.runStatus(id) !== undefined; }
+  contextReaders(conversationId: string) {
+    return {
+      readHistory: () => this.#store.contextHistory(conversationId),
+      readPreviousInputAt: () => this.#store.latestInputAt(conversationId),
+    };
+  }
   conversation(id: string) {
     const conversation = this.#store.conversation(id);
     if (!conversation) throw new ApplicationError(404, "not-found", "对话不存在。");
@@ -65,8 +71,7 @@ export class RunService {
     const context = this.#context.prepareRun({
       usage: scheduledTask ? "scheduled-task" : "session-chat", userMessage: input.text, createdAt: now,
       readInputSource: source?.readInputSource,
-      readHistory: () => this.#store.contextHistory(conversationId),
-      readPreviousInputAt: () => this.#store.latestInputAt(conversationId),
+      ...this.contextReaders(conversationId),
     });
     const run = this.#store.startRun({
       conversationId, requestId: input.requestId, providerId: provider.id, model: policy.model, policy,

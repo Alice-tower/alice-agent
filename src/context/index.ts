@@ -1,4 +1,4 @@
-import type { ContextAssembly } from "../api/contracts.ts";
+import type { ContextAssembly, ContextPreview } from "../api/contracts.ts";
 import type { JsonObject, ProviderMessage } from "../provider/index.ts";
 import type { RuntimeServices, RuntimeTool } from "../runtime/index.ts";
 import { runContextRules } from "./rules.ts";
@@ -24,8 +24,6 @@ export interface ContextCatalogItem extends Required<ContextCatalogEdit> {
   id: string;
   kind: keyof typeof catalogKindOrder;
   configType: "boolean" | "integer" | "string";
-  description?: string;
-  fixedPosition?: "after-system";
 }
 
 export interface ContextSelection {
@@ -47,7 +45,7 @@ export type StoredContextProfile = (ContextProfile & { version: 2 }) | LegacyCon
 
 export interface ContextCatalogStore {
   initialize(items: readonly ContextCatalogItem[]): ContextCatalogItem[];
-  update(id: string, edit: Required<ContextCatalogEdit>): void;
+  update(items: readonly Pick<ContextCatalogItem, "id" | "displayName" | "sortOrder">[]): void;
 }
 
 export interface ContextProfileStore {
@@ -76,6 +74,13 @@ interface ContextRunInput {
   readInputSource?: InputSourceReader;
 }
 
+interface ContextPreviewRunInput extends ContextRunInput, ContextSelection {
+  itemId?: string;
+  targetLabel?: string;
+  historyAvailable?: boolean;
+  sourceAvailable?: boolean;
+}
+
 interface PreparedRun extends Pick<RuntimeServices, "tools" | "allowedTools" | "prepareContext"> {
   messages: ProviderMessage[];
   userPrefix?: UserMessagePrefix;
@@ -91,8 +96,8 @@ export class ContextConfigurationError extends Error {
   }
 }
 
-function catalogItem(kind: ContextCatalogItem["kind"], { id, displayName, sortOrder }: Required<ContextCatalogEdit> & { id: string }, description: string, configType: ContextCatalogItem["configType"]): ContextCatalogItem {
-  return { id, kind, displayName, sortOrder, description, configType };
+function catalogItem(kind: ContextCatalogItem["kind"], { id, displayName, sortOrder }: Required<ContextCatalogEdit> & { id: string }, configType: ContextCatalogItem["configType"]): ContextCatalogItem {
+  return { id, kind, displayName, sortOrder, configType };
 }
 
 function validValue(item: ContextCatalogItem, value: ContextConfigValue): boolean {
@@ -126,14 +131,11 @@ export class ContextService {
   async initialize(): Promise<void> {
     const definitions = [
       ...runContextRules.map(rule => ({
-        item: {
-          ...catalogItem(rule.kind, rule, rule.description, typeof rule.defaultValue === "number" ? "integer" : "boolean"),
-          ...(rule.kind === "conversation-history" && { fixedPosition: "after-system" as const }),
-        },
+        item: catalogItem(rule.kind, rule, typeof rule.defaultValue === "number" ? "integer" : "boolean"),
         defaultValue: rule.defaultValue,
       })),
       ...[...this.#tools.values()].map(entry => ({
-        item: catalogItem("tool", entry, [entry.tool.name, entry.tool.description, entry.systemSection].filter(Boolean).join(" · "), "boolean"),
+        item: catalogItem("tool", entry, "boolean"),
         defaultValue: entry.enabledByDefault ?? false,
       })),
     ];
@@ -188,8 +190,7 @@ export class ContextService {
 
   catalog(): ContextCatalogItem[] {
     return [...this.#catalog.values()].sort((a, b) => catalogKindOrder[a.kind] - catalogKindOrder[b.kind]
-      || Number(Boolean(a.fixedPosition)) - Number(Boolean(b.fixedPosition))
-      || (a.fixedPosition ? 0 : a.sortOrder - b.sortOrder) || a.id.localeCompare(b.id, "en"))
+      || a.sortOrder - b.sortOrder || a.id.localeCompare(b.id, "en"))
       .map(item => ({ ...item }));
   }
 
@@ -200,13 +201,29 @@ export class ContextService {
   editCatalogItem(id: string, edit: ContextCatalogEdit): ContextCatalogItem {
     const existing = this.#catalog.get(id);
     if (!existing) throw new ContextConfigurationError(404, "上下文目录项不存在。");
-    if (existing.fixedPosition && edit.sortOrder !== undefined) {
-      throw new ContextConfigurationError(400, "会话历史固定在系统提示之后，可修改显示名称。");
-    }
     const next = { ...existing, displayName: edit.displayName, sortOrder: edit.sortOrder ?? existing.sortOrder };
-    this.#catalogStore.update(id, { displayName: next.displayName, sortOrder: next.sortOrder });
+    this.#catalogStore.update([next]);
     this.#catalog.set(id, next);
     return { ...next };
+  }
+
+  reorderCatalog(kind: ContextCatalogItem["kind"], itemIds: readonly string[]): ContextCatalogItem[] {
+    const catalog = this.catalog();
+    const group = catalog.filter(item => item.kind === kind);
+    const invalidOrder = "排序必须包含同一分组的全部目录项，每项只能出现一次。";
+    if (itemIds.length !== group.length) throw new ContextConfigurationError(400, invalidOrder);
+    if (group.every((item, index) => item.id === itemIds[index])) return catalog;
+
+    const remaining = new Map(group.map(item => [item.id, item]));
+    const updated = itemIds.map((id, index) => {
+      const item = remaining.get(id);
+      if (!item) throw new ContextConfigurationError(400, invalidOrder);
+      remaining.delete(id);
+      return { ...item, sortOrder: index + 1 };
+    });
+    this.#catalogStore.update(updated);
+    for (const item of updated) this.#catalog.set(item.id, item);
+    return this.catalog();
   }
 
   profile(usage: ContextUsage): ContextProfile {
@@ -221,15 +238,9 @@ export class ContextService {
   saveProfile(usage: ContextUsage, selection: ContextSelection): Promise<ContextProfile> {
     const items = { ...selection.items };
     const save = this.#pending.then(async () => {
-      const values = this.profile(usage).items;
-      for (const [id, value] of Object.entries(items)) {
-        const item = this.#catalog.get(id);
-        if (!item || !Object.hasOwn(values, id) || !validValue(item, value)) {
-          throw new ContextConfigurationError(400, "当前用途的上下文条目不存在或配置值无效。");
-        }
-      }
+      const values = this.#selectionValues(usage, items);
       const next = this.#profiles.map(profile => profile.usage === usage
-        ? { usage, items: { ...profile.items, ...values, ...items } } : profile);
+        ? { usage, items: { ...profile.items, ...values } } : profile);
       await this.#profileStore.save(next);
       this.#profiles = next;
       return this.profile(usage);
@@ -238,22 +249,36 @@ export class ContextService {
     return save;
   }
 
-  prepareRun({ usage, readHistory, readPreviousInputAt, userMessage, createdAt, readInputSource }: ContextRunInput): PreparedRun {
+  #selectionValues(usage: ContextUsage, selection: ContextSelection["items"]): ContextSelection["items"] {
     const { items } = this.profile(usage);
+    for (const [id, value] of Object.entries(selection)) {
+      const item = this.#catalog.get(id);
+      if (!item || !Object.hasOwn(items, id) || !validValue(item, value)) {
+        throw new ContextConfigurationError(400, "当前用途的上下文条目不存在或配置值无效。");
+      }
+      items[id] = value;
+    }
+    return items;
+  }
+
+  #assemble(
+    { readHistory, readPreviousInputAt, userMessage, createdAt, readInputSource }: ContextRunInput,
+    items: ContextSelection["items"],
+    { historyAvailable = true, sourceAvailable = true, itemId }: Pick<ContextPreviewRunInput, "historyAvailable" | "sourceAvailable" | "itemId"> = {},
+  ) {
     const catalog = this.catalog();
-    const rules = catalog.map(item => this.#runRules.get(item.id)).filter(rule => rule !== undefined);
+    const rules = catalog.filter(item => itemId === undefined || item.id === itemId)
+      .map(item => this.#runRules.get(item.id)).filter(rule => rule !== undefined);
     const selectedTools = catalog.filter(item => items[item.id] === true).map(item => this.#tools.get(item.id)).filter(tool => tool !== undefined);
-    const { messages: history, runs: historyRuns } = rules.some(rule => rule.kind === "conversation-history" && items[rule.id] === true)
+    const history = historyAvailable && rules.some(rule => rule.kind === "conversation-history" && items[rule.id] === true)
       ? readHistory() : { messages: [], runs: [] };
     const systemSections = rules.filter(rule => rule.kind === "system-prompt")
       .filter(rule => items[rule.id] === true)
       .map(rule => ({ id: rule.id, text: rule.systemSection(selectedTools) }))
       .filter(section => section.text);
-    const systemPrompt = systemSections.map(section => section.text).join("\n\n");
-    const systemMessages: ProviderMessage[] = systemPrompt ? [{ role: "system", content: systemPrompt }] : [];
-    const prefixRules = rules.filter(rule => rule.kind === "user-prefix");
+    const prefixRules = sourceAvailable ? rules.filter(rule => rule.kind === "user-prefix") : [];
     const checksInputGap = prefixRules.some(rule => items[rule.id] === 3 || items[rule.id] === 4);
-    const previousInputAt = checksInputGap ? readPreviousInputAt() : undefined;
+    const previousInputAt = checksInputGap && historyAvailable ? readPreviousInputAt() : undefined;
     const elapsedMs = previousInputAt === undefined ? undefined : createdAt - previousInputAt;
     const afterInputGap = elapsedMs !== undefined && elapsedMs > inputGapThresholdMs;
     const userPrefix: UserMessagePrefix = { temporary: [], permanent: [] };
@@ -267,12 +292,77 @@ export class ContextService {
         userPrefix[lifetime].push({ ruleId: rule.id, position: position++, data });
       }
     }
-    const parts = [...userPrefix.temporary, ...userPrefix.permanent];
+    const parts = [...userPrefix.temporary, ...userPrefix.permanent].sort((a, b) => a.position - b.position);
+    return {
+      catalog, history, systemSections, selectedTools, userPrefix, parts, afterInputGap,
+      inputGap: checksInputGap ? { thresholdMs: inputGapThresholdMs, previousInputAt, elapsedMs } : undefined,
+      userMessage: formatUserMessage(userMessage, parts),
+    };
+  }
+
+  preview(input: ContextPreviewRunInput): ContextPreview {
+    const { usage, itemId, createdAt, targetLabel, historyAvailable = true, sourceAvailable = true } = input;
+    const items = this.#selectionValues(usage, input.items);
+    if (itemId !== undefined && !Object.hasOwn(items, itemId)) {
+      throw new ContextConfigurationError(404, "上下文目录项不存在。");
+    }
+    const { catalog, history, systemSections, selectedTools, userPrefix, parts, afterInputGap, userMessage } =
+      this.#assemble(input, items, { historyAvailable, sourceAvailable, itemId });
+    const sections = catalog.filter(item => itemId === undefined || item.id === itemId)
+      .map(({ id, kind, displayName }): ContextPreview["sections"][number] => {
+        const value = items[id];
+        if (value === undefined) throw new Error(`Missing context value for ${id}.`);
+        const section = { id, kind, displayName, value };
+        if (value === false || value === 0) return { ...section, status: "disabled" };
+
+        switch (kind) {
+          case "system-prompt": {
+            const text = systemSections.find(part => part.id === id)?.text;
+            if (text) return { ...section, status: "applied", text };
+            break;
+          }
+          case "conversation-history":
+            if (!historyAvailable) return { ...section, status: "target-required" };
+            if (history.messages.length > 0) return { ...section, status: "applied", text: JSON.stringify(history.messages, null, 2) };
+            break;
+          case "user-prefix": {
+            if (!sourceAvailable) return { ...section, status: "target-required" };
+            if ((value === 3 || value === 4) && !afterInputGap) {
+              return { ...section, status: historyAvailable ? "gap-not-met" : "target-required" };
+            }
+            const part = parts.find(part => part.ruleId === id);
+            if (part) return {
+              ...section, status: "applied", text: JSON.stringify(part.data, null, 2),
+              lifetime: userPrefix.temporary.includes(part) ? "temporary" : "permanent",
+            };
+            break;
+          }
+          case "tool": {
+            const tool = selectedTools.find(entry => entry.id === id)?.tool;
+            if (tool) {
+              const { name, description, parameters } = tool;
+              return { ...section, status: "applied", text: JSON.stringify({ name, description, parameters }, null, 2) };
+            }
+          }
+        }
+        return { ...section, status: "no-content" };
+      });
+    return {
+      evaluatedAt: createdAt, targetLabel, sections,
+      ...(itemId === undefined && userMessage && { userMessage }),
+    };
+  }
+
+  prepareRun(input: ContextRunInput): PreparedRun {
+    const { items } = this.profile(input.usage);
+    const { catalog, history, systemSections, selectedTools, userPrefix, parts, inputGap, userMessage } = this.#assemble(input, items);
+    const systemPrompt = systemSections.map(section => section.text).join("\n\n");
+    const systemMessages: ProviderMessage[] = systemPrompt ? [{ role: "system", content: systemPrompt }] : [];
     const applied = new Set([
       ...systemSections.map(section => section.id), ...parts.map(part => part.ruleId), ...selectedTools.map(tool => tool.id),
     ]);
     return {
-      messages: [...systemMessages, ...history, { role: "user", content: formatUserMessage(userMessage, parts) }],
+      messages: [...systemMessages, ...history.messages, { role: "user", content: userMessage }],
       userPrefix: parts.length ? userPrefix : undefined,
       tools: selectedTools.map(({ tool }) => tool),
       allowedTools: selectedTools.map(({ tool }) => tool.name),
@@ -280,14 +370,14 @@ export class ContextService {
         rules: catalog.map(({ id, kind, displayName }) => {
           const value = items[id];
           if (value === undefined) throw new Error(`Missing context value for ${id}.`);
-          return { id, kind, displayName, value, applied: kind === "conversation-history" ? history.length > 0 : applied.has(id) };
+          return { id, kind, displayName, value, applied: kind === "conversation-history" ? history.messages.length > 0 : applied.has(id) };
         }),
-        historyMessages: history.length,
-        historyRuns,
-        userPrefix: parts.toSorted((a, b) => a.position - b.position).map(({ ruleId, data }) => ({
+        historyMessages: history.messages.length,
+        historyRuns: history.runs,
+        userPrefix: parts.map(({ ruleId, data }) => ({
           ruleId, data, lifetime: userPrefix.temporary.some(part => part.ruleId === ruleId) ? "temporary" : "permanent",
         })),
-        ...(checksInputGap && { inputGap: { thresholdMs: inputGapThresholdMs, previousInputAt, elapsedMs } }),
+        ...(inputGap && { inputGap }),
       },
     };
   }

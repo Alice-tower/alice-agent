@@ -37,21 +37,20 @@
   </dialog>
   <dialog id="settings-dialog" data-testid="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
     <header class="settings-header">
-      <div><h1 id="settings-title">设置</h1><p>管理 Alice 的连接与工作方式</p></div>
+      <h1 id="settings-title">设置</h1>
       <button id="close-settings" data-testid="close-settings" class="close-settings" type="button" aria-label="关闭设置">×</button>
     </header>
     <div class="settings-layout">
       <nav id="settings-nav" class="settings-nav" aria-label="设置分类">
-        <span class="settings-nav-label">连接</span>
         <button type="button" data-section="backend" aria-controls="settings-backend" aria-current="page">后端连接</button>
-        <span class="settings-nav-label">助手</span>
         <button type="button" data-section="models" aria-controls="settings-models">模型服务</button>
         <button type="button" data-section="context" aria-controls="settings-context">上下文目录</button>
-        <button type="button" data-section="memory" aria-controls="settings-memory">记忆 <small>待开放</small></button>
-        <span class="settings-nav-label">接入</span>
-        <button type="button" data-section="channels" aria-controls="settings-channels">平台接入 <small>待开放</small></button>
-        <span class="settings-nav-label">开发</span>
         <button type="button" data-section="developer" aria-controls="settings-developer">开发者选项</button>
+        <details class="settings-planned-nav">
+          <summary>待开放</summary>
+          <button type="button" data-section="memory" aria-controls="settings-memory">记忆</button>
+          <button type="button" data-section="channels" aria-controls="settings-channels">平台接入</button>
+        </details>
       </nav>
       <div class="settings-content">
         <section id="settings-backend" aria-labelledby="settings-backend-title">
@@ -143,9 +142,20 @@
           <div class="settings-note"><p>供应商、模型策略和功能使用配置均保存在当前后端。密钥不会回显。</p></div>
         </section>
         <section id="settings-context" aria-labelledby="settings-context-title" hidden>
-          <div class="settings-section-heading"><h2 id="settings-context-title" tabindex="-1">上下文目录</h2><p>显示名称和排序适用于普通对话和常驻对话。每组内可排序的项目按排序值从小到大排列。</p></div>
-          <p id="context-catalog-feedback" class="provider-feedback" role="status" hidden></p>
-          <div id="context-catalog" class="context-catalog" data-testid="context-catalog"></div>
+          <div class="settings-section-heading context-catalog-heading">
+            <h2 id="settings-context-title" tabindex="-1">上下文目录</h2>
+            <p>拖动调整同组条目的顺序。</p>
+          </div>
+          <p id="context-catalog-feedback" class="context-catalog-feedback" role="status" hidden></p>
+          <fieldset id="context-catalog" class="context-catalog" data-testid="context-catalog" aria-labelledby="settings-context-title">
+            <div class="context-catalog-tabs" role="tablist" aria-label="目录分类">
+              <button id="context-rules-tab" role="tab" type="button" aria-controls="context-rules-panel" aria-selected="true">规则</button>
+              <button id="context-tools-tab" role="tab" type="button" aria-controls="context-tools-panel" aria-selected="false" tabindex="-1">工具</button>
+            </div>
+            <div id="context-rules-panel" role="tabpanel" aria-labelledby="context-rules-tab"></div>
+            <div id="context-tools-panel" role="tabpanel" aria-labelledby="context-tools-tab" hidden></div>
+            <span id="context-sort-status" class="context-sort-status" role="status"></span>
+          </fieldset>
         </section>
         <section id="settings-memory" aria-labelledby="settings-memory-title" hidden>
           <div class="settings-section-heading"><h2 id="settings-memory-title" tabindex="-1">记忆</h2><p>管理 Alice 长期记住的信息。</p></div>
@@ -221,16 +231,22 @@
         <div class="context-profile-target">
           <label for="context-profile-usage">规则用途</label>
           <select id="context-profile-usage" aria-describedby="context-scope"></select>
-          <p id="context-scope" data-testid="context-scope" class="context-scope"></p>
-        </div>
-        <div class="context-included">
-          <h3>自动包含</h3>
-          <p>本次输入。调用工具后，续轮会带上本次任务的工具请求和结果。</p>
+          <div class="context-scope-row">
+            <p id="context-scope" data-testid="context-scope" class="context-scope"></p>
+            <button class="context-included-help" type="button" aria-label="自动包含" aria-describedby="context-included-tip">?</button>
+            <div id="context-included-tip" class="context-included-tip" role="tooltip">
+              <strong aria-hidden="true">自动包含</strong>
+              <p>本次输入。调用工具后，续轮会带上本次任务的工具请求和结果。</p>
+            </div>
+          </div>
         </div>
         <form id="context-profile-form">
           <div id="context-choices"></div>
           <p id="context-profile-feedback" data-testid="context-profile-feedback" class="provider-feedback" role="status" hidden></p>
-          <button id="save-context-profile" data-testid="save-context-profile" class="settings-primary" type="submit" disabled>保存配置</button>
+          <div class="context-profile-actions">
+            <button id="save-context-profile" data-testid="save-context-profile" class="settings-primary" type="submit" disabled>保存配置</button>
+            <button id="open-context-preview" class="settings-secondary" type="button" disabled>整体预览</button>
+          </div>
         </form>
         <p class="context-model-note">模型和生成参数在「设置 → 模型服务」中配置。</p>
       </div>
@@ -325,7 +341,7 @@
             <select id="scheduled-plan-session" required></select>
           </fieldset>
           <label for="scheduled-plan-input">指令</label>
-          <textarea id="scheduled-plan-input" rows="4" maxlength="32000" required></textarea>
+          <textarea id="scheduled-plan-input" rows="4" required></textarea>
         </fieldset>
       </fieldset>
       <p id="scheduled-plan-feedback" class="provider-feedback" role="status" hidden></p>
@@ -346,6 +362,26 @@
       <form method="dialog"><button class="settings-secondary" type="submit">关闭</button></form>
     </div>
     <div id="request-record-dialog-content"></div>
+  </dialog>
+  <dialog id="context-preview-dialog" class="context-preview-dialog" aria-labelledby="context-preview-title">
+    <header class="context-preview-header">
+      <h2 id="context-preview-title">整体预览</h2>
+      <div class="context-preview-actions">
+        <div id="context-preview-plan-field" class="context-preview-plan" hidden>
+          <label for="context-preview-plan">定时计划</label>
+          <select id="context-preview-plan"></select>
+        </div>
+        <button id="close-context-preview" class="settings-secondary" type="button" autofocus>关闭</button>
+      </div>
+    </header>
+    <div class="context-preview-layout">
+      <div id="context-preview-rules" class="context-preview-rules" role="tablist" aria-label="组装内容" aria-orientation="vertical" hidden></div>
+      <div id="context-preview-pane" class="context-preview-pane" tabindex="0">
+        <p id="context-preview-plan-feedback" class="context-preview-feedback" role="status" hidden></p>
+        <p id="context-preview-feedback" class="context-preview-feedback" role="status" hidden></p>
+        <div id="context-preview-content"></div>
+      </div>
+    </div>
   </dialog>
   </div>
   <script src="renderer.js"></script>

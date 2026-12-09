@@ -126,7 +126,7 @@ for (const version of [5, 6, 7]) {
       ]);
       const items = migrated.contextCatalog.initialize([history, prefix, clock]);
       assert.deepEqual(items, version === 5 ? [history, clock, prefix] : [customHistory, retired, customClock, prefix]);
-      migrated.contextCatalog.update(history.id, { displayName: customHistory.displayName, sortOrder: customHistory.sortOrder });
+      migrated.contextCatalog.update([customHistory]);
     } finally { migrated.close(); }
 
     const reopened = openSqliteStorage(path);
@@ -142,6 +142,17 @@ for (const version of [5, 6, 7]) {
     } finally { db.close(); }
   });
 }
+
+test("updating a batch of context items rolls back earlier rows if any item is missing", t => {
+  const storage = openSqliteStorage(":memory:");
+  t.after(() => storage.close());
+  const first = { id: "rule.first", kind: "system-prompt", configType: "boolean", displayName: "First", sortOrder: 0 } as const;
+  const second = { ...first, id: "rule.second", displayName: "Second", sortOrder: 10 };
+  const store = storage.contextCatalog;
+  store.initialize([first, second]);
+  assert.throws(() => store.update([{ ...first, sortOrder: 2 }, { ...second, id: "rule.missing", sortOrder: 1 }]), /does not exist/);
+  assert.deepEqual(store.initialize([]), [first, second]);
+});
 
 test("unsupported old databases are rejected without modification", async t => {
   const path = await databasePath(t);

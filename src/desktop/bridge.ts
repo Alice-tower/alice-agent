@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { RunIdSchema } from "../api/contracts.ts";
 import type { DeveloperSettings, ModelSettings, ModelPolicyInput, ModelPolicy, ModelUsage, ModelUsageInput, Conversation, ConversationDetail, ExecutionSnapshot, PersistentChatDetail, ProviderDetails, ProviderInput, ProviderTestInput, RunSnapshot, ServerInfo, SubmitMessage } from "../api/contracts.ts";
-import type { ContextCatalogEdit, ContextCatalogItem, ContextProfile, ContextSelection, ContextUsage } from "../api/contracts.ts";
+import type { ContextCatalogEdit, ContextCatalogItem, ContextPreview, ContextPreviewInput, ContextProfile, ContextSelection, ContextUsage } from "../api/contracts.ts";
 import type { ModelRequestDetail, ModelRequestGroup, ModelRequestScope } from "../api/contracts.ts";
 import type { ScheduledTaskPlan, ScheduledTaskPlanInput, ScheduledTaskPlanPage, ScheduledTaskPlanQuery, ScheduledTaskRun, ScheduledTaskRunPage, ScheduledTaskRunQuery, ScheduledTaskSummary, ScheduledTaskUpcoming } from "../api/scheduled-tasks.ts";
 
@@ -29,8 +29,10 @@ export interface DesktopBridge {
   saveDeveloperSettings(input: DeveloperSettings): Promise<BridgeResult<DeveloperSettings>>;
   contextCatalog(): Promise<BridgeResult<ContextCatalogItem[]>>;
   saveContextCatalogItem(id: string, input: ContextCatalogEdit): Promise<BridgeResult<ContextCatalogItem>>;
+  saveContextCatalogOrder(kind: ContextCatalogItem["kind"], itemIds: string[]): Promise<BridgeResult<ContextCatalogItem[]>>;
   contextProfile(usage: ContextUsage): Promise<BridgeResult<ContextProfile>>;
   saveContextProfile(usage: ContextUsage, input: ContextSelection): Promise<BridgeResult<ContextProfile>>;
+  contextPreview(input: ContextPreviewInput): Promise<BridgeResult<ContextPreview>>;
   modelSettings(): Promise<BridgeResult<ModelSettings>>;
   savePolicy(input: ModelPolicyInput, id?: string): Promise<BridgeResult<ModelPolicy>>;
   deletePolicy(id: string): Promise<BridgeResult<Record<string, never>>>;

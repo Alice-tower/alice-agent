@@ -17,9 +17,10 @@ import { mockContext } from "../backend/context-fixture.ts";
 import { createBackendServer } from "../../src/backend/index.ts";
 import { scheduledChatAdapter } from "../../src/backend/scheduled-chat.ts";
 import { ScheduledTaskService } from "../../src/scheduled-tasks/index.ts";
-import { API_VERSION, type ConversationDetail } from "../../src/api/contracts.ts";
+import { API_VERSION, MAX_MESSAGE_TEXT_BYTES, type ConversationDetail } from "../../src/api/contracts.ts";
 
 const exampleCode = `const 中文 = '<tag> & "value"';\nconsole.log('${"long-code-".repeat(22)}');\n`;
+const oversizedMessage = "长".repeat(Math.floor(MAX_MESSAGE_TEXT_BYTES / Buffer.byteLength("长")) + 1);
 const toolPreview = ["正在读取后端时间。", "", "| 宽内容 |\n| --- |\n| " + "preview-column-".repeat(40) + " |", "", "```typescript\n" + exampleCode + "```"].join("\n");
 const formattedAnswer = [
   "后端时间已读取，今天剩余时间已计算。", "", "## 计算结果", "",
@@ -225,8 +226,14 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await planDialog.getByLabel("Cron 表达式").fill("0 9 * * *");
   await planDialog.getByLabel("时区", { exact: true }).fill("Asia/Shanghai");
   await planDialog.getByLabel("执行类型").selectOption("llm");
-  await planDialog.getByLabel("指令").fill("生成一份摘要");
-  await planDialog.getByRole("button", { name: "保存规则" }).click();
+  const instruction = planDialog.getByLabel("指令");
+  const savePlan = planDialog.getByRole("button", { name: "保存规则" });
+  await instruction.fill(oversizedMessage);
+  await savePlan.click();
+  await planDialog.getByRole("status").filter({ hasText: "256 KiB" }).waitFor();
+  const longInstruction = "生成一份摘要\n" + "资料".repeat(24_000);
+  await instruction.fill(longInstruction);
+  await savePlan.click();
   await planDialog.waitFor({ state: "hidden" });
   await planPanel.getByRole("combobox", { name: "按执行类型筛选" }).selectOption("llm");
   await planPanel.getByRole("heading", { name: "每日生成摘要" }).waitFor();
@@ -254,7 +261,13 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   const contextOption = (name: string) => contextDrawer().getByRole("checkbox", { name, exact: true });
   const contextGroups = ["系统提示词", "会话历史", "用户消息前置", "可用工具"] as const;
   const contextGroup = (name: typeof contextGroups[number]) => contextDrawer().getByRole("group", { name, exact: true });
-  const automaticDescription = () => contextDrawer().locator(".context-included p").innerText();
+  const automaticHelp = contextDrawer().getByRole("button", { name: "自动包含", exact: true });
+  const automaticTip = contextDrawer().getByRole("tooltip", { includeHidden: true });
+  const overallPreview = contextDrawer().getByRole("button", { name: "整体预览", exact: true });
+  const overallDialog = page.getByRole("dialog", { name: "整体预览", exact: true });
+  const previewRules = overallDialog.getByRole("tablist", { name: "组装内容", exact: true });
+  const previewTab = (name: string) => previewRules.getByRole("tab", { name, exact: true });
+  const rulePreview = (name: string) => contextDrawer().getByRole("button", { name: `预览${name}`, exact: true });
   const contextChoices = () => contextDrawer().locator("#context-choices").textContent();
   const systemPromptOrder = () => contextGroup("系统提示词").getByRole("checkbox").evaluateAll(inputs => inputs.map(input => (input as HTMLInputElement).value));
   const inputSource = () => contextGroup("用户消息前置").getByRole("checkbox", { name: "输入来源", exact: true });
@@ -267,30 +280,83 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.deepEqual(await rulesUsage().locator("option").allTextContents(), ["普通对话", "常驻对话", "定时任务"]);
   assert.equal(await rulesUsage().inputValue(), "session-chat");
   assert.equal(await page.getByTestId("context-scope").innerText(), "适用于所有普通对话");
-  assert.ok(await contextDrawer().getByRole("heading", { name: "自动包含" }).isVisible());
-  const sharedAutomaticDescription = "本次输入。调用工具后，续轮会带上本次任务的工具请求和结果。";
-  assert.equal(await automaticDescription(), sharedAutomaticDescription);
+  assert.ok(!await automaticTip.isVisible());
+  await automaticHelp.hover();
+  assert.equal(await automaticTip.locator("p").innerText(), "本次输入。调用工具后，续轮会带上本次任务的工具请求和结果。");
+  await automaticTip.hover();
+  assert.ok(await automaticTip.isVisible());
+  await rulesUsage().hover();
+  assert.ok(!await automaticTip.isVisible());
+  await rulesUsage().focus();
+  await page.keyboard.press("Tab");
+  assert.ok(await automaticHelp.evaluate(button => button === document.activeElement));
+  assert.ok(await automaticTip.isVisible());
+  await page.keyboard.press("Shift+Tab");
+  assert.ok(!await automaticTip.isVisible());
   assert.ok(await contextDrawer().getByText(/设置 → 模型服务/).isVisible());
   await contextOption("基础系统提示").waitFor();
   assert.deepEqual(await contextDrawer().locator("legend").allTextContents(), contextGroups);
   assert.deepEqual(await systemPromptOrder(), ["rule.system-prompt", "rule.tool-instructions"]);
-  assert.ok(await contextGroup("系统提示词").getByText("你是用户的私人助理。请用中文简洁回答。", { exact: true }).isVisible());
-  assert.ok(await contextGroup("会话历史").getByText(/固定在系统提示之后/).isVisible());
+  assert.equal(await contextDrawer().locator("#context-choices label small").count(), 0);
   assert.equal(await inputSource().inputValue(), "rule.input-source");
   assert.ok(await inputSource().isChecked());
+  await page.getByTestId("message-input").fill(oversizedMessage);
+  await page.getByTestId("send").click();
+  await page.getByTestId("error").filter({ hasText: "256 KiB" }).waitFor();
+  await rulePreview("基础系统提示").click();
+  const promptDialog = page.getByRole("dialog", { name: "基础系统提示预览", exact: true });
+  await promptDialog.getByText("你是用户的私人助理。请用中文简洁回答。", { exact: true }).waitFor();
+  assert.deepEqual(await promptDialog.getByRole("heading").allTextContents(), ["基础系统提示预览"]);
+  assert.equal(await promptDialog.getByRole("tablist").count(), 0);
+  assert.equal(await promptDialog.getByRole("status").count(), 0);
+  await promptDialog.getByRole("button", { name: "关闭", exact: true }).click();
+  for (const [name, expected] of [
+    ["工具使用说明", /需要当前时间时调用 get_backend_time/],
+    ["会话历史", /打开目标普通对话后可预览/],
+    ["输入来源", /当前条件下没有可加入的内容/],
+    ["消息时间", /当前配置已关闭/],
+    ["查询时间", /"name": "get_backend_time"/],
+  ] as const) {
+    await rulePreview(name).click();
+    const dialog = page.getByRole("dialog", { name: `${name}预览`, exact: true });
+    await dialog.getByText(expected).waitFor();
+    await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  }
+  await overallPreview.click();
+  await overallDialog.getByRole("status").filter({ hasText: "草稿超出了发送上限" }).waitFor();
+  const limitedAssembly = overallDialog.getByRole("tabpanel", { name: "整体组装", exact: true });
+  assert.ok(await limitedAssembly.getByRole("region", { name: "基础系统提示", exact: true }).isVisible());
+  assert.equal(await limitedAssembly.getByRole("region", { name: "用户消息", exact: true }).count(), 0);
+  await overallDialog.getByRole("button", { name: "关闭", exact: true }).click();
+  assert.equal(await page.getByTestId("message-input").inputValue(), oversizedMessage);
+  assert.equal(service.listConversations().length, 0);
+  assert.equal(calls, 0);
   const sharedContextChoices = await contextChoices();
   await rulesUsage().selectOption("persistent-chat");
   await contextOption("基础系统提示").waitFor();
-  assert.equal(await automaticDescription(), sharedAutomaticDescription);
   assert.equal(await contextChoices(), sharedContextChoices);
   assert.ok(await inputSource().isChecked());
   await rulesUsage().selectOption("scheduled-task");
   await contextOption("基础系统提示").waitFor();
   assert.equal(await contextChoices(), sharedContextChoices);
   assert.equal(await page.getByTestId("context-scope").innerText(), "适用于定时触发的 LLM 对话");
-  assert.equal(await automaticDescription(), sharedAutomaticDescription);
+  assert.ok(await automaticHelp.isVisible());
   assert.ok(await inputSource().isChecked());
   assert.ok(!await contextOption("查询时间").isChecked());
+  await rulePreview("输入来源").click();
+  const sourceDialog = page.getByRole("dialog", { name: "输入来源预览", exact: true });
+  await sourceDialog.getByRole("status").filter({ hasText: "选择定时计划后可预览。" }).waitFor();
+  assert.ok(await sourceDialog.getByRole("combobox", { name: "定时计划", exact: true }).isVisible());
+  await sourceDialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await overallPreview.click();
+  const previewPlan = overallDialog.getByRole("combobox", { name: "定时计划", exact: true });
+  await previewTab("输入来源").getByText("选择定时计划后可预览。", { exact: true }).waitFor();
+  assert.ok(await previewTab("输入来源").isDisabled());
+  await previewPlan.selectOption({ label: "每日生成摘要" });
+  const scheduledMessage = overallDialog.getByRole("region", { name: "用户消息", exact: true }).locator("pre");
+  await scheduledMessage.waitFor();
+  assert.equal(await scheduledMessage.textContent(), longInstruction);
+  await overallDialog.getByRole("button", { name: "关闭", exact: true }).click();
   await contextOption("基础系统提示").uncheck();
   await contextOption("会话历史").uncheck();
   await inputSource().uncheck();
@@ -311,12 +377,66 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.equal(await messageTime().inputValue(), "0");
   for (const name of ["基础系统提示", "会话历史", "工具使用说明", "查询时间"]) {
     assert.ok(await contextOption(name).isChecked(), `${name} 应默认启用`);
-    assert.ok(await contextOption(name).evaluate(input => Boolean(document.getElementById(input.getAttribute("aria-describedby") ?? "")?.textContent?.trim())), `${name} 应提供说明`);
   }
   assert.equal(await contextOption("注入当前时间").count(), 0);
   await contextOption("基础系统提示").uncheck();
   await contextOption("会话历史").uncheck();
   await messageTime().selectOption({ label: "临时" });
+  const savedBeforePreview = context.profile("session-chat");
+  const draftText = "预览草稿 <em>原文</em>";
+  await page.getByTestId("message-input").fill(draftText);
+  await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setContentSize(840, 620));
+  await page.waitForFunction(() => innerWidth === 840);
+  await overallPreview.click();
+  await overallDialog.getByText("按未保存的配置预览，保存后生效。", { exact: true }).waitFor();
+  const assemblyPanel = overallDialog.getByRole("tabpanel", { name: "整体组装", exact: true });
+  const ruleListBounds = await previewRules.boundingBox();
+  const assemblyBounds = await assemblyPanel.boundingBox();
+  assert.ok(ruleListBounds && assemblyBounds && ruleListBounds.x + ruleListBounds.width <= assemblyBounds.x);
+  assert.equal(await previewTab("整体组装").getAttribute("aria-selected"), "true");
+  assert.ok(await previewTab("基础系统提示").isDisabled());
+  assert.ok(await previewTab("会话历史").isDisabled());
+  assert.ok(await previewTab("输入来源").isDisabled());
+  assert.equal(await assemblyPanel.getByRole("region", { name: "基础系统提示", exact: true }).count(), 0);
+  await assemblyPanel.getByRole("region", { name: "工具使用说明", exact: true }).getByText(/需要当前时间时调用 get_backend_time/).waitFor();
+  await assemblyPanel.getByRole("region", { name: "查询时间", exact: true }).getByText(/"name": "get_backend_time"/).waitFor();
+  await assemblyPanel.getByRole("region", { name: "消息时间", exact: true }).getByText(/"timestamp":/).waitFor();
+  const assembledUser = assemblyPanel.getByRole("region", { name: "用户消息", exact: true });
+  assert.match(await assembledUser.innerText(), /【系统注入】[\s\S]*"timestamp":[\s\S]*【输入内容】\s*预览草稿 <em>原文<\/em>/);
+  assert.equal(await assembledUser.locator("em").count(), 0);
+  await previewTab("工具使用说明").click();
+  const toolInstructionsPanel = overallDialog.getByRole("tabpanel", { name: "工具使用说明", exact: true });
+  assert.match(await toolInstructionsPanel.locator("pre").innerText(), /需要当前时间时调用 get_backend_time/);
+  assert.equal(await previewTab("工具使用说明").getAttribute("aria-selected"), "true");
+  assert.equal(await previewTab("消息时间").getAttribute("aria-selected"), "false");
+  assert.equal(await assembledUser.count(), 0);
+  await previewTab("工具使用说明").press("ArrowDown");
+  const timePanel = overallDialog.getByRole("tabpanel", { name: "消息时间", exact: true });
+  assert.match(await timePanel.locator("pre").innerText(), /"timestamp":/);
+  assert.equal(await previewTab("消息时间").getAttribute("aria-selected"), "true");
+  await previewTab("消息时间").press("Home");
+  await assembledUser.getByText(/预览草稿/).waitFor();
+  await overallDialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await overallDialog.waitFor({ state: "hidden" });
+  await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setContentSize(1180, 820));
+  await page.waitForFunction(() => innerWidth === 1180);
+
+  await rulePreview("会话历史").click();
+  const disabledHistoryDialog = page.getByRole("dialog", { name: "会话历史预览", exact: true });
+  await disabledHistoryDialog.locator(".context-preview-feedback[data-warning=true]").filter({ hasText: "当前配置已关闭" }).waitFor();
+  assert.equal(await disabledHistoryDialog.locator("pre").count(), 0);
+  await disabledHistoryDialog.getByRole("button", { name: "关闭", exact: true }).click();
+
+  await rulePreview("消息时间").click();
+  const singleDialog = page.getByRole("dialog", { name: "消息时间预览", exact: true });
+  await singleDialog.getByRole("region", { name: "消息时间", exact: true }).getByText(/"timestamp":/).waitFor();
+  assert.equal(await singleDialog.getByRole("region", { name: "工具使用说明", exact: true }).count(), 0);
+  await page.keyboard.press("Escape");
+  await singleDialog.waitFor({ state: "hidden" });
+  assert.ok(await contextDrawer().isVisible());
+  assert.equal(await messageTime().inputValue(), "1");
+  assert.deepEqual(context.profile("session-chat"), savedBeforePreview);
+  assert.equal(calls, 0);
   await saveContext();
   assert.deepEqual(context.profile("session-chat"), {
     usage: "session-chat",
@@ -443,11 +563,14 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.equal(await page.getByTestId("settings-current-url").innerText(), env.ALICE_E2E_URL);
   const settingsNav = page.getByRole("navigation", { name: "设置分类" });
   assert.equal(await settingsNav.getByRole("button", { name: /工具与权限/ }).count(), 0);
+  assert.equal(await settingsNav.getByRole("button", { name: "记忆", exact: true }).count(), 0);
+  await settingsNav.getByText("待开放", { exact: true }).click();
   for (const name of ["模型服务", "记忆", "平台接入"]) {
     await settingsNav.getByRole("button", { name: new RegExp(name) }).click();
     assert.ok(await settingsDialog.getByRole("heading", { name, exact: true }).isVisible());
     assert.ok(!await page.getByTestId("backend-url").isVisible());
   }
+  await settingsNav.getByText("待开放", { exact: true }).click();
   assert.equal(systemPrompts.length, 3);
   for (const prompt of systemPrompts) {
     assert.doesNotMatch(prompt, /当前时间（UTC）：/);
@@ -459,29 +582,88 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.deepEqual(userPrompts, [[prefixedUser], [prefixedUser], [prefixedUser]]);
   await settingsNav.getByRole("button", { name: "上下文目录", exact: true }).click();
   const catalog = page.getByTestId("context-catalog");
-  const editBasePrompt = catalog.getByRole("button", { name: "编辑基础系统提示", exact: true });
+  const rules = catalog.getByRole("tabpanel", { name: "规则" });
+  const ruleTab = catalog.getByRole("tab", { name: "规则", exact: true });
+  const toolTab = catalog.getByRole("tab", { name: "工具", exact: true });
+  const editBasePrompt = rules.getByRole("button", { name: "编辑基础系统提示", exact: true });
   await editBasePrompt.waitFor();
-  assert.deepEqual(await catalog.getByRole("heading", { level: 3 }).allTextContents(), contextGroups);
-  assert.ok(await catalog.getByRole("button", { name: "编辑消息时间", exact: true }).isVisible());
-  assert.equal(await catalog.getByText("注入当前时间", { exact: true }).count(), 0);
-  assert.ok(await catalog.getByText("固定在系统提示之后", { exact: true }).isVisible());
+  assert.equal(await ruleTab.getAttribute("aria-selected"), "true");
+  assert.deepEqual(await rules.getByRole("heading", { level: 3 }).allTextContents(), contextGroups.slice(0, 3));
+  assert.ok(await rules.getByRole("button", { name: "编辑消息时间", exact: true }).isVisible());
+  assert.equal(await rules.getByRole("button", { name: "编辑查询时间", exact: true }).count(), 0);
+  assert.equal(await catalog.locator(".context-sort-value:visible").count(), 0);
+  await mkdir(resolve("tmp/screenshots"), { recursive: true });
+  await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setContentSize(840, 620));
+  await page.waitForFunction(() => innerWidth === 840);
+  assert.ok(await rules.locator(".context-catalog-item").last().evaluate(row =>
+    row.getBoundingClientRect().bottom <= row.closest(".settings-content")!.getBoundingClientRect().bottom));
+  await page.screenshot({ path: resolve("tmp/screenshots/alice-context-rules.png") });
+  await toolTab.click();
+  const toolsPane = catalog.getByRole("tabpanel", { name: "工具" });
+  assert.ok(await toolsPane.getByRole("button", { name: "编辑查询时间", exact: true }).isVisible());
+  assert.equal(await catalog.getByRole("button", { name: "编辑消息时间", exact: true }).count(), 0);
+  assert.ok(await toolsPane.getByRole("button", { name: "调整查询时间的顺序" }).isDisabled());
+  await page.screenshot({ path: resolve("tmp/screenshots/alice-context-tools.png") });
+  await toolTab.press("ArrowLeft");
+  assert.equal(await ruleTab.getAttribute("aria-selected"), "true");
+  await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setContentSize(1180, 820));
+  await page.waitForFunction(() => innerWidth === 1180);
+
+  const dragInstructions = rules.getByRole("button", { name: "调整工具使用说明的顺序", exact: true });
+  const promptRows = rules.getByRole("region", { name: "系统提示词", exact: true }).locator(".context-catalog-item");
+  const historyRow = rules.getByRole("region", { name: "会话历史", exact: true }).locator(".context-catalog-item");
+  const directoryFeedback = page.locator("#context-catalog-feedback");
+  assert.ok(await dragInstructions.evaluate(handle => handle.previousElementSibling?.textContent === "编辑" && (handle as HTMLButtonElement).draggable));
+  const beforeMove = context.catalog();
+  await catalog.evaluate(root => {
+    root.addEventListener("dragover", () => {
+      const values = [...root.querySelectorAll("#context-rules-panel .context-sort-value")];
+      root.dataset.visibleRanksDuringDrag = String(values.filter(value => getComputedStyle(value).visibility === "visible").length);
+    }, { once: true });
+  });
+  const dropBefore = { targetPosition: { x: 12, y: 6 } };
+  await dragInstructions.dragTo(historyRow, dropBefore);
+  assert.equal(await catalog.getAttribute("data-visible-ranks-during-drag"), "5");
+  assert.equal(await catalog.locator(".context-sort-value:visible").count(), 0);
+  assert.deepEqual(context.catalog(), beforeMove);
+  await dragInstructions.press("Space");
+  assert.equal(await catalog.locator(".context-sort-value:visible").count(), 5);
+  await dragInstructions.press("ArrowUp");
+  await page.screenshot({ path: resolve("tmp/screenshots/alice-context-order.png") });
+  await dragInstructions.press("Escape");
+  assert.ok(await settingsDialog.isVisible());
+  assert.equal(await catalog.locator(".context-sort-value:visible").count(), 0);
+  assert.deepEqual(context.catalog(), beforeMove);
+
+  t.mock.method(storage.contextCatalog, "update", () => { throw new Error("simulated sort save failure"); }, { times: 1 });
+  await dragInstructions.dragTo(promptRows.first(), dropBefore);
+  await directoryFeedback.filter({ hasText: "后端暂时无法完成请求" }).waitFor();
+  assert.deepEqual(await promptRows.locator("strong").allTextContents(), ["基础系统提示", "工具使用说明"]);
+  assert.deepEqual(context.catalog(), beforeMove);
+  await dragInstructions.dragTo(promptRows.first(), dropBefore);
+  await directoryFeedback.filter({ hasText: "已保存顺序" }).waitFor();
+  assert.deepEqual(await promptRows.locator("strong").allTextContents(), ["工具使用说明", "基础系统提示"]);
+  assert.deepEqual(context.catalog().filter(item => item.kind === "system-prompt").map(item => [item.id, item.sortOrder]),
+    [["rule.tool-instructions", 1], ["rule.system-prompt", 2]]);
+
   const historyRule = context.catalog().find(item => item.id === "rule.history");
-  assert.equal(historyRule?.fixedPosition, "after-system");
-  await catalog.getByRole("button", { name: "编辑会话历史", exact: true }).click();
-  assert.equal(await catalog.getByRole("spinbutton", { name: "排序" }).count(), 0);
-  await catalog.getByRole("textbox", { name: "显示名称" }).fill("已完成对话历史");
+  await rules.getByRole("button", { name: "编辑会话历史", exact: true }).click();
+  const draftName = catalog.getByRole("textbox", { name: "显示名称" });
+  await draftName.fill("已完成对话历史");
+  t.mock.method(storage.contextCatalog, "update", () => { throw new Error("simulated rename save failure"); }, { times: 1 });
+  await catalog.getByRole("button", { name: "保存", exact: true }).click();
+  await directoryFeedback.filter({ hasText: "后端暂时无法完成请求" }).waitFor();
+  assert.equal(await draftName.inputValue(), "已完成对话历史");
   await catalog.getByRole("button", { name: "保存", exact: true }).click();
   await catalog.getByRole("button", { name: "编辑已完成对话历史", exact: true }).waitFor();
   assert.deepEqual(context.catalog().find(item => item.id === "rule.history"), { ...historyRule, displayName: "已完成对话历史" });
   await editBasePrompt.click();
   await catalog.getByRole("textbox", { name: "显示名称" }).fill("助手基础提示");
-  await catalog.getByRole("spinbutton", { name: "排序" }).fill("5");
   await catalog.getByRole("button", { name: "保存", exact: true }).click();
   await catalog.getByRole("button", { name: "编辑助手基础提示" }).waitFor();
   const basePrompt = context.catalog().find(item => item.id === "rule.system-prompt");
   assert.equal(basePrompt?.displayName, "助手基础提示");
-  assert.equal(basePrompt.sortOrder, 5);
-  assert.ok(basePrompt.description);
+  assert.equal(basePrompt.sortOrder, 2);
   await settingsNav.getByRole("button", { name: "后端连接", exact: true }).click();
   await mkdir(resolve("tmp/screenshots"), { recursive: true });
   await page.screenshot({ path: resolve("tmp/screenshots/alice-settings.png") });
@@ -590,6 +772,14 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.ok(await contextOption("查询时间").isChecked());
   assert.ok(await inputSource().isChecked());
   assert.equal(await messageTime().inputValue(), "3");
+  await contextOption("已完成对话历史").check();
+  await contextDrawer().getByRole("button", { name: "预览已完成对话历史", exact: true }).click();
+  const historyDialog = page.getByRole("dialog", { name: "已完成对话历史预览", exact: true });
+  const historySection = historyDialog.getByRole("region", { name: "已完成对话历史", exact: true });
+  await historySection.getByText(/"role": "tool"/).waitFor();
+  assert.match(await historySection.innerText(), /读取后端当前时间，计算今天还剩多久/);
+  await historyDialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await contextOption("已完成对话历史").uncheck();
   assert.equal(await page.getByTestId("messages").getByText(/模型策略/).count(), 0);
   assert.equal(await page.locator(".message.assistant > .run-notice, .message.assistant > .run-details").count(), 0);
   await sidebarButton("请求记录").click();
@@ -673,7 +863,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
 
 test("Electron discovers scheduled chats and updates open rule cards without reopening a view", { timeout: 45_000 }, async t => {
   const slowInput = "定时发送的长任务";
-  const fastInput = "定时发送的短任务";
+  const fastInput = "定时发送的短任务\n" + "资料".repeat(24_000);
   const newSessionInput = "定时新建会话";
   const registry = new ProviderRegistry([{ protocol: "openai-chat", create: config => ({
     id: config.id, protocol: config.protocol,
@@ -681,6 +871,9 @@ test("Electron discovers scheduled chats and updates open rule cards without reo
     complete: async () => { throw new Error("Expected streaming"); },
     async *stream(request, options) {
       const input = request.messages.at(-1);
+      if (input?.role === "user" && typeof input.content === "string" && input.content.includes("定时发送的短任务")) {
+        assert.ok(input.content.endsWith(fastInput));
+      }
       if (input?.role === "user" && typeof input.content === "string" && input.content.endsWith(slowInput)) {
         const signal = options?.signal;
         assert.ok(signal);
@@ -772,7 +965,9 @@ test("Electron discovers scheduled chats and updates open rule cards without reo
   await card.getByText("已耗尽", { exact: true }).waitFor({ timeout: 12_000 });
   assert.equal(await card.getByRole("button", { name: "暂停" }).count(), 0);
   assert.ok(await unchangedEdit.evaluate(button => document.activeElement === button));
-  await messages.getByText(fastInput, { exact: true }).waitFor({ timeout: 12_000 });
+  const scheduledInput = messages.getByText(/^定时发送的短任务/);
+  await scheduledInput.waitFor({ timeout: 12_000 });
+  assert.ok(await scheduledInput.textContent() === fastInput);
   await messages.getByText("定时任务回复", { exact: true }).waitFor();
   await ordinaryChat.filter({ hasText: newSessionInput }).waitFor();
 });

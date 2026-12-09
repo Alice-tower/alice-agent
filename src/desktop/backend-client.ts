@@ -3,11 +3,11 @@ import {
   API_VERSION, API_VERSION_MISMATCH, CLIENT_HEARTBEAT_INTERVAL_MS, DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS, CLIENT_SESSION_HEADER, ClientSessionResultSchema, DeveloperSettingsSchema,
   ConversationDetailSchema, ConversationSchema, ConversationsSchema, ErrorResponseSchema, ExecutionSnapshotSchema, isRunActive, PersistentChatDetailSchema,
   ModelsSchema, ModelSettingsSchema, ModelPolicyInputSchema, ModelPolicySchema, ModelUsageInputSchema, ProviderInputSchema, ProviderTestInputSchema, ProviderDetailsSchema, ProviderListSchema, RunSchema, ServerInfoSchema, SubmitMessageSchema,
-  ContextCatalogEditSchema, ContextCatalogItemSchema, ContextProfileSchema, ContextSelectionSchema,
+  ContextCatalogEditSchema, ContextCatalogItemSchema, ContextCatalogKindSchema, ContextCatalogOrderSchema, ContextPreviewInputSchema, ContextPreviewSchema, ContextProfileSchema, ContextSelectionSchema,
   ModelRequestDetailSchema, ModelRequestGroupsSchema,
 } from "../api/contracts.ts";
 import type { ClientSessionResult, DeveloperSettings, ExecutionSnapshot, ModelPolicyInput, ModelUsage, ModelUsageInput, ProviderInput, ProviderTestInput, SubmitMessage } from "../api/contracts.ts";
-import type { ContextCatalogEdit, ContextSelection, ContextUsage } from "../api/contracts.ts";
+import type { ContextCatalogEdit, ContextCatalogItem, ContextPreviewInput, ContextSelection, ContextUsage } from "../api/contracts.ts";
 import type { ModelRequestScope } from "../api/contracts.ts";
 import { ScheduledTaskPlanPageSchema, ScheduledTaskPlanSchema, ScheduledTaskRunPageSchema, ScheduledTaskRunSchema, ScheduledTaskSummarySchema, ScheduledTaskUpcomingSchema } from "../api/scheduled-tasks.ts";
 import type { ScheduledTaskPlanInput, ScheduledTaskPlanQuery, ScheduledTaskRunQuery } from "../api/scheduled-tasks.ts";
@@ -239,12 +239,20 @@ export class BackendClient {
     if (item.id !== id) throw new ClientError("后端上下文目录数据不兼容。", "protocol");
     return item;
   }
+  saveContextCatalogOrder(kind: ContextCatalogItem["kind"], itemIds: string[]) {
+    const group = ContextCatalogKindSchema.parse(kind);
+    const input = ContextCatalogOrderSchema.parse({ itemIds });
+    return this.#request(`/context/catalog/groups/${group}`, z.array(ContextCatalogItemSchema), "PUT", input);
+  }
   async contextProfile(usage: ContextUsage, input?: ContextSelection) {
     const profile = await this.#request(`/context/profiles/${usage}`, ContextProfileSchema, input ? "PUT" : "GET", input && ContextSelectionSchema.parse(input));
     if (profile.usage !== usage) throw new ClientError("后端上下文配置数据不兼容。", "protocol");
     return profile;
   }
   saveContextProfile(usage: ContextUsage, input: ContextSelection) { return this.contextProfile(usage, input); }
+  contextPreview(input: ContextPreviewInput) {
+    return this.#request("/context/preview", ContextPreviewSchema, "POST", ContextPreviewInputSchema.parse(input));
+  }
   modelSettings() { return this.#request("/model-settings", ModelSettingsSchema); }
   savePolicy(input: ModelPolicyInput, id?: string) {
     return this.#request(id ? `/model-policies/${encodeURIComponent(id)}` : "/model-policies", ModelPolicySchema, id ? "PUT" : "POST", ModelPolicyInputSchema.parse(input));

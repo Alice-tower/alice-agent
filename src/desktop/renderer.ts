@@ -1,5 +1,5 @@
 import type { DesktopBridge, BridgeResult, ConnectResult, RunReference } from "./bridge.ts";
-import { isRunActive } from "../api/contracts.ts";
+import { isRunActive, MessageTextSchema } from "../api/contracts.ts";
 import type { ChatMessage, DeveloperSettings, Conversation, ExecutionSnapshot, ServerInfo } from "../api/contracts.ts";
 import { reconcileChildren, reuseChild } from "./dom-reconcile.ts";
 import { ModelSettings } from "./model-settings.ts";
@@ -86,7 +86,7 @@ const modelSettings = new ModelSettings(window.alice, async () => {
   }
   catch (error) { showError(error); throw error; }
 }, updateControls);
-const contextSettings = new ContextSettings(window.alice, updateControls);
+const contextSettings = new ContextSettings(window.alice, updateControls, () => ui.input.value.trim());
 const requestRecords = new RequestRecords(window.alice);
 const scheduledTasks = new ScheduledTasks(window.alice, scope => {
   void loadChat(scope === "persistent-chat" ? persistentChat : scope).then(refreshConversations).catch(showError);
@@ -483,7 +483,7 @@ async function loadChat(target: ChatTarget) {
       ui.messages.replaceChildren();
     }
     selected = target;
-    contextSettings.setConversationUsage(target === persistentChat ? "persistent-chat" : "session-chat");
+    contextSettings.setConversationUsage(target === persistentChat ? "persistent-chat" : "session-chat", typeof target === "string" ? target : undefined);
     requestRecords.setScope(target === persistentChat ? "persistent-chat" : target);
     acceptHistory(target, next);
     showError(policyHint());
@@ -697,6 +697,8 @@ async function send(event: SubmitEvent) {
   event.preventDefault();
   const text = ui.input.value.trim();
   if (!connected || !text || policyHint() || sending || loadingChat || isRunActive(currentRun?.status)) return;
+  const message = MessageTextSchema.safeParse(text);
+  if (!message.success) return showError(message.error.issues[0]?.message ?? "消息正文无效。");
   const generation = backendGeneration;
   const revision = draftRevision;
   let target = selected;
@@ -710,7 +712,7 @@ async function send(event: SubmitEvent) {
     const requestId = drafts.get(text)?.requestId ?? crypto.randomUUID();
     drafts.set(text, { requestId, revision });
     pendingSubmits.set(target, drafts);
-    const input = { requestId, text };
+    const input = { requestId, text: message.data };
     const run = await unwrap(target === persistentChat ? window.alice.submitPersistentChat(input) : window.alice.submit(target, input), generation);
     if (run.requestId !== requestId) throw new Error("后端返回的提交结果与请求不匹配。");
     confirmSubmissions(target, [run]);

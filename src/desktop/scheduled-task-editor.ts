@@ -155,7 +155,10 @@ export class ScheduledTaskEditor {
       : { kind: "llm", text: this.#input.value, target: { kind: this.#target.value,
         ...(this.#target.value === "existing-session" && { sessionId: this.#session.value }) } };
     const parsed = ScheduledTaskPlanInputSchema.safeParse({ name: this.#name.value, schedule: this.#scheduleInput(), action });
-    if (!parsed.success) throw new Error("请检查规则名称、触发时间和执行配置。");
+    if (!parsed.success) {
+      const textIssue = parsed.error.issues.find(issue => issue.path[0] === "action" && issue.path[1] === "text");
+      throw new Error(textIssue?.message ?? "请检查规则名称、触发时间和执行配置。");
+    }
     return parsed.data;
   }
 

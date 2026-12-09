@@ -3,14 +3,16 @@ import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { test } from "node:test";
-import { API_VERSION, CLIENT_SESSION_HEADER, ContextCatalogItemSchema, isRunActive, type ExecutionSnapshot } from "../../src/api/contracts.ts";
+import { API_VERSION, CLIENT_SESSION_HEADER, ContextCatalogItemSchema, ContextPreviewSchema, isRunActive, type ContextPreviewInput, type ExecutionSnapshot } from "../../src/api/contracts.ts";
 import { createBackendServer } from "../../src/backend/index.ts";
+import { scheduledChatAdapter } from "../../src/backend/scheduled-chat.ts";
 import { ContextService, formatUserMessage, type StoredContextProfile, type UserMessagePrefixPart } from "../../src/context/index.ts";
 import { BackendClient } from "../../src/desktop/backend-client.ts";
 import { PersistentChatService } from "../../src/persistent-chat/index.ts";
 import { ProviderRegistry, type CompletionRequest } from "../../src/provider/index.ts";
 import { RunService } from "../../src/runs/index.ts";
 import { createPiRuntime } from "../../src/runtime/index.ts";
+import { ScheduledTaskService } from "../../src/scheduled-tasks/index.ts";
 import { FileContextProfileStore, openSqliteStorage } from "../../src/storage/index.ts";
 import { registerBackendTimeTool } from "../../src/tools/index.ts";
 import { mockContext } from "./context-fixture.ts";
@@ -64,13 +66,19 @@ test("context choices reach both chat entry points, stay fixed within a task, an
   const { models } = await memoryModelConfiguration(registry);
   const { policy } = await configureChat(models);
   await models.setUsage("persistent-chat", { primaryPolicyId: policy.id });
-  const context = new ContextService({ catalog: storage.contextCatalog, profiles: new FileContextProfileStore(profilePath), tools: [registerBackendTimeTool()] });
+  const clock = registerBackendTimeTool();
+  const readTime = t.mock.fn(async () => "模拟时间结果");
+  const context = new ContextService({
+    catalog: storage.contextCatalog, profiles: new FileContextProfileStore(profilePath),
+    tools: [{ ...clock, tool: { ...clock.tool, execute: readTime } }],
+  });
   await context.initialize();
   const runtime = createPiRuntime();
   const service = new RunService({ store: storage.chat, models, runtime, context });
   const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, context });
+  const scheduledTasks = new ScheduledTaskService({ store: storage.scheduledTasks, chats: scheduledChatAdapter(service, persistentChat) });
   const token = "context-test-access-token-123";
-  const server = createBackendServer({ token, service, persistentChat, models, context });
+  const server = createBackendServer({ token, service, persistentChat, models, context, scheduledTasks });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   assert.ok(address && typeof address === "object");
@@ -79,7 +87,7 @@ test("context choices reach both chat entry points, stay fixed within a task, an
   t.after(async () => {
     resume.resolve();
     await client.close();
-    await Promise.all([service.stop(), persistentChat.stop()]);
+    await Promise.all([service.stop(), persistentChat.stop(), scheduledTasks.stop()]);
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
     storage.close();
@@ -87,11 +95,17 @@ test("context choices reach both chat entry points, stay fixed within a task, an
   });
   const connected = await client.connect();
   assert.equal(connected.status, "connected");
-  const request = (path: string, data?: unknown) => fetch(`${baseUrl}/api/v${API_VERSION}/context/${path}`, {
-    method: data === undefined ? "GET" : "PUT",
+  const request = (path: string, data?: unknown, method = data === undefined ? "GET" : "PUT") => fetch(`${baseUrl}/api/v${API_VERSION}/context/${path}`, {
+    method,
     headers: { Authorization: `Bearer ${token}`, [CLIENT_SESSION_HEADER]: connected.credential, "Content-Type": "application/json" },
     body: data === undefined ? undefined : JSON.stringify(data),
   });
+  const preview = async (input: ContextPreviewInput) => {
+    const response = await request("preview", input, "POST");
+    const result: unknown = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(result));
+    return ContextPreviewSchema.parse(result);
+  };
   const catalog = await request("catalog");
   assert.equal(catalog.status, 200);
   const items = ContextCatalogItemSchema.array().parse(await catalog.json());
@@ -102,8 +116,7 @@ test("context choices reach both chat entry points, stay fixed within a task, an
     ["tool", timeTool, "boolean"],
   ]);
   assert.equal(items.find(item => item.id === inputSource)?.displayName, "输入来源");
-  assert.equal(items.find(item => item.id === historyRule)?.fixedPosition, "after-system");
-  assert.ok(items.every(item => item.description));
+  assert.equal(items.find(item => item.id === historyRule)?.sortOrder, -10);
   assert.deepEqual(await (await request("profiles/session-chat")).json(), { usage: "session-chat", items: defaults });
   assert.deepEqual(await (await request("profiles/scheduled-task")).json(), { usage: "scheduled-task", items: scheduledDefaults });
   const scheduledSelection = {
@@ -122,19 +135,59 @@ test("context choices reach both chat entry points, stay fixed within a task, an
   ]) {
     assert.equal((await request("profiles/session-chat", invalid)).status, 400);
     assert.equal((await request("profiles/scheduled-task", invalid)).status, 400);
+    assert.equal((await request("preview", { usage: "session-chat", ...invalid }, "POST")).status, 400);
   }
   assert.equal((await request("catalog/tool.missing", { displayName: "不存在", sortOrder: 0 })).status, 404);
-  assert.equal((await request(`catalog/${historyRule}`, { displayName: "会话记录", sortOrder: -100 })).status, 400);
-  const renamedHistory = await request(`catalog/${historyRule}`, { displayName: "会话记录" });
-  assert.equal(renamedHistory.status, 200);
-  assert.equal(ContextCatalogItemSchema.parse(await renamedHistory.json()).displayName, "会话记录");
+  assert.equal((await request(`catalog/${historyRule}`, { displayName: "会话记录", sortOrder: -100.5 })).status, 400);
+  const updatedHistory = await request(`catalog/${historyRule}`, { displayName: "会话记录", sortOrder: -100 });
+  assert.equal(updatedHistory.status, 200);
+  const historyItem = ContextCatalogItemSchema.parse(await updatedHistory.json());
+  assert.equal(historyItem.displayName, "会话记录");
+  assert.equal(historyItem.sortOrder, -100);
   assert.equal((await request(`catalog/${timeTool}`, { displayName: "后台时钟", sortOrder: -30 })).status, 200);
-  const reordered = ContextCatalogItemSchema.array().parse(await (await request("catalog")).json());
-  assert.deepEqual(reordered.map(item => item.id), [systemRule, toolInstructions, historyRule, inputSource, messageTime, timeTool]);
-  assert.equal((await request(`catalog/${toolInstructions}`, { displayName: "工具使用说明", sortOrder: -50 })).status, 200);
-  assert.deepEqual(context.catalog().map(item => item.id), [toolInstructions, systemRule, historyRule, inputSource, messageTime, timeTool]);
-  assert.equal((await request("profiles/session-chat", { items: { ...defaults, [historyRule]: false, [messageTime]: 1 } })).status, 200);
+  const beforeOrder = ContextCatalogItemSchema.array().parse(await (await request("catalog")).json());
+  assert.deepEqual(beforeOrder.map(item => item.id), [systemRule, toolInstructions, historyRule, inputSource, messageTime, timeTool]);
+  const orderPath = "catalog/groups/system-prompt";
+  for (const itemIds of [[toolInstructions, historyRule], [systemRule, systemRule], [systemRule]]) {
+    assert.equal((await request(orderPath, { itemIds })).status, 400);
+    assert.deepEqual(context.catalog(), beforeOrder);
+  }
+  const order = { itemIds: [toolInstructions, systemRule] };
+  const savedOrder = await request(orderPath, order);
+  assert.equal(savedOrder.status, 200);
+  const reordered = ContextCatalogItemSchema.array().parse(await savedOrder.json());
+  assert.deepEqual(reordered.slice(0, 2).map(item => [item.id, item.sortOrder]), [[toolInstructions, 1], [systemRule, 2]]);
+  assert.deepEqual(reordered.slice(2), beforeOrder.slice(2));
+  assert.deepEqual(await (await request(orderPath, order)).json(), reordered);
   const conversation = await client.createConversation();
+  const draft = { ...defaults, [historyRule]: false, [messageTime]: 1 };
+  const previewTarget = { usage: "session-chat" as const, items: draft, conversationId: conversation.id };
+  const previewInput = { ...previewTarget, userMessage: "查时间" };
+  const assembled = await preview(previewInput);
+  assert.deepEqual(assembled.sections.map(section => [section.id, section.status]), [
+    [toolInstructions, "applied"], [systemRule, "applied"], [historyRule, "disabled"],
+    [inputSource, "no-content"], [messageTime, "applied"], [timeTool, "applied"],
+  ]);
+  assert.equal(assembled.userMessage, withTimestamp("查时间", assembled.evaluatedAt));
+  const timestampSection = assembled.sections.find(section => section.id === messageTime);
+  assert.equal(timestampSection?.lifetime, "temporary");
+  assert.deepEqual(JSON.parse(timestampSection?.text ?? "null"), { timestamp: new Date(assembled.evaluatedAt).toISOString() });
+  assert.equal((await request("preview", { ...previewInput, itemId: timeTool }, "POST")).status, 400);
+  const historyReader = t.mock.method(storage.chat, "contextHistory");
+  const gapReader = t.mock.method(storage.chat, "latestInputAt");
+  const single = await preview({ ...previewTarget, itemId: timeTool, items: { ...draft, [historyRule]: true, [messageTime]: 3 } });
+  assert.equal(historyReader.mock.callCount(), 0);
+  assert.equal(gapReader.mock.callCount(), 0);
+  historyReader.mock.restore();
+  gapReader.mock.restore();
+  assert.deepEqual(single.sections, assembled.sections.filter(section => section.id === timeTool));
+  assert.equal(single.sections[0]?.displayName, "后台时钟");
+  assert.deepEqual(context.profile("session-chat").items, defaults);
+  assert.equal(service.conversation(conversation.id).runs.length, 0);
+  assert.equal(requests.length, 0);
+  assert.equal(readTime.mock.callCount(), 0);
+  assert.equal((await request("preview", { ...previewInput, conversationId: randomUUID() }, "POST")).status, 404);
+  assert.equal((await request("profiles/session-chat", { items: draft })).status, 200);
   const first = await client.submit(conversation.id, { requestId: randomUUID(), text: "查时间" });
   await reached.promise;
   const saves = await Promise.all([
@@ -146,12 +199,41 @@ test("context choices reach both chat entry points, stay fixed within a task, an
   assert.equal(service.run(first.id).status, "completed");
   assert.equal(service.run(first.id).turns, 2);
   assert.equal(requests[1]?.messages.at(-1)?.role, "tool");
+  assert.equal(readTime.mock.callCount(), 1);
+  const previewedSystemPrompt = assembled.sections.filter(section => section.kind === "system-prompt").map(section => section.text).join("\n\n");
+  assert.equal(requests[0]?.messages[0]?.content, previewedSystemPrompt);
+  assert.deepEqual(JSON.parse(single.sections[0]?.text ?? "null"), requests[0]?.tools?.[0]);
   assert.match(String(requests[0]?.messages[0]?.content), /get_backend_time[\s\S]*私人助理/);
   assert.deepEqual(requests[1]?.messages[0], requests[0]?.messages[0]);
   for (const round of requests.slice(0, 2)) {
     assert.deepEqual(round.messages.filter(message => message.role === "user").map(message => message.content), [withTimestamp("查时间", first.createdAt)]);
   }
   assert.ok(!storage.chat.history(conversation.id).some(message => message.role === "system"));
+  const scheduledAt = Date.now() + 60 * 60_000;
+  const plan = scheduledTasks.savePlan({
+    name: "预览早报",
+    action: { kind: "llm", text: "生成摘要", target: { kind: "existing-session", sessionId: conversation.id } },
+    schedule: { kind: "once", at: scheduledAt, timezone: "Asia/Shanghai" },
+  });
+  const scheduledDraft = { usage: "scheduled-task" as const, items: { ...scheduledDefaults, [messageTime]: 4 } };
+  const withoutPlan = await preview(scheduledDraft);
+  assert.deepEqual(withoutPlan.sections.filter(section => section.status === "target-required").map(section => section.id),
+    [historyRule, inputSource, messageTime]);
+  assert.equal(withoutPlan.userMessage, undefined);
+  const scheduled = await preview({ ...scheduledDraft, scheduledPlanId: plan.id });
+  assert.equal(scheduled.evaluatedAt, scheduledAt);
+  const scheduledSections = new Map(scheduled.sections.map(section => [section.id, section]));
+  const source = { scheduledTask: { planName: plan.name, scheduledAt: new Date(scheduledAt).toISOString(), retry: false } };
+  assert.deepEqual(JSON.parse(scheduledSections.get(inputSource)?.text ?? "null"), source);
+  assert.deepEqual(JSON.parse(scheduledSections.get(historyRule)?.text ?? "null"), storage.chat.history(conversation.id));
+  assert.equal(scheduled.userMessage, formatUserMessage("生成摘要", [
+    { ruleId: inputSource, position: 0, data: source },
+    { ruleId: messageTime, position: 1, data: { timestamp: new Date(scheduledAt).toISOString() } },
+  ]));
+  assert.deepEqual(context.profile("scheduled-task").items, scheduledSelection.items);
+  assert.equal(service.conversation(conversation.id).runs.length, 1);
+  const gap = await preview({ ...previewTarget, itemId: messageTime, items: { ...draft, [messageTime]: 3 } });
+  assert.equal(gap.sections[0]?.status, "gap-not-met");
   const second = await client.submit(conversation.id, { requestId: randomUUID(), text: "接着说" });
   await client.follow({ scope: "conversation", id: second.id }, AbortSignal.timeout(3000), () => {});
   const third = await client.submitPersistentChat({ requestId: randomUUID(), text: "常驻会话" });
@@ -164,6 +246,7 @@ test("context choices reach both chat entry points, stay fixed within a task, an
   assert.deepEqual(requests[2]?.messages, [{ role: "user", content: "接着说" }]);
   assert.deepEqual(storage.chat.history(conversation.id).filter(message => message.role === "user").map(message => message.content), ["查时间", "接着说"]);
   assert.deepEqual(requests[3]?.messages.filter(message => message.role === "user").map(message => message.content), [withTimestamp("常驻会话", third.createdAt)]);
+  assert.deepEqual(requests[4]?.messages.map(message => message.role), ["system", "user", "assistant", "user"]);
   assert.deepEqual(requests[4]?.messages.filter(message => message.role === "user").map(message => message.content), [withTimestamp("常驻会话", third.createdAt), "继续常驻会话"]);
   assert.deepEqual((await client.persistentChat()).entries.map(entry => entry.text), ["常驻会话", "继续常驻会话"]);
 
@@ -172,11 +255,12 @@ test("context choices reach both chat entry points, stay fixed within a task, an
   assert.deepEqual(restored.profile("session-chat"), { usage: "session-chat", ...disabled });
   assert.deepEqual(restored.profile("persistent-chat"), { usage: "persistent-chat", ...replay });
   assert.deepEqual(restored.profile("scheduled-task"), { usage: "scheduled-task", ...scheduledSelection });
+  assert.deepEqual(restored.catalog(), reordered);
+  assert.deepEqual(restored.catalog().find(item => item.id === historyRule), historyItem);
   const restoredTool = restored.catalog().find(item => item.id === timeTool);
   assert.ok(restoredTool);
   assert.equal(restoredTool.displayName, "后台时钟");
   assert.equal(restoredTool.sortOrder, -30);
-  assert.match(restoredTool.description ?? "", /get_backend_time/);
 });
 
 test("gap modes measure task inputs per conversation and replay permanent timestamps after reopening", { timeout: 10_000 }, async t => {

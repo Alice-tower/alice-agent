@@ -7,7 +7,7 @@ import type { ScheduledTaskService } from "../scheduled-tasks/index.ts";
 
 export async function scheduledTaskRoute(
   tasks: ScheduledTaskService, path: string[], method: string | undefined,
-  query: URLSearchParams, readBody: () => Promise<unknown>,
+  query: URLSearchParams, readBody: (kind?: "message") => Promise<unknown>,
 ): Promise<{ status: number; body: unknown } | undefined> {
   const [resource, id, action] = path;
   if (method === "GET" && path.length === 1) {
@@ -18,10 +18,10 @@ export async function scheduledTaskRoute(
   }
   if (resource === "plans") {
     if (path.length === 1 && method === "POST") {
-      return { status: 201, body: tasks.savePlan(ScheduledTaskPlanInputSchema.parse(await readBody())) };
+      return { status: 201, body: tasks.savePlan(ScheduledTaskPlanInputSchema.parse(await readBody("message"))) };
     }
     if (path.length === 2 && method === "PUT") {
-      return { status: 200, body: tasks.savePlan(ScheduledTaskPlanInputSchema.parse(await readBody()), z.uuid().parse(id)) };
+      return { status: 200, body: tasks.savePlan(ScheduledTaskPlanInputSchema.parse(await readBody("message")), z.uuid().parse(id)) };
     }
     if (path.length === 3 && action === "status" && method === "PUT") {
       const { enabled } = ScheduledTaskPlanStatusInputSchema.parse(await readBody());

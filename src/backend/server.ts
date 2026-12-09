@@ -2,8 +2,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { ApplicationError } from "../api/application-error.ts";
-import { ContextCatalogEditSchema, ContextItemIdSchema, ContextSelectionSchema, ContextUsageSchema, ConversationSchema, RunIdSchema } from "../api/contracts.ts";
-import { API_VERSION, API_VERSION_MISMATCH, CLIENT_SESSION_HEADER, ClientSessionInputSchema, DeveloperSettingsSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
+import { ContextCatalogEditSchema, ContextCatalogKindSchema, ContextCatalogOrderSchema, ContextItemIdSchema, ContextPreviewInputSchema, ContextSelectionSchema, ContextUsageSchema, ConversationSchema, RunIdSchema } from "../api/contracts.ts";
+import { API_VERSION, API_VERSION_MISMATCH, CLIENT_SESSION_HEADER, ClientSessionInputSchema, DeveloperSettingsSchema, MAX_MESSAGE_TEXT_BYTES, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
 import { ContextConfigurationError, type ContextService } from "../context/index.ts";
 import { ClientSessions, ClientSessionError } from "./client-sessions.ts";
 import { ProviderError, ModelConfigurationError, type ModelConfiguration } from "../provider/index.ts";
@@ -11,6 +11,7 @@ import type { PersistentChatService } from "../persistent-chat/index.ts";
 import type { RunService } from "../runs/index.ts";
 import type { ScheduledTaskService } from "../scheduled-tasks/index.ts";
 import { scheduledTaskRoute } from "./scheduled-task-routes.ts";
+import { previewContext } from "./context-preview.ts";
 
 function authenticate(request: IncomingMessage, token: string): boolean {
   const value = request.headers.authorization;
@@ -19,13 +20,19 @@ function authenticate(request: IncomingMessage, token: string): boolean {
   return expected.length === received.length && timingSafeEqual(expected, received);
 }
 
-async function body(request: IncomingMessage): Promise<unknown> {
+const bodyLimits = {
+  standard: 128 * 1024,
+  // A JSON escape can take six bytes for one byte of text. Reserve room for the other fields as well.
+  message: MAX_MESSAGE_TEXT_BYTES * 8,
+};
+
+async function body(request: IncomingMessage, limit = bodyLimits.standard): Promise<unknown> {
   if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) throw new ApplicationError(415, "content-type", "请求必须使用 JSON。");
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const chunk of request) {
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > 128 * 1024) throw new ApplicationError(413, "body-too-large", "请求内容过长。");
+    if (size > limit) throw new ApplicationError(413, "body-too-large", "请求内容过长。");
     chunks.push(Buffer.from(chunk));
   }
   try { return JSON.parse(Buffer.concat(chunks).toString()); }
@@ -64,7 +71,11 @@ export function createBackendServer(options: {
       const sessionSignal = sessions.require(credential);
       // Read and validate the entire body before accepting a mutation. A slow old
       // request must not cross a takeover while it is still uploading its body.
-      const readBody = async () => { const value = await body(request); sessions.require(credential); return value; };
+      const readBody = async (kind: keyof typeof bodyLimits = "standard") => {
+        const value = await body(request, bodyLimits[kind]);
+        sessions.require(credential);
+        return value;
+      };
       if (parts.length === 3 && parts[2] === "client-session" && method === "DELETE") {
         sessions.release(credential); return json(200, {});
       }
@@ -90,8 +101,16 @@ export function createBackendServer(options: {
         });
       }
       if (parts[2] === "context") {
+        if (parts.length === 4 && parts[3] === "preview" && method === "POST") {
+          return json(200, previewContext(ContextPreviewInputSchema.parse(await readBody("message")), options));
+        }
         if (parts[3] === "catalog") {
           if (parts.length === 4 && method === "GET") return json(200, context.catalog());
+          if (parts.length === 6 && parts[4] === "groups" && method === "PUT") {
+            const kind = ContextCatalogKindSchema.parse(parts[5]);
+            const { itemIds } = ContextCatalogOrderSchema.parse(await readBody());
+            return json(200, context.reorderCatalog(kind, itemIds));
+          }
           if (parts.length === 5 && method === "PUT") {
             return json(200, context.editCatalogItem(ContextItemIdSchema.parse(parts[4]), ContextCatalogEditSchema.parse(await readBody())));
           }
@@ -136,7 +155,7 @@ export function createBackendServer(options: {
         if (parts.length === 3 && method === "GET") return json(200, service.listConversations());
         if (parts.length === 3 && method === "POST") { z.strictObject({}).parse(await readBody()); return json(201, service.createConversation()); }
         if (parts.length === 4 && method === "GET") return json(200, service.conversation(parts[3]!));
-        if (parts.length === 5 && parts[4] === "messages" && method === "POST") return json(202, service.submit(parts[3]!, SubmitMessageSchema.parse(await readBody())));
+        if (parts.length === 5 && parts[4] === "messages" && method === "POST") return json(202, service.submit(parts[3]!, SubmitMessageSchema.parse(await readBody("message"))));
         if (parts[4] === "request-records" && method === "GET") {
           const id = ConversationSchema.shape.id.parse(parts[3]);
           if (parts.length === 5) return json(200, service.requestRecords(id));
@@ -147,7 +166,7 @@ export function createBackendServer(options: {
       if (isPersistent) {
         if (parts.length === 3 && method === "GET") return json(200, persistentChat.detail());
         if (parts.length === 4 && parts[3] === "messages" && method === "POST") {
-          return json(202, persistentChat.submit(SubmitMessageSchema.parse(await readBody())));
+          return json(202, persistentChat.submit(SubmitMessageSchema.parse(await readBody("message"))));
         }
         if (parts[3] === "request-records" && method === "GET") {
           if (parts.length === 4) return json(200, persistentChat.requestRecords());
@@ -177,7 +196,10 @@ export function createBackendServer(options: {
       throw new ApplicationError(404, "not-found", "接口不存在。");
     })().catch(error => {
       if (response.headersSent) { response.destroy(); return; }
-      if (error instanceof ApplicationError) return json(error.status, { error: { code: error.code, message: error.message } });
+      if (error instanceof ApplicationError) {
+        if (error.code === "body-too-large") response.setHeader("Connection", "close");
+        return json(error.status, { error: { code: error.code, message: error.message } });
+      }
       if (error instanceof ClientSessionError) return json(error.status, { error: { code: error.code, message: error.message } });
       if (error instanceof ModelConfigurationError) return json(error.status, { error: { code: "model-configuration", message: error.message } });
       if (error instanceof ContextConfigurationError) return json(error.status, { error: { code: "context-configuration", message: error.message } });

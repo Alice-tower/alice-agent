@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { ContextCatalogItemSchema } from "../api/contracts.ts";
-import type { ContextCatalogEdit, ContextCatalogItem, ContextCatalogStore } from "../context/index.ts";
+import type { ContextCatalogItem, ContextCatalogStore } from "../context/index.ts";
 import { SqliteTextSchema } from "./sqlite-text.ts";
 import { writeTransaction } from "./transaction.ts";
 
@@ -30,9 +30,12 @@ export class SqliteContextCatalogStore implements ContextCatalogStore {
     });
   }
 
-  update(id: string, edit: Required<ContextCatalogEdit>): void {
-    const result = this.#db.prepare("UPDATE context_items SET display_name=?, sort_order=? WHERE id=?")
-      .run(edit.displayName, edit.sortOrder, id);
-    if (result.changes !== 1) throw new Error("Cannot update a context catalog item that does not exist.");
+  update(items: readonly Pick<ContextCatalogItem, "id" | "displayName" | "sortOrder">[]): void {
+    const statement = this.#db.prepare("UPDATE context_items SET display_name=?, sort_order=? WHERE id=?");
+    writeTransaction(this.#db, () => {
+      for (const { id, displayName, sortOrder } of items) {
+        if (statement.run(displayName, sortOrder, id).changes !== 1) throw new Error("Cannot update a context catalog item that does not exist.");
+      }
+    });
   }
 }

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MessageTextSchema } from "./message-text.ts";
 
 const timestamp = z.int().min(0).max(8_640_000_000_000_000);
 const planName = z.string().trim().min(1).max(120);
@@ -28,7 +29,7 @@ const chatTarget = z.discriminatedUnion("kind", [
 
 export const ScheduledTaskActionSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("script"), path: z.string().trim().min(1).max(4096).refine(value => !value.includes("\0")) }),
-  z.strictObject({ kind: z.literal("llm"), text: z.string().trim().min(1).max(32_000), target: chatTarget }),
+  z.strictObject({ kind: z.literal("llm"), text: MessageTextSchema, target: chatTarget }),
 ]);
 export const ScheduledTaskPlanInputSchema = z.strictObject({ name: planName, schedule, action: ScheduledTaskActionSchema });
 export const ScheduledTaskPlanSchema = ScheduledTaskPlanInputSchema.extend({

@@ -100,6 +100,11 @@ export class ScheduledTaskService {
   }
 
   plans(query: ScheduledTaskPlanQuery): ScheduledTaskPlanPage { return this.#store.plans(query); }
+  plan(id: string): ScheduledTaskPlan {
+    const plan = this.#store.plan(id);
+    if (!plan) throw new ApplicationError(404, "scheduled-plan-not-found", "定时规则不存在。");
+    return plan;
+  }
   runs(query: ScheduledTaskRunQuery): ScheduledTaskRunPage { return this.#store.runs(query); }
   upcoming(): ScheduledTaskUpcoming { return { serverNow: this.#now(), plans: this.#store.upcoming() }; }
   summary(): ScheduledTaskSummary {
@@ -118,7 +123,7 @@ export class ScheduledTaskService {
   }
 
   savePlan(input: ScheduledTaskPlanInput, id?: string): ScheduledTaskPlan {
-    const previous = id === undefined ? undefined : this.#plan(id);
+    const previous = id === undefined ? undefined : this.plan(id);
     const now = this.#now();
     const unchanged = previous && sameSchedule(input.schedule, previous.schedule);
     if (input.action.kind === "script" && !isAbsolute(input.action.path)) {
@@ -142,7 +147,7 @@ export class ScheduledTaskService {
   }
 
   setEnabled(id: string, enabled: boolean): ScheduledTaskPlan {
-    let plan = this.#plan(id);
+    let plan = this.plan(id);
     if (plan.status === "exhausted") {
       if (enabled) throw new ApplicationError(409, "schedule-exhausted", "规则已无后续触发，请先修改触发时间。");
       return plan;
@@ -175,12 +180,6 @@ export class ScheduledTaskService {
     this.#store.addRun(run);
     this.#launch(run);
     return this.run(run.id);
-  }
-
-  #plan(id: string): ScheduledTaskPlan {
-    const plan = this.#store.plan(id);
-    if (!plan) throw new ApplicationError(404, "scheduled-plan-not-found", "定时规则不存在。");
-    return plan;
   }
 
   #validateTimezone(timezone: string): void {
@@ -248,7 +247,7 @@ export class ScheduledTaskService {
       const scheduledAt = plan.nextRunAt;
       this.#registerSlot(plan, scheduledAt, now, this.#missReason(scheduledAt, now) ??
         { code: "plan-changed", message: "触发尚未开始，规则已修改或暂停。" });
-      plan = this.#plan(plan.id);
+      plan = this.plan(plan.id);
     }
     return plan;
   }
