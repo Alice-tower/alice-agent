@@ -14,7 +14,7 @@
 | `runs` | 普通多会话管理、任务编排、请求去重和历史续接 | 通过注入的类型端口访问存储和模型策略 |
 | `persistent-chat` | 单后端唯一的常驻对话入口、去重与历史续接 | 多会话列表归 `runs`，存储和模型策略由启动入口注入 |
 | [scheduled-tasks](modules/scheduled-tasks.md) | 定时计划、触发登记、执行结果与用户补发 | 独立于桌面连接。通过注入端口持久化数据并向两种现有对话提交，脚本在后端运行 |
-| `context` | 管理系统提示词、会话历史、用户消息前置与工具目录，按用途组装初始消息并选择工具 | 对话入口提供用途及所属会话的数据读取入口，目录与用途配置由注入的存储端口持久化 |
+| `context` | 管理用户自定义系统提示词、会话历史、用户消息前置与工具目录，按用途组装初始消息并选择工具 | 对话入口提供用途及所属会话的数据读取入口，目录与用途配置由注入的存储端口持久化 |
 | `run-execution` | 两类对话复用的任务跟踪、执行事件处理、取消与公开快照 | 由对话入口决定会话归属和使用的模型策略 |
 | `runtime` | 单次任务的模型与工具循环、预算与超时控制、授权与工具登记握手 | 范围限于本次任务执行，持久会话和客户端连接由上层管理 |
 | `provider` | 三层模型配置管理、模型发现、单轮流式推理与协议差异隔离 | 多轮业务编排和工具执行由上层处理，凭据读取经注入端口完成 |
@@ -36,7 +36,7 @@ desktop ── HTTP ──▶ backend ──▶ runs / persistent-chat ──▶
 
 `backend` 将定时任务的会话端口接到现有的两种对话入口。定时触发的会话输入使用目标对话的模型策略，来源随会话流水保存。业务接驳层可以提供输入来源，是否发送给模型由 `context` 的共享规则决定。`storage` 实现调度的计划与执行记录端口。 [定时任务](modules/scheduled-tasks.md)
 
-`context` 以类型引用 `api` 的组装快照契约。任务执行通过运行时给每次模型调用绑定会话、任务和轮次。供应商适配器在发送边界回传请求快照，由 `storage` 和组装决策一起保存。 [请求记录的存储](modules/backend/database.md#model_request_records)
+`context` 以类型引用 `api` 的目录条目、提示词输入和组装快照契约。任务执行通过运行时给每次模型调用绑定会话、任务和轮次。供应商适配器在发送边界回传请求快照，由 `storage` 和组装决策一起保存。 [请求记录的存储](modules/backend/database.md#model_request_records)
 
 开发者选项的 `DeveloperSettingsStore` 端口归 `backend` 的连接模块。`storage` 仅以类型引用该端口，由 `FileDeveloperSettingsStore` 实现文件读写，启动入口将实例注入 `ClientSessions`。见 [端口声明](../src/backend/client-sessions.ts)、[文件存储](../src/storage/developer-settings.ts)及[单客户端连接](modules/backend/client-sessions.md)。
 

@@ -8,7 +8,6 @@ export function registerBackendTimeTool() {
     sortOrder: 10,
     tool: createBackendTimeTool(),
     enabledByDefault: true,
-    systemSection: "需要当前时间时调用 get_backend_time。",
   };
 }
 

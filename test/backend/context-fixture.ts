@@ -1,12 +1,19 @@
-import { ContextService } from "../../src/context/index.ts";
+import { ContextService, initialSystemPrompt } from "../../src/context/index.ts";
 import type { ContextCatalogStore, StoredContextProfile } from "../../src/context/index.ts";
 import type { RuntimeTool } from "../../src/runtime/index.ts";
 import { registerBackendTimeTool } from "../../src/tools/index.ts";
 
+export function mockCatalog(): ContextCatalogStore {
+  return {
+    initialize: items => [...items, { ...initialSystemPrompt }],
+    insertPrompt: () => {}, deletePrompt: () => {}, update: () => {},
+  };
+}
+
 export async function mockContext(catalog?: ContextCatalogStore, tools: RuntimeTool[] = []) {
   let profiles: StoredContextProfile[] | undefined;
   const context = new ContextService({
-    catalog: catalog ?? { initialize: items => [...items], update: () => {} },
+    catalog: catalog ?? mockCatalog(),
     profiles: {
       load: async () => profiles,
       save: async next => { profiles = structuredClone(next.map(profile => ({ ...profile, version: 2 }))); },

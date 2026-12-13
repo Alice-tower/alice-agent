@@ -144,8 +144,26 @@
         <section id="settings-context" aria-labelledby="settings-context-title" hidden>
           <div class="settings-section-heading context-catalog-heading">
             <h2 id="settings-context-title" tabindex="-1">上下文目录</h2>
-            <p>拖动调整同组条目的顺序。</p>
+            <p>所有用途共享这份目录。拖动可调整同组条目的顺序。</p>
           </div>
+          <dialog id="system-prompt-dialog" aria-labelledby="system-prompt-title" aria-describedby="system-prompt-note">
+            <form id="system-prompt-form">
+              <h2 id="system-prompt-title"></h2>
+              <p id="system-prompt-note"></p>
+              <fieldset id="system-prompt-fields">
+                <label for="system-prompt-name">显示名称</label>
+                <input id="system-prompt-name" maxlength="80" autocomplete="off">
+                <label for="system-prompt-content">提示词正文</label>
+                <textarea id="system-prompt-content" spellcheck="false"></textarea>
+                <span id="system-prompt-count"></span>
+              </fieldset>
+              <p id="system-prompt-error" role="alert" hidden></p>
+              <div class="dialog-actions">
+                <button id="system-prompt-cancel" type="button" class="settings-secondary">取消</button>
+                <button id="system-prompt-submit" type="submit">保存</button>
+              </div>
+            </form>
+          </dialog>
           <p id="context-catalog-feedback" class="context-catalog-feedback" role="status" hidden></p>
           <fieldset id="context-catalog" class="context-catalog" data-testid="context-catalog" aria-labelledby="settings-context-title">
             <div class="context-catalog-tabs" role="tablist" aria-label="目录分类">

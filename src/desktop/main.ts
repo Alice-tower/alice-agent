@@ -5,7 +5,7 @@ import { z } from "zod";
 import { BackendClient, ClientError, validateConnection } from "./backend-client.ts";
 import { RunReferenceSchema, type BridgeResult, type ConnectionInput, type ConnectionState, type ConnectResult, type RunReference, type RunUpdate } from "./bridge.ts";
 import { DeveloperSettingsSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
-import { ContextCatalogEditSchema, ContextCatalogKindSchema, ContextCatalogOrderSchema, ContextItemIdSchema, ContextPreviewInputSchema, ContextSelectionSchema, ContextUsageSchema, ModelRequestScopeSchema, RunIdSchema } from "../api/contracts.ts";
+import { SystemPromptInputSchema, ContextCatalogEditSchema, ContextCatalogKindSchema, ContextCatalogOrderSchema, ContextItemIdSchema, ContextPreviewInputSchema, ContextSelectionSchema, ContextUsageSchema, ModelRequestScopeSchema, RunIdSchema } from "../api/contracts.ts";
 import { ScheduledTaskAcknowledgeSchema, ScheduledTaskPlanInputSchema, ScheduledTaskPlanQuerySchema, ScheduledTaskPlanStatusInputSchema, ScheduledTaskRetryInputSchema, ScheduledTaskRunQuerySchema } from "../api/scheduled-tasks.ts";
 import { ConnectionSettings, type PreparedConnectionSettings } from "./settings.ts";
 import { externalUrl } from "./external-url.ts";
@@ -180,6 +180,8 @@ handle("info", () => requireClient().info());
 handle("developerSettings", () => requireClient().developerSettings());
 handle("saveDeveloperSettings", input => requireClient().saveDeveloperSettings(DeveloperSettingsSchema.parse(input)));
 handle("contextCatalog", () => requireClient().contextCatalog());
+handle("createSystemPrompt", input => requireClient().createSystemPrompt(SystemPromptInputSchema.parse(input)));
+handle("deleteSystemPrompt", id => requireClient().deleteSystemPrompt(ContextItemIdSchema.parse(id)));
 handle("saveContextCatalogItem", (id, input) => requireClient().saveContextCatalogItem(ContextItemIdSchema.parse(id), ContextCatalogEditSchema.parse(input)));
 handle("saveContextCatalogOrder", (kind, itemIds) => requireClient().saveContextCatalogOrder(
   ContextCatalogKindSchema.parse(kind), ContextCatalogOrderSchema.parse({ itemIds }).itemIds,

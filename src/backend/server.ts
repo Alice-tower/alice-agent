@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { ApplicationError } from "../api/application-error.ts";
-import { ContextCatalogEditSchema, ContextCatalogKindSchema, ContextCatalogOrderSchema, ContextItemIdSchema, ContextPreviewInputSchema, ContextSelectionSchema, ContextUsageSchema, ConversationSchema, RunIdSchema } from "../api/contracts.ts";
+import { SystemPromptInputSchema, ContextCatalogEditSchema, ContextCatalogKindSchema, ContextCatalogOrderSchema, ContextItemIdSchema, ContextPreviewInputSchema, ContextSelectionSchema, ContextUsageSchema, ConversationSchema, RunIdSchema } from "../api/contracts.ts";
 import { API_VERSION, API_VERSION_MISMATCH, CLIENT_SESSION_HEADER, ClientSessionInputSchema, DeveloperSettingsSchema, MAX_MESSAGE_TEXT_BYTES, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
 import { ContextConfigurationError, type ContextService } from "../context/index.ts";
 import { ClientSessions, ClientSessionError } from "./client-sessions.ts";
@@ -106,13 +106,20 @@ export function createBackendServer(options: {
         }
         if (parts[3] === "catalog") {
           if (parts.length === 4 && method === "GET") return json(200, context.catalog());
+          if (parts.length === 5 && parts[4] === "system-prompts" && method === "POST") {
+            return json(201, context.createSystemPrompt(SystemPromptInputSchema.parse(await readBody("message"))));
+          }
+          if (parts.length === 5 && method === "DELETE") {
+            context.deleteSystemPrompt(ContextItemIdSchema.parse(parts[4]));
+            return json(200, {});
+          }
           if (parts.length === 6 && parts[4] === "groups" && method === "PUT") {
             const kind = ContextCatalogKindSchema.parse(parts[5]);
             const { itemIds } = ContextCatalogOrderSchema.parse(await readBody());
             return json(200, context.reorderCatalog(kind, itemIds));
           }
           if (parts.length === 5 && method === "PUT") {
-            return json(200, context.editCatalogItem(ContextItemIdSchema.parse(parts[4]), ContextCatalogEditSchema.parse(await readBody())));
+            return json(200, context.editCatalogItem(ContextItemIdSchema.parse(parts[4]), ContextCatalogEditSchema.parse(await readBody("message"))));
           }
         }
         if (parts[3] === "profiles" && parts.length === 5) {

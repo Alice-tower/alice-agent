@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { initialSystemPrompt } from "../../src/context/index.ts";
 import { markRunInterrupted } from "../../src/run-execution/index.ts";
 import { openSqliteStorage, type RunRecord } from "../../src/storage/index.ts";
 import { SqliteChatEvents } from "../../src/storage/chat-events.ts";
@@ -48,7 +49,7 @@ test("fresh databases store assistant content once and keep only current tables"
   } finally { storage.close(); }
   const db = new DatabaseSync(path, { readOnly: true });
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 11);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 12);
     assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => row.name),
       ["context_items", "model_request_records", "persistent_chat_events", "persistent_chat_state",
         "scheduled_task_plans", "scheduled_task_runs", "session_chat_events", "session_chat_state"]);
@@ -121,24 +122,25 @@ for (const version of [5, 6, 7]) {
     try {
       assert.deepEqual(migrated.chat.history(conversationId), [{ role: "user", content: "session history" }]);
       assert.deepEqual(migrated.persistentChat.history(), [{ role: "user", content: "persistent history" }]);
-      assert.deepEqual(migrated.contextCatalog.initialize([]), version === 5 ? [] : [
-        { ...customHistory, configType: "boolean" }, retired, customClock,
+      assert.deepEqual(migrated.contextCatalog.initialize([]), version === 5 ? [initialSystemPrompt] : [
+        { ...customHistory, configType: "boolean" }, initialSystemPrompt, customClock,
       ]);
       const items = migrated.contextCatalog.initialize([history, prefix, clock]);
-      assert.deepEqual(items, version === 5 ? [history, clock, prefix] : [customHistory, retired, customClock, prefix]);
+      assert.deepEqual(items, version === 5 ? [history, initialSystemPrompt, clock, prefix] : [customHistory, initialSystemPrompt, customClock, prefix]);
       migrated.contextCatalog.update([customHistory]);
     } finally { migrated.close(); }
 
     const reopened = openSqliteStorage(path);
     try {
       assert.deepEqual(reopened.contextCatalog.initialize([history, prefix, clock]),
-        version === 5 ? [customHistory, clock, prefix] : [customHistory, retired, customClock, prefix]);
+        version === 5 ? [customHistory, initialSystemPrompt, clock, prefix] : [customHistory, initialSystemPrompt, customClock, prefix]);
     } finally { reopened.close(); }
 
     const db = new DatabaseSync(path, { readOnly: true });
     try {
-      assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 11);
+      assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 12);
       assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE name='legacy_context_items'").get(), undefined);
+      if (version >= 6) assert.equal(db.prepare("SELECT display_name FROM context_items WHERE id = ?").get(retired.id)?.display_name, retired.displayName);
     } finally { db.close(); }
   });
 }
@@ -146,12 +148,13 @@ for (const version of [5, 6, 7]) {
 test("updating a batch of context items rolls back earlier rows if any item is missing", t => {
   const storage = openSqliteStorage(":memory:");
   t.after(() => storage.close());
-  const first = { id: "rule.first", kind: "system-prompt", configType: "boolean", displayName: "First", sortOrder: 0 } as const;
+  const first = { id: "rule.first", kind: "system-prompt", content: "Original", configType: "boolean", displayName: "First", sortOrder: 0 } as const;
   const second = { ...first, id: "rule.second", displayName: "Second", sortOrder: 10 };
   const store = storage.contextCatalog;
-  store.initialize([first, second]);
+  store.insertPrompt(first);
+  store.insertPrompt(second);
   assert.throws(() => store.update([{ ...first, sortOrder: 2 }, { ...second, id: "rule.missing", sortOrder: 1 }]), /does not exist/);
-  assert.deepEqual(store.initialize([]), [first, second]);
+  assert.deepEqual(store.initialize([]), [initialSystemPrompt, first, second]);
 });
 
 test("unsupported old databases are rejected without modification", async t => {
@@ -260,7 +263,7 @@ test("v10 scheduled inputs keep their original source and prefix history after u
   const previousMetadata = tables.map(table => legacy.prepare(`SELECT extra_json FROM ${table}`).get()?.extra_json);
   try {
     assert.equal(legacy.prepare("SELECT payload_json FROM session_chat_events").get()?.payload_json, null);
-    legacy.exec("PRAGMA user_version=10");
+    legacy.exec("ALTER TABLE context_items DROP COLUMN content; PRAGMA user_version=10");
   } finally { legacy.close(); }
 
   const ordinaryData = { scheduledTask: { planName: "复盘", scheduledAt: "+275760-09-13T00:00:00.000Z", retry: false } };
@@ -281,7 +284,7 @@ test("v10 scheduled inputs keep their original source and prefix history after u
   }
   const db = new DatabaseSync(path, { readOnly: true });
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 11);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 12);
     assert.deepEqual(tables.map(table => db.prepare(`SELECT extra_json FROM ${table}`).get()?.extra_json), previousMetadata);
     const payloads = tables.map(table => {
       const payload = db.prepare(`SELECT payload_json FROM ${table}`).get()?.payload_json;

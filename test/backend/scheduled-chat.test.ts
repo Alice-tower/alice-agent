@@ -79,7 +79,7 @@ test("scheduled inputs persist source choices and execute explicitly enabled too
   });
   await services.context.saveProfile("session-chat", { items: { "rule.history": false } });
   await services.context.saveProfile("persistent-chat", { items: {
-    "rule.system-prompt": false, "rule.tool-instructions": false, "rule.message-time": 2, "tool.backend-time": false,
+    "rule.system-prompt": false, "rule.message-time": 2, "tool.backend-time": false,
   } });
   await services.context.saveProfile("scheduled-task", { items: { "rule.system-prompt": false, "rule.message-time": 2 } });
   const conversationId = services.sessions.createConversation().id;
@@ -120,7 +120,7 @@ test("scheduled inputs persist source choices and execute explicitly enabled too
   assert.doesNotMatch(userInputs()?.[0] ?? "", /"timestamp"/);
 
   await services.context.saveProfile("scheduled-task", { items: {
-    "rule.input-source": false, "rule.tool-instructions": false, "tool.backend-time": true,
+    "rule.input-source": false, "tool.backend-time": true,
   } });
   const omittedSource = { ...scheduledTask, runId: randomUUID(), planName: "来源已关闭的计划" };
   const omittedText = "仅发送指令原文";
@@ -131,7 +131,7 @@ test("scheduled inputs persist source choices and execute explicitly enabled too
   await services.close();
   services = await open();
   assert.deepEqual(services.context.profile("scheduled-task").items, {
-    "rule.system-prompt": true, "rule.history": false, "rule.tool-instructions": false,
+    "rule.system-prompt": true, "rule.history": false,
     "rule.input-source": false, "rule.message-time": 0, "tool.backend-time": true,
   });
   assert.deepEqual(services.sessions.findRequest(conversationId, sessionInput.requestId)?.scheduledTask, scheduledTask);

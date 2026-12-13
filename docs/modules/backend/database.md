@@ -1,6 +1,6 @@
 # SQLite 数据库结构
 
-当前数据库格式为 v11，默认文件为 `data/alice.sqlite`。普通会话和常驻对话各用一张状态表和一张流水表。时间字段使用 Unix 毫秒。后端在启动时以事务升级版本 5 至 10 并保留已有会话和执行数据。版本 5 新建 `context_items`，版本 6 和 7 保留已有目录条目的 ID、显示名和排序，将历史规则映射到 `conversation-history`，其余已有规则映射到 `system-prompt`，工具保留 `tool`。迁移后的目录项配置类型初始为 `boolean`。升级到 v9 时新增 `model_request_records`，升级到 v10 时新增定时计划与执行记录，升级到 v11 时将既有定时输入的来源补入永久前置快照。建表约束以源码为准。 [后端与存储](../backend.md) · [建表源码](../../../src/storage/database.ts)
+当前数据库格式为 v12，默认文件为 `data/alice.sqlite`。普通会话和常驻对话各用一张状态表和一张流水表。时间字段使用 Unix 毫秒。后端在启动时以事务升级版本 5 至 11 并保留已有会话和执行数据。版本 5 新建 `context_items`，版本 6 和 7 保留已有目录条目的 ID、显示名和排序，将历史规则映射到 `conversation-history`，其余已有规则映射到 `system-prompt`，工具保留 `tool`。迁移后的目录项配置类型初始为 `boolean`。升级到 v9 时新增 `model_request_records`，升级到 v10 时新增定时计划与执行记录，升级到 v11 时将既有定时输入的来源补入永久前置快照。v12 为上下文目录增加系统提示词正文，保留已有基础提示的 ID、显示名和排序。建表约束以源码为准。 [后端与存储](../backend.md) · [建表源码](../../../src/storage/database.ts)
 
 ## `session_chat_state`
 
@@ -81,15 +81,16 @@
 
 ## `context_items`
 
-每条内置组装规则或工具在目录中占一行。此表采用 SQLite 严格模式。后端启动时补写尚未入库的条目，按代码注册同步配置类型，保留已有条目的显示名和排序。 [上下文模块](../context.md)
+每条系统提示词、内置规则或工具在目录中占一行。此表采用 SQLite 严格模式。仅建库和升级到 v12 时写入初始系统提示词。其他规则和工具按代码注册在启动时补齐，保留已有条目的显示名和排序。旧版没有正文的系统规则保留原记录，不参与组装。 [上下文模块](../context.md)
 
 | 字段 | SQLite 类型与约束 | 含义 |
 | --- | --- | --- |
-| `id` | `TEXT`，主键，必填 | 由代码注册的稳定标识，供用途配置引用。 |
+| `id` | `TEXT`，主键，必填 | 用途配置引用的稳定标识。新增系统提示词使用后端生成的 `prompt.<UUID>`。 |
 | `kind` | `TEXT`，必填，取 `system-prompt`、`conversation-history`、`user-prefix` 或 `tool` | 分别对应系统提示词、会话历史、用户消息前置和可用工具。 |
 | `config_type` | `TEXT`，必填，取 `boolean`、`integer` 或 `string` | 目录条目的配置值类型。 |
 | `display_name` | `TEXT`，必填 | 设置和对话侧栏使用的显示名称。 |
 | `sort_order` | `INTEGER`，必填 | 同组条目按该值升序排列，相同值按 ID 排序。 |
+| `content` | `TEXT`，可空，只有 `system-prompt` 可填 | 系统提示词正文。仅有正文的系统提示词进入当前目录。 |
 
 ## `scheduled_task_plans`
 

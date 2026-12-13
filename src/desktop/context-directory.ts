@@ -1,3 +1,5 @@
+import { ContextDirectorySort, rowId } from "./context-directory-sort.ts";
+import { SystemPromptDialog } from "./system-prompt-dialog.ts";
 import { ContextCatalogEditSchema } from "../api/contracts.ts";
 import type { ContextCatalogItem } from "../api/contracts.ts";
 import type { BridgeResult, DesktopBridge } from "./bridge.ts";
@@ -11,15 +13,6 @@ const toolGroup = { kind: "tool", label: "可用工具", empty: "暂无工具" }
 export const contextGroups = [...ruleGroups, toolGroup] as const;
 
 type ContextGroup = typeof contextGroups[number];
-type SortState = {
-  item: ContextCatalogItem;
-  ids: string[];
-  rows: HTMLElement[];
-  handle: HTMLButtonElement;
-  from: number;
-  to: number;
-  mode: "pointer" | "keyboard";
-};
 
 function element<T extends HTMLElement>(id: string): T {
   const found = document.getElementById(id);
@@ -32,12 +25,11 @@ function unwrap<T>(result: BridgeResult<T>): T {
   return result.value;
 }
 
-function rowId(itemId: string) { return `context-catalog-row-${itemId}`; }
-
 export class ContextDirectory {
+  readonly #prompt = new SystemPromptDialog();
   readonly #root = element<HTMLFieldSetElement>("context-catalog");
   readonly #feedback = element<HTMLElement>("context-catalog-feedback");
-  readonly #sortStatus = element<HTMLElement>("context-sort-status");
+  readonly #sorting: ContextDirectorySort;
   readonly #tabs = [element<HTMLButtonElement>("context-rules-tab"), element<HTMLButtonElement>("context-tools-tab")];
   readonly #rules = element<HTMLElement>("context-rules-panel");
   readonly #tools = element<HTMLElement>("context-tools-panel");
@@ -47,7 +39,6 @@ export class ContextDirectory {
   #items: ContextCatalogItem[] = [];
   #generation = 0;
   #editingId: string | undefined;
-  #sort: SortState | undefined;
 
   constructor(
     bridge: DesktopBridge,
@@ -67,22 +58,9 @@ export class ContextDirectory {
         this.#tabs[next]?.focus();
       });
     }
-    this.#root.addEventListener("dragover", event => {
-      const sort = this.#sort;
-      if (sort?.mode !== "pointer") return;
-      const index = this.#pointerTarget(event, sort);
-      this.#previewPosition(sort, index ?? sort.from);
-      if (index === undefined) return;
-      event.preventDefault();
-      if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-    });
-    this.#root.addEventListener("drop", event => {
-      const sort = this.#sort;
-      if (sort?.mode !== "pointer") return;
-      const index = this.#pointerTarget(event, sort);
-      if (index === undefined) return;
-      event.preventDefault();
-      this.#commitSort(sort, index);
+    this.#sorting = new ContextDirectorySort(this.#root, (item, ids) => {
+      void this.#save(async () => unwrap(await this.#bridge.saveContextCatalogOrder(item.kind, ids)),
+        rowId(item.id), ".context-sort-handle", "已保存顺序。");
     });
   }
 
@@ -90,7 +68,8 @@ export class ContextDirectory {
 
   discard() {
     this.#generation++;
-    this.#clearSort();
+    this.#prompt.close();
+    this.#sorting.clear();
     this.#editingId = undefined;
     this.#items = [];
     this.#rules.replaceChildren();
@@ -118,7 +97,7 @@ export class ContextDirectory {
 
   #selectTab(index: number) {
     if (this.busy || this.#tabs[index]?.getAttribute("aria-selected") === "true") return;
-    this.#clearSort();
+    this.#sorting.clear();
     if (this.#editingId) {
       this.#render();
       this.#setFeedback();
@@ -140,6 +119,7 @@ export class ContextDirectory {
 
   #setSaving(saving: boolean) {
     this.#root.disabled = saving;
+    this.#prompt.setSaving(saving);
     this.#root.setAttribute("aria-busy", String(saving));
     this.#onBusyChanged();
   }
@@ -157,7 +137,19 @@ export class ContextDirectory {
     if (group.kind !== "tool") {
       const title = document.createElement("h3");
       title.textContent = group.label;
-      section.append(title);
+      if (group.kind === "system-prompt") {
+        const heading = document.createElement("div");
+        heading.className = "context-prompt-heading";
+        const add = document.createElement("button");
+        add.type = "button";
+        add.className = "context-catalog-edit";
+        add.id = "add-system-prompt";
+        add.textContent = "＋ 新增";
+        add.setAttribute("aria-label", "新增系统提示词");
+        add.addEventListener("click", () => this.#editPrompt());
+        heading.append(title, add);
+        section.append(heading);
+      } else section.append(title);
     }
     const items = this.#items.filter(item => item.kind === group.kind);
     for (const item of items) section.append(this.#row(item, items));
@@ -191,13 +183,44 @@ export class ContextDirectory {
     edit.textContent = "编辑";
     edit.setAttribute("aria-label", `编辑${item.displayName}`);
     edit.addEventListener("click", () => {
-      this.#clearSort();
+      if (item.kind === "system-prompt") return this.#editPrompt(item);
+      this.#sorting.clear();
       this.#setFeedback();
       this.#render(item.id);
       element<HTMLElement>(row.id).querySelector("input")?.focus();
     });
-    row.append(name, rank, edit, this.#sortHandle(item, items));
+    row.append(name, rank, edit);
+    if (item.kind === "system-prompt") {
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "context-catalog-edit context-prompt-delete";
+      remove.textContent = "删除";
+      remove.setAttribute("aria-label", `删除${item.displayName}`);
+      remove.addEventListener("click", () => {
+        this.#sorting.clear();
+        this.#prompt.confirmDelete(item.displayName, () => {
+          void this.#save(async () => {
+            unwrap(await this.#bridge.deleteSystemPrompt(item.id));
+            return this.#items.filter(current => current.id !== item.id);
+          }, this.#rules.id, "#add-system-prompt", "已删除提示词。");
+        });
+      });
+      row.append(remove);
+    }
+    row.append(this.#sorting.handle(item, items, this.#editingId !== undefined));
     return row;
+  }
+
+  #editPrompt(item?: Extract<ContextCatalogItem, { kind: "system-prompt" }>) {
+    this.#sorting.clear();
+    this.#setFeedback();
+    this.#prompt.edit(item, input => {
+      void this.#save(async () => {
+        if (!item) return [...this.#items, unwrap(await this.#bridge.createSystemPrompt(input))];
+        const updated = unwrap(await this.#bridge.saveContextCatalogItem(item.id, input));
+        return this.#items.map(current => current.id === item.id ? updated : current);
+      }, item ? rowId(item.id) : this.#rules.id, item ? ".context-catalog-edit" : "#add-system-prompt", "已保存提示词。");
+    });
   }
 
   #editor(item: ContextCatalogItem, row: HTMLElement) {
@@ -245,102 +268,6 @@ export class ContextDirectory {
     return form;
   }
 
-  #sortHandle(item: ContextCatalogItem, items: ContextCatalogItem[]) {
-    const handle = document.createElement("button");
-    handle.type = "button";
-    handle.className = "context-sort-handle";
-    handle.disabled = items.length < 2 || this.#editingId !== undefined;
-    handle.draggable = !handle.disabled;
-    handle.title = items.length < 2 ? "组内只有一项" : "拖动排序";
-    handle.setAttribute("aria-label", `调整${item.displayName}的顺序`);
-    handle.setAttribute("aria-pressed", "false");
-    const grip = document.createElement("span");
-    grip.className = "context-sort-grip";
-    grip.setAttribute("aria-hidden", "true");
-    handle.append(grip);
-
-    handle.addEventListener("dragstart", event => {
-      if (!event.dataTransfer || this.busy || handle.disabled) { event.preventDefault(); return; }
-      this.#startSort(item, items, handle, "pointer");
-      event.dataTransfer.effectAllowed = "move";
-      event.dataTransfer.setData("text/plain", item.id);
-    });
-    handle.addEventListener("dragend", () => { if (this.#sort?.handle === handle) this.#clearSort(); });
-    handle.addEventListener("click", () => {
-      const sort = this.#sort;
-      if (sort?.handle === handle && sort.mode === "keyboard") this.#commitSort(sort, sort.to);
-      else this.#startSort(item, items, handle, "keyboard");
-    });
-    handle.addEventListener("keydown", event => {
-      const sort = this.#sort;
-      if (sort?.mode !== "keyboard" || sort.handle !== handle) return;
-      if (event.key === "Tab" || event.key === "Escape") {
-        if (event.key === "Escape") event.preventDefault();
-        this.#clearSort();
-        return;
-      }
-      const step = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
-      if (!step) return;
-      event.preventDefault();
-      const index = Math.max(0, Math.min(sort.to + step, sort.ids.length - 1));
-      this.#previewPosition(sort, index);
-      this.#sortStatus.textContent = `第 ${index + 1} 项，共 ${sort.ids.length} 项。`;
-    });
-    handle.addEventListener("blur", () => {
-      if (this.#sort?.mode === "keyboard" && this.#sort.handle === handle) this.#clearSort();
-    });
-    return handle;
-  }
-
-  #startSort(item: ContextCatalogItem, items: ContextCatalogItem[], handle: HTMLButtonElement, mode: SortState["mode"]) {
-    this.#clearSort();
-    const ids = items.map(current => current.id);
-    const from = ids.indexOf(item.id);
-    const rows = ids.map(id => element<HTMLElement>(rowId(id)));
-    this.#sort = { item, ids, rows, handle, from, to: from, mode };
-    this.#root.dataset.sorting = mode;
-    element<HTMLElement>(rowId(item.id)).dataset.sortSource = "true";
-    handle.setAttribute("aria-pressed", "true");
-    if (mode === "keyboard") this.#sortStatus.textContent = "用上下方向键调整顺序，按空格或回车保存，按 Esc 取消。";
-  }
-
-  #pointerTarget(event: DragEvent, sort: SortState): number | undefined {
-    const row = event.target instanceof Element ? event.target.closest<HTMLElement>(".context-catalog-item") : null;
-    if (!row) return undefined;
-    const index = sort.rows.indexOf(row);
-    if (index < 0) return undefined;
-    const bounds = row.getBoundingClientRect();
-    const position = index + Number(event.clientY > bounds.top + bounds.height / 2);
-    return position > sort.from ? position - 1 : position;
-  }
-
-  #previewPosition(sort: SortState, to: number) {
-    delete sort.rows[sort.to]?.dataset.sortDrop;
-    sort.to = to;
-    const target = sort.rows[to];
-    if (target && to !== sort.from) target.dataset.sortDrop = to < sort.from ? "before" : "after";
-  }
-
-  #clearSort() {
-    const sort = this.#sort;
-    if (!sort) return;
-    this.#sort = undefined;
-    delete sort.rows[sort.to]?.dataset.sortDrop;
-    delete sort.rows[sort.from]?.dataset.sortSource;
-    delete this.#root.dataset.sorting;
-    sort.handle.setAttribute("aria-pressed", "false");
-    this.#sortStatus.textContent = "";
-  }
-
-  #commitSort(sort: SortState, to: number) {
-    this.#clearSort();
-    if (to === sort.from) return;
-    const ids = sort.ids.filter(id => id !== sort.item.id);
-    ids.splice(to, 0, sort.item.id);
-    void this.#save(async () => unwrap(await this.#bridge.saveContextCatalogOrder(sort.item.kind, ids)),
-      rowId(sort.item.id), ".context-sort-handle", "已保存顺序。");
-  }
-
   #focus(id: string, selector: string) { document.getElementById(id)?.querySelector<HTMLElement>(selector)?.focus(); }
 
   async #save(request: () => Promise<ContextCatalogItem[]>, id: string, selector: string, message: string) {
@@ -351,16 +278,20 @@ export class ContextDirectory {
     try {
       const items = await request();
       if (generation !== this.#generation) return;
+      if (this.#prompt.open) this.#prompt.close();
       this.#items = items;
       this.#onChanged(items);
       this.#render();
       this.#setFeedback(message);
     } catch (error) {
-      if (generation === this.#generation) this.#setFeedback(error instanceof Error ? error.message : "无法保存上下文目录。", true);
+      if (generation !== this.#generation) return;
+      const message = error instanceof Error ? error.message : "无法保存上下文目录。";
+      this.#setFeedback(message, true);
+      if (this.#prompt.open) this.#prompt.error(message);
     } finally {
       if (generation === this.#generation) {
         this.#setSaving(false);
-        this.#focus(id, this.#editingId ? "input" : selector);
+        if (!this.#prompt.open) this.#focus(id, this.#editingId ? "input" : selector);
       }
     }
   }

@@ -103,7 +103,9 @@ Markdown 使用打包在客户端内的 Marked 解析与 DOMPurify 清理，不�
 
 Vertex 表单接收多行服务账号 JSON。保存后展示从凭据读取的项目 ID 和已配置状态，更换时提交整份新 JSON。使用方式见 [Vertex 接入](provider/vertex.md)。
 
-「上下文目录」分为「规则」和「工具」两个页签。规则分组及条目顺序与对话侧栏一致。点「编辑」在原行改名，旁边的拖动手柄用于调整同组条目的顺序。排序时显示当前页签的所有排序值，松开手柄后保存新顺序。也可聚焦手柄，按空格或回车开始排序，用上下方向键移动，再按空格或回车保存，或按 Escape 取消。保存失败时保留已保存顺序或未提交的名称。普通对话、常驻对话和定时任务共享这份目录，切换后端时重新读取目录及用途配置。 [上下文模块](context.md)
+「上下文目录」分为「规则」和「工具」两个页签。规则分组及条目顺序与对话侧栏一致。系统提示词分组提供「新增」，点「编辑」可在独立对话框中修改名称和多行正文。删除需确认，影响全部用途。新增后在右栏按用途启用。其余规则和工具可以在原行改名。
+
+拖动手柄可调整同组条目的顺序。排序时显示当前页签的所有排序值，松开手柄后保存新顺序。也可聚焦手柄，按空格或回车开始排序，用上下方向键移动，再按空格或回车保存，或按 Escape 取消。保存失败时保留原顺序或未提交的编辑内容。普通对话、常驻对话和定时任务共享这份目录，切换后端时重新读取目录及用途配置。 [上下文模块](context.md)
 
 侧栏折叠的「待开放」入口展示后续功能的规划说明。
 
@@ -112,7 +114,7 @@ Vertex 表单接收多行服务账号 JSON。保存后展示从凭据读取的�
 | 记忆 | 长期记忆查看、管理与使用范围 |
 | 平台接入 | 聊天平台连接配置与状态 |
 
-面板分类与内容位于 [index.html](../../src/desktop/index.html)，分类导航和连接状态由 [renderer.ts](../../src/desktop/renderer.ts) 管理。三层模型配置由 `ModelSettings` 管理，目录页签、改名和拖动排序由 [ContextDirectory](../../src/desktop/context-directory.ts) 管理。模型配置保存在当前后端。切换后端时丢弃编辑状态并重新加载当前后端的数据。
+面板分类与内容位于 [index.html](../../src/desktop/index.html)，分类导航和连接状态由 [renderer.ts](../../src/desktop/renderer.ts) 管理。三层模型配置由 `ModelSettings` 管理，[ContextDirectory](../../src/desktop/context-directory.ts) 管理目录页签和条目，由 [ContextDirectorySort](../../src/desktop/context-directory-sort.ts) 处理拖动和键盘排序，[SystemPromptDialog](../../src/desktop/system-prompt-dialog.ts) 处理系统提示词的编辑与删除确认。模型配置保存在当前后端。切换后端时丢弃编辑状态并重新加载当前后端的数据。
 
 ## 开发者选项
 

@@ -2,20 +2,21 @@ import { DatabaseSync } from "node:sqlite";
 import type { ContextCatalogStore } from "../context/index.ts";
 import type { ScheduledTaskStore } from "../scheduled-tasks/index.ts";
 import { SqliteChatEvents } from "./chat-events.ts";
-import { SqliteContextCatalogStore } from "./context-catalog.ts";
+import { migrateSystemPrompts, SqliteContextCatalogStore } from "./context-catalog.ts";
 import type { ChatStore, PersistentChatStore } from "./contracts.ts";
 import { createModelRequestTable } from "./model-requests.ts";
 import { migrateScheduledInputSource } from "./scheduled-source-migration.ts";
 import { createScheduledTaskTables, SqliteScheduledTaskStore } from "./scheduled-tasks.ts";
 import { SqliteChatStore } from "./sqlite.ts";
 
-const schemaVersion = 11;
+const schemaVersion = 12;
 const chatSchemaVersion = 5;
 const firstCatalogSchemaVersion = 6;
 const phasedCatalogSchemaVersion = 7;
 const contextCatalogSchemaVersion = 8;
 const modelRequestsSchemaVersion = 9;
 const scheduledTasksSchemaVersion = 10;
+const scheduledSourceSchemaVersion = 11;
 const chatEventFields = `
   direction TEXT NOT NULL,
   kind TEXT NOT NULL,
@@ -46,7 +47,8 @@ function supportedVersion(db: DatabaseSync) {
   const version = db.prepare("PRAGMA user_version").get()?.user_version;
   if (version !== 0 && version !== chatSchemaVersion && version !== firstCatalogSchemaVersion
     && version !== phasedCatalogSchemaVersion && version !== contextCatalogSchemaVersion
-    && version !== modelRequestsSchemaVersion && version !== scheduledTasksSchemaVersion && version !== schemaVersion) {
+    && version !== modelRequestsSchemaVersion && version !== scheduledTasksSchemaVersion
+    && version !== scheduledSourceSchemaVersion && version !== schemaVersion) {
     throw new Error("Unsupported database version; refusing to modify user data.");
   }
   return version;
@@ -133,6 +135,7 @@ function initialize(db: DatabaseSync): void {
     if (version < modelRequestsSchemaVersion) createModelRequestTable(db);
     if (version < scheduledTasksSchemaVersion) createScheduledTaskTables(db);
     if (version === scheduledTasksSchemaVersion) migrateScheduledInputSource(db);
+    if (version <= scheduledSourceSchemaVersion) migrateSystemPrompts(db);
     if (version < schemaVersion) db.exec(`PRAGMA user_version=${schemaVersion}`);
     db.exec("COMMIT");
   } catch (error) {

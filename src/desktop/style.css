@@ -412,6 +412,22 @@
 .context-catalog-group { margin-top: 12px; }
 .context-catalog-group h3, .context-catalog-group p { margin: 0 0 3px; color: var(--settings-muted); font-size: 12px; }
 .context-catalog-group p { padding: 9px 0; }
+.context-prompt-heading { display: flex; align-items: center; justify-content: space-between; }
+.context-prompt-heading h3 { margin: 0; }
+.context-catalog-item:has(.context-prompt-delete) { grid-template-columns: minmax(0, 1fr) auto auto auto 34px; }
+.context-catalog-item .context-prompt-delete { color: #9a4333; }
+#system-prompt-dialog { width: 610px; max-height: calc(100vh - 48px); padding: 23px 26px; border-radius: 14px; }
+#system-prompt-dialog:has(fieldset[hidden]) { width: 440px; }
+#system-prompt-dialog::backdrop { background: #1b30223d; backdrop-filter: blur(2px); }
+#system-prompt-dialog h2 { margin: 0 0 8px; font-size: 18px; }
+#system-prompt-dialog p { margin: 6px 0; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+#system-prompt-note { color: var(--settings-muted); }
+#system-prompt-error { color: #963c32; }
+#system-prompt-fields { border: 0; margin: 0; padding: 0; min-width: 0; }
+#system-prompt-fields :is(input, textarea) { width: 100%; padding: 9px 11px; border: 1px solid #d8e0cf; border-radius: 7px; color: var(--settings-ink); background: #fff; font-size: 14px; }
+#system-prompt-content { display: block; height: clamp(140px, 35vh, 340px); resize: vertical; line-height: 1.6; }
+#system-prompt-count { display: block; margin-top: 6px; text-align: right; color: var(--settings-muted); font-size: 12px; }
+#system-prompt-dialog .dialog-actions { margin-top: 16px; }
 .context-catalog-item {
   position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto auto 34px; align-items: center;
   min-height: 40px; gap: 6px; border-bottom: 1px solid var(--settings-line); padding: 2px 0;

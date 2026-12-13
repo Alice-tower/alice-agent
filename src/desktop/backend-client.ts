@@ -3,12 +3,12 @@ import {
   API_VERSION, API_VERSION_MISMATCH, CLIENT_HEARTBEAT_INTERVAL_MS, DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS, CLIENT_SESSION_HEADER, ClientSessionResultSchema, DeveloperSettingsSchema,
   ConversationDetailSchema, ConversationSchema, ConversationsSchema, ErrorResponseSchema, ExecutionSnapshotSchema, isRunActive, PersistentChatDetailSchema,
   ModelsSchema, ModelSettingsSchema, ModelPolicyInputSchema, ModelPolicySchema, ModelUsageInputSchema, ProviderInputSchema, ProviderTestInputSchema, ProviderDetailsSchema, ProviderListSchema, RunSchema, ServerInfoSchema, SubmitMessageSchema,
-  ContextCatalogEditSchema, ContextCatalogItemSchema, ContextCatalogKindSchema, ContextCatalogOrderSchema, ContextPreviewInputSchema, ContextPreviewSchema, ContextProfileSchema, ContextSelectionSchema,
+  SystemPromptInputSchema, ContextCatalogEditSchema, ContextCatalogItemSchema, ContextCatalogKindSchema, ContextCatalogOrderSchema, ContextPreviewInputSchema, ContextPreviewSchema, ContextProfileSchema, ContextSelectionSchema,
   ModelRequestDetailSchema, ModelRequestGroupsSchema,
   PersistentChatSubmissionSchema, RunSubmissionSchema,
 } from "../api/contracts.ts";
 import type { ClientSessionResult, DeveloperSettings, ExecutionSnapshot, ModelPolicyInput, ModelUsage, ModelUsageInput, ProviderInput, ProviderTestInput, SubmitMessage } from "../api/contracts.ts";
-import type { ContextCatalogEdit, ContextCatalogItem, ContextPreviewInput, ContextSelection, ContextUsage } from "../api/contracts.ts";
+import type { SystemPromptInput, ContextCatalogEdit, ContextCatalogItem, ContextPreviewInput, ContextSelection, ContextUsage } from "../api/contracts.ts";
 import type { ModelRequestScope } from "../api/contracts.ts";
 import { ScheduledTaskPlanPageSchema, ScheduledTaskPlanSchema, ScheduledTaskRunPageSchema, ScheduledTaskRunSchema, ScheduledTaskSummarySchema, ScheduledTaskUpcomingSchema } from "../api/scheduled-tasks.ts";
 import type { ScheduledTaskPlanInput, ScheduledTaskPlanQuery, ScheduledTaskRunQuery } from "../api/scheduled-tasks.ts";
@@ -235,6 +235,12 @@ export class BackendClient {
     return settings;
   }
   contextCatalog() { return this.#request("/context/catalog", z.array(ContextCatalogItemSchema)); }
+  createSystemPrompt(input: SystemPromptInput) {
+    return this.#request("/context/catalog/system-prompts", ContextCatalogItemSchema, "POST", SystemPromptInputSchema.parse(input));
+  }
+  deleteSystemPrompt(id: string) {
+    return this.#request(`/context/catalog/${encodeURIComponent(id)}`, z.strictObject({}), "DELETE");
+  }
   async saveContextCatalogItem(id: string, input: ContextCatalogEdit) {
     const item = await this.#request(`/context/catalog/${encodeURIComponent(id)}`, ContextCatalogItemSchema, "PUT", ContextCatalogEditSchema.parse(input));
     if (item.id !== id) throw new ClientError("后端上下文目录数据不兼容。", "protocol");

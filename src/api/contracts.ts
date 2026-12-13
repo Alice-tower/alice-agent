@@ -1,10 +1,10 @@
 import { z } from "zod";
-import { MessageTextSchema } from "./message-text.ts";
+import { MAX_MESSAGE_TEXT_BYTES, MessageTextSchema } from "./message-text.ts";
 import { ScheduledTaskSourceSchema } from "./scheduled-tasks.ts";
 
 export { MAX_MESSAGE_TEXT_BYTES, MessageTextSchema } from "./message-text.ts";
 
-export const API_VERSION = 21;
+export const API_VERSION = 22;
 export const API_VERSION_MISMATCH = "version-mismatch";
 export const CLIENT_HEARTBEAT_INTERVAL_MS = 10_000;
 export const DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS = 30;
@@ -14,15 +14,28 @@ export const ContextUsageSchema = z.enum(["session-chat", "persistent-chat", "sc
 export const ContextItemIdSchema = z.string().max(128).regex(/^[a-z][a-z0-9.-]*$/);
 export const ContextCatalogKindSchema = z.enum(["system-prompt", "conversation-history", "user-prefix", "tool"]);
 export const ContextCatalogOrderSchema = z.strictObject({ itemIds: z.array(ContextItemIdSchema).min(1) });
-export const ContextCatalogEditSchema = z.strictObject({
+const encoder = new TextEncoder();
+export const SystemPromptInputSchema = z.strictObject({
   displayName: z.string().trim().min(1).max(80).refine(value => value.isWellFormed()),
+  content: z.string().refine(value => value.isWellFormed() && value.trim().length > 0, "请输入有效的提示词正文。")
+    .refine(value => encoder.encode(value).byteLength <= MAX_MESSAGE_TEXT_BYTES, `提示词正文最多为 ${MAX_MESSAGE_TEXT_BYTES / 1024} KiB（UTF-8）。`),
+});
+export type SystemPromptInput = z.infer<typeof SystemPromptInputSchema>;
+export const ContextCatalogEditSchema = SystemPromptInputSchema.partial({ content: true }).extend({
   sortOrder: z.number().int().optional(),
 });
-export const ContextCatalogItemSchema = ContextCatalogEditSchema.extend({
+const catalogMetadata = z.strictObject({
   id: ContextItemIdSchema, kind: ContextCatalogKindSchema,
+  displayName: SystemPromptInputSchema.shape.displayName,
   configType: z.enum(["boolean", "integer", "string"]),
-  sortOrder: ContextCatalogEditSchema.shape.sortOrder.unwrap(),
+  sortOrder: z.number().int(),
 });
+export const ContextCatalogItemSchema = z.discriminatedUnion("kind", [
+  catalogMetadata.extend({
+    kind: z.literal("system-prompt"), configType: z.literal("boolean"), content: SystemPromptInputSchema.shape.content,
+  }),
+  catalogMetadata.extend({ kind: ContextCatalogKindSchema.exclude(["system-prompt"]) }),
+]);
 export const ContextConfigValueSchema = z.union([z.boolean(), z.number().int(), z.string()]);
 export const ContextSelectionSchema = z.strictObject({ items: z.record(ContextItemIdSchema, ContextConfigValueSchema) });
 export const ContextProfileSchema = ContextSelectionSchema.extend({ usage: ContextUsageSchema });
@@ -238,7 +251,7 @@ export const ContextPreviewSchema = z.strictObject({
   evaluatedAt: z.number().int().nonnegative(),
   targetLabel: z.string().optional(),
   userMessage: z.string().optional(),
-  sections: z.array(ContextCatalogItemSchema.pick({ id: true, kind: true, displayName: true }).extend({
+  sections: z.array(catalogMetadata.pick({ id: true, kind: true, displayName: true }).extend({
     value: ContextConfigValueSchema,
     status: z.enum(["applied", "disabled", "no-content", "target-required", "gap-not-met"]),
     text: z.string().optional(),
@@ -252,7 +265,7 @@ export const ModelRequestScopeSchema = z.union([ConversationSchema.shape.id, z.l
 export type ModelRequestScope = z.infer<typeof ModelRequestScopeSchema>;
 
 const ContextAssemblySchema = z.strictObject({
-  rules: z.array(ContextCatalogItemSchema.pick({ id: true, kind: true, displayName: true }).extend({
+  rules: z.array(catalogMetadata.pick({ id: true, kind: true, displayName: true }).extend({
     value: ContextConfigValueSchema,
     applied: z.boolean(),
   }).strict()),

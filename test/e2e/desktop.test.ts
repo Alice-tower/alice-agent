@@ -296,7 +296,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.ok(await contextDrawer().getByText(/设置 → 模型服务/).isVisible());
   await contextOption("基础系统提示").waitFor();
   assert.deepEqual(await contextDrawer().locator("legend").allTextContents(), contextGroups);
-  assert.deepEqual(await systemPromptOrder(), ["rule.system-prompt", "rule.tool-instructions"]);
+  assert.deepEqual(await systemPromptOrder(), ["rule.system-prompt"]);
   assert.equal(await contextDrawer().locator("#context-choices label small").count(), 0);
   assert.equal(await inputSource().inputValue(), "rule.input-source");
   assert.ok(await inputSource().isChecked());
@@ -311,7 +311,6 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.equal(await promptDialog.getByRole("status").count(), 0);
   await promptDialog.getByRole("button", { name: "关闭", exact: true }).click();
   for (const [name, expected] of [
-    ["工具使用说明", /需要当前时间时调用 get_backend_time/],
     ["会话历史", /打开目标普通对话后可预览/],
     ["输入来源", /当前条件下没有可加入的内容/],
     ["消息时间", /当前配置已关闭/],
@@ -364,7 +363,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await contextOption("查询时间").check();
   await saveContext();
   assert.deepEqual(context.profile("scheduled-task").items, {
-    "rule.system-prompt": false, "rule.tool-instructions": true, "rule.history": false,
+    "rule.system-prompt": false, "rule.history": false,
     "rule.input-source": false, "rule.message-time": 2, "tool.backend-time": true,
   });
   await rulesUsage().selectOption("session-chat");
@@ -375,7 +374,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
     "关", "临时", "永久", "间隔超过 30 分钟时临时注入", "间隔超过 30 分钟时永久注入",
   ]);
   assert.equal(await messageTime().inputValue(), "0");
-  for (const name of ["基础系统提示", "会话历史", "工具使用说明", "查询时间"]) {
+  for (const name of ["基础系统提示", "会话历史", "查询时间"]) {
     assert.ok(await contextOption(name).isChecked(), `${name} 应默认启用`);
   }
   assert.equal(await contextOption("注入当前时间").count(), 0);
@@ -398,19 +397,19 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.ok(await previewTab("会话历史").isDisabled());
   assert.ok(await previewTab("输入来源").isDisabled());
   assert.equal(await assemblyPanel.getByRole("region", { name: "基础系统提示", exact: true }).count(), 0);
-  await assemblyPanel.getByRole("region", { name: "工具使用说明", exact: true }).getByText(/需要当前时间时调用 get_backend_time/).waitFor();
+  assert.equal(await previewTab("工具使用说明").count(), 0);
   await assemblyPanel.getByRole("region", { name: "查询时间", exact: true }).getByText(/"name": "get_backend_time"/).waitFor();
   await assemblyPanel.getByRole("region", { name: "消息时间", exact: true }).getByText(/"timestamp":/).waitFor();
   const assembledUser = assemblyPanel.getByRole("region", { name: "用户消息", exact: true });
   assert.match(await assembledUser.innerText(), /【系统注入】[\s\S]*"timestamp":[\s\S]*【输入内容】\s*预览草稿 <em>原文<\/em>/);
   assert.equal(await assembledUser.locator("em").count(), 0);
-  await previewTab("工具使用说明").click();
-  const toolInstructionsPanel = overallDialog.getByRole("tabpanel", { name: "工具使用说明", exact: true });
-  assert.match(await toolInstructionsPanel.locator("pre").innerText(), /需要当前时间时调用 get_backend_time/);
-  assert.equal(await previewTab("工具使用说明").getAttribute("aria-selected"), "true");
+  await previewTab("查询时间").click();
+  const toolPanel = overallDialog.getByRole("tabpanel", { name: "查询时间", exact: true });
+  assert.match(await toolPanel.locator("pre").innerText(), /get_backend_time/);
+  assert.equal(await previewTab("查询时间").getAttribute("aria-selected"), "true");
   assert.equal(await previewTab("消息时间").getAttribute("aria-selected"), "false");
   assert.equal(await assembledUser.count(), 0);
-  await previewTab("工具使用说明").press("ArrowDown");
+  await previewTab("查询时间").press("ArrowUp");
   const timePanel = overallDialog.getByRole("tabpanel", { name: "消息时间", exact: true });
   assert.match(await timePanel.locator("pre").innerText(), /"timestamp":/);
   assert.equal(await previewTab("消息时间").getAttribute("aria-selected"), "true");
@@ -430,7 +429,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await rulePreview("消息时间").click();
   const singleDialog = page.getByRole("dialog", { name: "消息时间预览", exact: true });
   await singleDialog.getByRole("region", { name: "消息时间", exact: true }).getByText(/"timestamp":/).waitFor();
-  assert.equal(await singleDialog.getByRole("region", { name: "工具使用说明", exact: true }).count(), 0);
+  assert.equal(await singleDialog.getByRole("region", { name: "查询时间", exact: true }).count(), 0);
   await page.keyboard.press("Escape");
   await singleDialog.waitFor({ state: "hidden" });
   assert.ok(await contextDrawer().isVisible());
@@ -440,7 +439,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await saveContext();
   assert.deepEqual(context.profile("session-chat"), {
     usage: "session-chat",
-    items: { "rule.system-prompt": false, "rule.tool-instructions": true, "rule.history": false,
+    items: { "rule.system-prompt": false, "rule.history": false,
       "rule.input-source": true, "rule.message-time": 1, "tool.backend-time": true },
   });
   await sidebarButton("收起侧栏").click();
@@ -583,12 +582,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
     assert.ok(!await page.getByTestId("backend-url").isVisible());
   }
   await settingsNav.getByText("待开放", { exact: true }).click();
-  assert.equal(systemPrompts.length, 3);
-  for (const prompt of systemPrompts) {
-    assert.doesNotMatch(prompt, /当前时间（UTC）：/);
-    assert.doesNotMatch(prompt, /你是用户的私人助理/);
-    assert.match(prompt, /get_backend_time/);
-  }
+  assert.deepEqual(systemPrompts, ["", "", ""]);
   const firstRun = service.conversation(service.listConversations()[0]!.id).runs[0]!;
   const prefixedUser = `【系统注入】\n${JSON.stringify({ timestamp: new Date(firstRun.createdAt).toISOString() })}\n\n【输入内容】\n读取后端当前时间，计算今天还剩多久`;
   assert.deepEqual(userPrompts, [[prefixedUser], [prefixedUser], [prefixedUser]]);
@@ -621,11 +615,37 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setContentSize(1180, 820));
   await page.waitForFunction(() => innerWidth === 1180);
 
-  const dragInstructions = rules.getByRole("button", { name: "调整工具使用说明的顺序", exact: true });
+  const addPrompt = rules.getByRole("button", { name: "新增系统提示词", exact: true });
+  const newPrompt = page.getByRole("dialog", { name: "新增系统提示词", exact: true });
+  const deletePrompt = page.getByRole("dialog", { name: "删除系统提示词", exact: true });
+  await addPrompt.click();
+  await newPrompt.getByLabel("显示名称").fill("临时草稿");
+  await newPrompt.getByRole("button", { name: "保存" }).click();
+  await newPrompt.getByRole("alert").filter({ hasText: "提示词正文" }).waitFor();
+  await newPrompt.getByLabel("提示词正文").fill("待删除");
+  await newPrompt.getByRole("button", { name: "保存" }).click();
+  const removeDraft = rules.getByRole("button", { name: "删除临时草稿" });
+  await removeDraft.click();
+  await deletePrompt.getByRole("button", { name: "取消" }).click();
+  await removeDraft.click();
+  await deletePrompt.getByRole("button", { name: "确认删除" }).click();
+  await removeDraft.waitFor({ state: "hidden" });
+  assert.equal(context.catalog().some(item => item.displayName === "临时草稿"), false);
+
+  const styleText = "先给结论。\n\n<保持原文>";
+  await addPrompt.click();
+  await newPrompt.getByLabel("显示名称").fill("回复风格");
+  await newPrompt.getByLabel("提示词正文").fill(styleText);
+  await page.screenshot({ path: resolve("tmp/screenshots/alice-system-prompt.png") });
+  await newPrompt.getByRole("button", { name: "保存" }).click();
+  const dragStyle = rules.getByRole("button", { name: "调整回复风格的顺序", exact: true });
+  await dragStyle.waitFor();
+  const styleId = context.catalog().find(item => item.displayName === "回复风格")?.id;
+  assert.ok(styleId);
   const promptRows = rules.getByRole("region", { name: "系统提示词", exact: true }).locator(".context-catalog-item");
   const historyRow = rules.getByRole("region", { name: "会话历史", exact: true }).locator(".context-catalog-item");
   const directoryFeedback = page.locator("#context-catalog-feedback");
-  assert.ok(await dragInstructions.evaluate(handle => handle.previousElementSibling?.textContent === "编辑" && (handle as HTMLButtonElement).draggable));
+  assert.ok(await dragStyle.evaluate(handle => handle.previousElementSibling?.textContent === "删除" && (handle as HTMLButtonElement).draggable));
   const beforeMove = context.catalog();
   await catalog.evaluate(root => {
     root.addEventListener("dragover", () => {
@@ -634,29 +654,29 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
     }, { once: true });
   });
   const dropBefore = { targetPosition: { x: 12, y: 6 } };
-  await dragInstructions.dragTo(historyRow, dropBefore);
+  await dragStyle.dragTo(historyRow, dropBefore);
   assert.equal(await catalog.getAttribute("data-visible-ranks-during-drag"), "5");
   assert.equal(await catalog.locator(".context-sort-value:visible").count(), 0);
   assert.deepEqual(context.catalog(), beforeMove);
-  await dragInstructions.press("Space");
+  await dragStyle.press("Space");
   assert.equal(await catalog.locator(".context-sort-value:visible").count(), 5);
-  await dragInstructions.press("ArrowUp");
+  await dragStyle.press("ArrowUp");
   await page.screenshot({ path: resolve("tmp/screenshots/alice-context-order.png") });
-  await dragInstructions.press("Escape");
+  await dragStyle.press("Escape");
   assert.ok(await settingsDialog.isVisible());
   assert.equal(await catalog.locator(".context-sort-value:visible").count(), 0);
   assert.deepEqual(context.catalog(), beforeMove);
 
   t.mock.method(storage.contextCatalog, "update", () => { throw new Error("simulated sort save failure"); }, { times: 1 });
-  await dragInstructions.dragTo(promptRows.first(), dropBefore);
+  await dragStyle.dragTo(promptRows.first(), dropBefore);
   await directoryFeedback.filter({ hasText: "后端暂时无法完成请求" }).waitFor();
-  assert.deepEqual(await promptRows.locator("strong").allTextContents(), ["基础系统提示", "工具使用说明"]);
+  assert.deepEqual(await promptRows.locator("strong").allTextContents(), ["基础系统提示", "回复风格"]);
   assert.deepEqual(context.catalog(), beforeMove);
-  await dragInstructions.dragTo(promptRows.first(), dropBefore);
+  await dragStyle.dragTo(promptRows.first(), dropBefore);
   await directoryFeedback.filter({ hasText: "已保存顺序" }).waitFor();
-  assert.deepEqual(await promptRows.locator("strong").allTextContents(), ["工具使用说明", "基础系统提示"]);
+  assert.deepEqual(await promptRows.locator("strong").allTextContents(), ["回复风格", "基础系统提示"]);
   assert.deepEqual(context.catalog().filter(item => item.kind === "system-prompt").map(item => [item.id, item.sortOrder]),
-    [["rule.tool-instructions", 1], ["rule.system-prompt", 2]]);
+    [[styleId, 1], ["rule.system-prompt", 2]]);
 
   const historyRule = context.catalog().find(item => item.id === "rule.history");
   await rules.getByRole("button", { name: "编辑会话历史", exact: true }).click();
@@ -670,8 +690,16 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await catalog.getByRole("button", { name: "编辑已完成对话历史", exact: true }).waitFor();
   assert.deepEqual(context.catalog().find(item => item.id === "rule.history"), { ...historyRule, displayName: "已完成对话历史" });
   await editBasePrompt.click();
-  await catalog.getByRole("textbox", { name: "显示名称" }).fill("助手基础提示");
-  await catalog.getByRole("button", { name: "保存", exact: true }).click();
+  const editPrompt = page.getByRole("dialog", { name: "编辑系统提示词", exact: true });
+  const editedText = "用中文回答。\n保留单位。";
+  await editPrompt.getByLabel("显示名称").fill("助手基础提示");
+  assert.equal(await editPrompt.getByLabel("提示词正文").inputValue(), "你是用户的私人助理。请用中文简洁回答。");
+  await editPrompt.getByLabel("提示词正文").fill(editedText);
+  t.mock.method(storage.contextCatalog, "update", () => { throw new Error("simulated prompt save failure"); }, { times: 1 });
+  await editPrompt.getByRole("button", { name: "保存" }).click();
+  await editPrompt.getByRole("alert").filter({ hasText: "后端暂时无法完成请求" }).waitFor();
+  assert.equal(await editPrompt.getByLabel("提示词正文").inputValue(), editedText);
+  await editPrompt.getByRole("button", { name: "保存" }).click();
   await catalog.getByRole("button", { name: "编辑助手基础提示" }).waitFor();
   const basePrompt = context.catalog().find(item => item.id === "rule.system-prompt");
   assert.equal(basePrompt?.displayName, "助手基础提示");
@@ -722,6 +750,16 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.equal(await pin().getAttribute("aria-current"), "true");
   assert.equal(await page.getByTestId("conversation-list").getByText("常驻对话", { exact: true }).count(), 0);
   assert.equal(await page.getByTestId("messages").locator(".message.user").count(), 0);
+  await sidebarButton("组装规则").click();
+  await contextOption("回复风格").waitFor();
+  assert.ok(!await contextOption("回复风格").isChecked());
+  await contextOption("回复风格").check();
+  await rulePreview("回复风格").click();
+  const stylePreview = page.getByRole("dialog", { name: "回复风格预览", exact: true });
+  assert.equal(await stylePreview.locator("pre").textContent(), styleText);
+  await stylePreview.getByRole("button", { name: "关闭" }).click();
+  await saveContext();
+  await sidebarButton("收起侧栏").click();
   await page.getByTestId("message-input").fill("在常驻对话中读取时间");
   await page.getByTestId("send").click();
   await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
@@ -733,7 +771,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.equal(conversationRun.id, persistentRun.id);
   assert.deepEqual(await contentOrder(), expectedOrder);
   assert.equal(systemPrompts.length, 6);
-  for (const prompt of systemPrompts.slice(3)) assert.match(prompt, /get_backend_time[\s\S]*你是用户的私人助理/);
+  for (const prompt of systemPrompts.slice(3)) assert.equal(prompt, `${styleText}\n\n${editedText}`);
   await page.getByTestId("conversation-item").first().click();
   await page.getByTestId("messages").getByText("读取后端当前时间，计算今天还剩多久", { exact: true }).waitFor();
   const firstReasoning = page.locator(".message.assistant .reasoning").first();
@@ -764,7 +802,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await sidebarButton("展开侧栏").click();
   assert.equal(await rulesUsage().inputValue(), "persistent-chat");
   await contextOption("助手基础提示").waitFor();
-  assert.deepEqual(await systemPromptOrder(), ["rule.tool-instructions", "rule.system-prompt"]);
+  assert.deepEqual(await systemPromptOrder(), [styleId, "rule.system-prompt"]);
   assert.ok(await contextOption("助手基础提示").isChecked());
   assert.ok(await contextOption("已完成对话历史").isChecked());
   assert.ok(await inputSource().isChecked());
@@ -847,7 +885,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.equal(copiedRequest, service.requestRecord(conversationRun.conversationId, storedRound.id).request.body);
   assert.equal(JSON.parse(copiedRequest).messages.at(-1).role, "tool");
   await raw.getByRole("button", { name: "组装快照", exact: true }).click();
-  assert.deepEqual(JSON.parse(await raw.locator("pre").innerText()).round.messageRoles, ["system", "user", "assistant", "tool"]);
+  assert.deepEqual(JSON.parse(await raw.locator("pre").innerText()).round.messageRoles, ["user", "assistant", "tool"]);
   await requestDialog.getByRole("button", { name: "上一条", exact: true }).click();
   await requestDialog.getByRole("heading", { name: "请求详情 · 第 1 轮", exact: true }).waitFor();
   await raw.locator("pre").waitFor();

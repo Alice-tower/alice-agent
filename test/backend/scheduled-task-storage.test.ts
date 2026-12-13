@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { ScheduledTaskPlan, ScheduledTaskRun } from "../../src/api/scheduled-tasks.ts";
+import { initialSystemPrompt } from "../../src/context/index.ts";
 import { openSqliteStorage } from "../../src/storage/index.ts";
 
 function once(): ScheduledTaskPlan {
@@ -35,13 +36,13 @@ test("v9 databases gain schedules without changing existing conversations and co
   initial.close();
   const legacy = new DatabaseSync(path);
   try {
-    legacy.exec("DROP TABLE scheduled_task_runs; DROP TABLE scheduled_task_plans; PRAGMA user_version=9;");
+    legacy.exec("DROP TABLE scheduled_task_runs; DROP TABLE scheduled_task_plans; ALTER TABLE context_items DROP COLUMN content; PRAGMA user_version=9;");
   } finally { legacy.close(); }
 
   const upgraded = openSqliteStorage(path);
   try {
     assert.equal(upgraded.chat.listConversations()[0]?.id, sessionId);
-    assert.deepEqual(upgraded.contextCatalog.initialize([]), [catalog]);
+    assert.deepEqual(upgraded.contextCatalog.initialize([]), [catalog, initialSystemPrompt]);
     assert.deepEqual(upgraded.scheduledTasks.upcoming(), []);
     upgraded.scheduledTasks.savePlan(plan);
   } finally { upgraded.close(); }

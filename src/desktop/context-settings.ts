@@ -225,7 +225,7 @@ export class ContextSettings {
     const usage = this.#usage;
     if (!profile || this.#saves.has(usage) || !this.#profileForm.reportValidity()) return;
     const { items } = this.#selectedItems();
-    const unsaved = Object.entries(items).some(([id, value]) => value !== profile.items[id]);
+    const unsaved = Object.entries(items).some(([id, value]) => value !== (profile.items[id] ?? false));
     const needsConversation = !item || item.kind === "conversation-history" || item.kind === "user-prefix";
     const input = {
       usage,

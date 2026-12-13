@@ -1,29 +1,19 @@
-import type { ContextAssembly, ContextPreview, UserMessagePrefix } from "../api/contracts.ts";
+import type { ContextCatalogEdit, ContextCatalogItem, SystemPromptInput, ContextAssembly, ContextPreview, UserMessagePrefix } from "../api/contracts.ts";
 import type { JsonObject, ProviderMessage } from "../provider/index.ts";
 import type { RuntimeServices, RuntimeTool } from "../runtime/index.ts";
 import { runContextRules } from "./rules.ts";
 import { formatUserMessage } from "./user-message.ts";
+import { ContextCatalog, ContextConfigurationError, initialSystemPrompt, type ContextCatalogStore } from "./catalog.ts";
 
-export { formatUserMessage };
+export { formatUserMessage, ContextConfigurationError, initialSystemPrompt };
+export type { ContextCatalogStore, ContextCatalogItem };
 
 const conversationUsages = ["session-chat", "persistent-chat"] as const;
 const usages = [...conversationUsages, "scheduled-task"] as const;
-const catalogKindOrder = { "system-prompt": 0, "conversation-history": 1, "user-prefix": 2, tool: 3 } as const;
 const inputGapThresholdMs = 30 * 60_000;
 export type ContextUsage = typeof usages[number];
 export type ContextConfigValue = boolean | number | string;
 export type InputSourceReader = () => JsonObject | undefined;
-
-export interface ContextCatalogEdit {
-  displayName: string;
-  sortOrder?: number;
-}
-
-export interface ContextCatalogItem extends Required<ContextCatalogEdit> {
-  id: string;
-  kind: keyof typeof catalogKindOrder;
-  configType: "boolean" | "integer" | "string";
-}
 
 export interface ContextSelection {
   items: Record<string, ContextConfigValue>;
@@ -42,21 +32,17 @@ interface LegacyContextProfile {
 
 export type StoredContextProfile = (ContextProfile & { version: 2 }) | LegacyContextProfile;
 
-export interface ContextCatalogStore {
-  initialize(items: readonly ContextCatalogItem[]): ContextCatalogItem[];
-  update(items: readonly Pick<ContextCatalogItem, "id" | "displayName" | "sortOrder">[]): void;
-}
-
 export interface ContextProfileStore {
   load(): Promise<StoredContextProfile[] | undefined>;
   save(profiles: readonly ContextProfile[]): Promise<void>;
 }
 
-export interface ContextToolRegistration extends Required<ContextCatalogEdit> {
+export interface ContextToolRegistration {
+  displayName: string;
+  sortOrder: number;
   id: string;
   tool: RuntimeTool;
   enabledByDefault?: boolean;
-  systemSection?: string;
 }
 
 export interface ContextHistory {
@@ -86,19 +72,6 @@ interface PreparedRun extends Pick<RuntimeServices, "tools" | "allowedTools" | "
   assembly: ContextAssembly;
 }
 
-export class ContextConfigurationError extends Error {
-  readonly status: 400 | 404;
-
-  constructor(status: 400 | 404, message: string) {
-    super(message);
-    this.status = status;
-  }
-}
-
-function catalogItem(kind: ContextCatalogItem["kind"], { id, displayName, sortOrder }: Required<ContextCatalogEdit> & { id: string }, configType: ContextCatalogItem["configType"]): ContextCatalogItem {
-  return { id, kind, displayName, sortOrder, configType };
-}
-
 function validValue(item: ContextCatalogItem, value: ContextConfigValue): boolean {
   if (item.configType === "integer") {
     return typeof value === "number" && Number.isSafeInteger(value)
@@ -110,10 +83,8 @@ function validValue(item: ContextCatalogItem, value: ContextConfigValue): boolea
 export class ContextService {
   readonly #runRules = new Map(runContextRules.map(rule => [rule.id, rule]));
   readonly #tools: Map<string, ContextToolRegistration>;
-  readonly #catalogStore: ContextCatalogStore;
+  readonly #catalog: ContextCatalog;
   readonly #profileStore: ContextProfileStore;
-  #catalog = new Map<string, ContextCatalogItem>();
-  #defaultItems = new Map<string, ContextConfigValue>();
   #profiles: ContextProfile[] = [];
   #pending: Promise<unknown> = Promise.resolve();
 
@@ -123,53 +94,53 @@ export class ContextService {
       throw new Error("Context rule IDs, tool IDs and tool protocol names must be unique.");
     }
     this.#tools = new Map(options.tools.map(tool => [tool.id, tool]));
-    this.#catalogStore = options.catalog;
+    this.#catalog = new ContextCatalog(options.catalog);
     this.#profileStore = options.profiles;
   }
 
   async initialize(): Promise<void> {
-    const definitions = [
-      ...runContextRules.map(rule => ({
-        item: catalogItem(rule.kind, rule, typeof rule.defaultValue === "number" ? "integer" : "boolean"),
-        defaultValue: rule.defaultValue,
-      })),
-      ...[...this.#tools.values()].map(entry => ({
-        item: catalogItem("tool", entry, "boolean"),
-        defaultValue: entry.enabledByDefault ?? false,
-      })),
-    ];
-    const storedItems = new Map(this.#catalogStore.initialize(definitions.map(({ item }) => item)).map(item => [item.id, item]));
-    this.#catalog = new Map(definitions.flatMap(({ item }) => {
-      const stored = storedItems.get(item.id);
-      return stored?.kind === item.kind ? [[item.id, { ...item, displayName: stored.displayName, sortOrder: stored.sortOrder }]] : [];
-    }));
-    this.#defaultItems = new Map(definitions.filter(({ item }) => this.#catalog.has(item.id)).map(({ item, defaultValue }) => [item.id, defaultValue]));
+    this.#catalog.initialize([...this.#tools.values()]);
     const saved = await this.#profileStore.load();
     const savedUsages = new Set(saved?.map(profile => profile.usage));
     if (saved && (savedUsages.size !== saved.length || conversationUsages.some(usage => !savedUsages.has(usage)))) {
       throw new Error("Invalid context profiles: each conversation usage must appear once and the scheduled usage cannot repeat.");
     }
     const profiles = saved?.map(profile => profile.version === 2
-      ? { usage: profile.usage, items: profile.items }
+      ? { usage: profile.usage, items: { ...profile.items } }
       : this.#migrateProfile(profile)) ?? [];
     for (const usage of usages) {
-      if (!savedUsages.has(usage)) profiles.push({ usage, items: Object.fromEntries(this.#defaultsFor(usage)) });
+      if (!savedUsages.has(usage)) profiles.push({ usage, items: Object.fromEntries(this.#catalog.defaults(usage)) });
     }
+    const removed = this.#prunePromptSelections(profiles);
     for (const { items } of profiles) {
       for (const [id, value] of Object.entries(items)) {
         const item = this.#catalog.get(id);
         if (item && !validValue(item, value)) throw new Error(`Invalid stored context value for ${id}.`);
       }
     }
-    if (savedUsages.size < usages.length || saved?.some(profile => profile.version !== 2)) await this.#profileStore.save(profiles);
+    if (removed || savedUsages.size < usages.length || saved?.some(profile => profile.version !== 2)) await this.#profileStore.save(profiles);
     this.#profiles = profiles;
+  }
+
+  // SQLite owns prompt existence. Prune stale file references on startup or the next profile write.
+  #prunePromptSelections(profiles: ContextProfile[]) {
+    let removed = false;
+    for (const { items } of profiles) {
+      for (const id of Object.keys(items)) {
+        if (!this.#catalog.get(id) && (id.startsWith("prompt.") || id === initialSystemPrompt.id || id === "rule.tool-instructions")) {
+          delete items[id];
+          removed = true;
+        }
+      }
+    }
+    return removed;
   }
 
   #migrateProfile({ usage, version, ruleIds, toolIds }: LegacyContextProfile): ContextProfile {
     const selected = [...ruleIds, ...toolIds];
     if (new Set(selected).size !== selected.length) throw new Error("Invalid context profile: duplicate item IDs.");
     const items: ContextSelection["items"] = Object.fromEntries(selected.map(id => [id, true]));
-    for (const [id, defaultValue] of this.#defaultItems) {
+    for (const [id, defaultValue] of this.#catalog.defaults(usage)) {
       const kind = this.#catalog.get(id)?.kind;
       if (kind === "user-prefix" || typeof defaultValue !== "boolean") {
         items[id] = defaultValue;
@@ -182,47 +153,14 @@ export class ContextService {
     return { usage, items };
   }
 
-  #defaultsFor(usage: ContextUsage) {
-    return [...this.#defaultItems].map(([id, value]) =>
-      [id, usage === "scheduled-task" && this.#tools.has(id) ? false : value] as const);
-  }
-
-  catalog(): ContextCatalogItem[] {
-    return [...this.#catalog.values()].sort((a, b) => catalogKindOrder[a.kind] - catalogKindOrder[b.kind]
-      || a.sortOrder - b.sortOrder || a.id.localeCompare(b.id, "en"))
-      .map(item => ({ ...item }));
-  }
+  catalog() { return this.#catalog.list(); }
+  createSystemPrompt(input: SystemPromptInput) { return this.#catalog.createPrompt(input); }
+  deleteSystemPrompt(id: string) { this.#catalog.deletePrompt(id); }
+  editCatalogItem(id: string, edit: ContextCatalogEdit) { return this.#catalog.edit(id, edit); }
+  reorderCatalog(kind: ContextCatalogItem["kind"], itemIds: readonly string[]) { return this.#catalog.reorder(kind, itemIds); }
 
   toolNames(): string[] {
     return [...this.#tools.values()].map(({ tool }) => tool.name);
-  }
-
-  editCatalogItem(id: string, edit: ContextCatalogEdit): ContextCatalogItem {
-    const existing = this.#catalog.get(id);
-    if (!existing) throw new ContextConfigurationError(404, "上下文目录项不存在。");
-    const next = { ...existing, displayName: edit.displayName, sortOrder: edit.sortOrder ?? existing.sortOrder };
-    this.#catalogStore.update([next]);
-    this.#catalog.set(id, next);
-    return { ...next };
-  }
-
-  reorderCatalog(kind: ContextCatalogItem["kind"], itemIds: readonly string[]): ContextCatalogItem[] {
-    const catalog = this.catalog();
-    const group = catalog.filter(item => item.kind === kind);
-    const invalidOrder = "排序必须包含同一分组的全部目录项，每项只能出现一次。";
-    if (itemIds.length !== group.length) throw new ContextConfigurationError(400, invalidOrder);
-    if (group.every((item, index) => item.id === itemIds[index])) return catalog;
-
-    const remaining = new Map(group.map(item => [item.id, item]));
-    const updated = itemIds.map((id, index) => {
-      const item = remaining.get(id);
-      if (!item) throw new ContextConfigurationError(400, invalidOrder);
-      remaining.delete(id);
-      return { ...item, sortOrder: index + 1 };
-    });
-    this.#catalogStore.update(updated);
-    for (const item of updated) this.#catalog.set(item.id, item);
-    return this.catalog();
   }
 
   profile(usage: ContextUsage): ContextProfile {
@@ -230,7 +168,7 @@ export class ContextService {
     if (!profile) throw new Error(`Missing context profile for ${usage}.`);
     return {
       usage,
-      items: Object.fromEntries(this.#defaultsFor(usage).map(([id, defaultValue]) => [id, profile.items[id] ?? defaultValue])),
+      items: Object.fromEntries(this.#catalog.defaults(usage).map(([id, defaultValue]) => [id, profile.items[id] ?? defaultValue])),
     };
   }
 
@@ -238,8 +176,10 @@ export class ContextService {
     const items = { ...selection.items };
     const save = this.#pending.then(async () => {
       const values = this.#selectionValues(usage, items);
-      const next = this.#profiles.map(profile => profile.usage === usage
-        ? { usage, items: { ...profile.items, ...values } } : profile);
+      const next = this.#profiles.map(profile => ({
+        usage: profile.usage, items: { ...profile.items, ...(profile.usage === usage && values) },
+      }));
+      this.#prunePromptSelections(next);
       await this.#profileStore.save(next);
       this.#profiles = next;
       return this.profile(usage);
@@ -266,15 +206,13 @@ export class ContextService {
     { historyAvailable = true, sourceAvailable = true, itemId }: Pick<ContextPreviewRunInput, "historyAvailable" | "sourceAvailable" | "itemId"> = {},
   ) {
     const catalog = this.catalog();
-    const rules = catalog.filter(item => itemId === undefined || item.id === itemId)
-      .map(item => this.#runRules.get(item.id)).filter(rule => rule !== undefined);
+    const selected = catalog.filter(item => itemId === undefined || item.id === itemId);
+    const rules = selected.map(item => this.#runRules.get(item.id)).filter(rule => rule !== undefined);
     const selectedTools = catalog.filter(item => items[item.id] === true).map(item => this.#tools.get(item.id)).filter(tool => tool !== undefined);
     const history = historyAvailable && rules.some(rule => rule.kind === "conversation-history" && items[rule.id] === true)
       ? readHistory() : { messages: [], runs: [] };
-    const systemSections = rules.filter(rule => rule.kind === "system-prompt")
-      .filter(rule => items[rule.id] === true)
-      .map(rule => ({ id: rule.id, text: rule.systemSection(selectedTools) }))
-      .filter(section => section.text);
+    const prompts = selected.flatMap(item => item.kind === "system-prompt" && items[item.id] === true
+      ? [{ id: item.id, text: item.content }] : []);
     const prefixRules = sourceAvailable ? rules.filter(rule => rule.kind === "user-prefix") : [];
     const checksInputGap = prefixRules.some(rule => items[rule.id] === 3 || items[rule.id] === 4);
     const previousInputAt = checksInputGap && historyAvailable ? readPreviousInputAt() : undefined;
@@ -294,7 +232,7 @@ export class ContextService {
     }
     const parts = [...userPrefix.temporary, ...userPrefix.permanent].sort((a, b) => a.position - b.position);
     return {
-      catalog, history, systemSections, selectedTools, userPrefix, parts, afterInputGap,
+      catalog, history, prompts, selectedTools, userPrefix, parts, afterInputGap,
       inputGap: checksInputGap ? { thresholdMs: inputGapThresholdMs, previousInputAt, elapsedMs } : undefined,
       userMessage: formatUserMessage(userMessage, parts),
     };
@@ -306,7 +244,7 @@ export class ContextService {
     if (itemId !== undefined && !Object.hasOwn(items, itemId)) {
       throw new ContextConfigurationError(404, "上下文目录项不存在。");
     }
-    const { catalog, history, systemSections, selectedTools, userPrefix, parts, afterInputGap, userMessage } =
+    const { catalog, history, prompts, selectedTools, userPrefix, parts, afterInputGap, userMessage } =
       this.#assemble(input, items, { historyAvailable, sourceAvailable, itemId });
     const sections = catalog.filter(item => itemId === undefined || item.id === itemId)
       .map(({ id, kind, displayName }): ContextPreview["sections"][number] => {
@@ -317,7 +255,7 @@ export class ContextService {
 
         switch (kind) {
           case "system-prompt": {
-            const text = systemSections.find(part => part.id === id)?.text;
+            const text = prompts.find(part => part.id === id)?.text;
             if (text) return { ...section, status: "applied", text };
             break;
           }
@@ -355,11 +293,11 @@ export class ContextService {
 
   prepareRun(input: ContextRunInput): PreparedRun {
     const { items } = this.profile(input.usage);
-    const { catalog, history, systemSections, selectedTools, userPrefix, parts, inputGap, userMessage } = this.#assemble(input, items);
-    const systemPrompt = systemSections.map(section => section.text).join("\n\n");
+    const { catalog, history, prompts, selectedTools, userPrefix, parts, inputGap, userMessage } = this.#assemble(input, items);
+    const systemPrompt = prompts.map(section => section.text).join("\n\n");
     const systemMessages: ProviderMessage[] = systemPrompt ? [{ role: "system", content: systemPrompt }] : [];
     const applied = new Set([
-      ...systemSections.map(section => section.id), ...parts.map(part => part.ruleId), ...selectedTools.map(tool => tool.id),
+      ...prompts.map(section => section.id), ...parts.map(part => part.ruleId), ...selectedTools.map(tool => tool.id),
     ]);
     return {
       messages: [...systemMessages, ...history.messages, { role: "user", content: userMessage }],
