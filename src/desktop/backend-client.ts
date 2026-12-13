@@ -5,6 +5,7 @@ import {
   ModelsSchema, ModelSettingsSchema, ModelPolicyInputSchema, ModelPolicySchema, ModelUsageInputSchema, ProviderInputSchema, ProviderTestInputSchema, ProviderDetailsSchema, ProviderListSchema, RunSchema, ServerInfoSchema, SubmitMessageSchema,
   ContextCatalogEditSchema, ContextCatalogItemSchema, ContextCatalogKindSchema, ContextCatalogOrderSchema, ContextPreviewInputSchema, ContextPreviewSchema, ContextProfileSchema, ContextSelectionSchema,
   ModelRequestDetailSchema, ModelRequestGroupsSchema,
+  PersistentChatSubmissionSchema, RunSubmissionSchema,
 } from "../api/contracts.ts";
 import type { ClientSessionResult, DeveloperSettings, ExecutionSnapshot, ModelPolicyInput, ModelUsage, ModelUsageInput, ProviderInput, ProviderTestInput, SubmitMessage } from "../api/contracts.ts";
 import type { ContextCatalogEdit, ContextCatalogItem, ContextPreviewInput, ContextSelection, ContextUsage } from "../api/contracts.ts";
@@ -306,11 +307,11 @@ export class BackendClient {
     return this.#request(path, ScheduledTaskRunSchema, "POST", { requestId });
   }
   submit(id: string, input: SubmitMessage) {
-    return this.#submit(`/conversations/${encodeURIComponent(id)}/messages`, RunSchema, input);
+    return this.#submit(`/conversations/${encodeURIComponent(id)}/messages`, RunSubmissionSchema, input);
   }
   persistentChat() { return this.#request("/persistent-chat", PersistentChatDetailSchema); }
   submitPersistentChat(input: SubmitMessage) {
-    return this.#submit("/persistent-chat/messages", ExecutionSnapshotSchema, input);
+    return this.#submit("/persistent-chat/messages", PersistentChatSubmissionSchema, input);
   }
   #submit<T>(path: string, schema: z.ZodType<T>, input: SubmitMessage) {
     const parsed = SubmitMessageSchema.safeParse(input);

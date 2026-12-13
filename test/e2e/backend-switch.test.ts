@@ -186,6 +186,8 @@ test("desktop tracks an accepted run while its history refresh is pending or fai
     const info = { version: ${API_VERSION}, chatPolicy: policy, persistentChatPolicy: policy, tools: [] };
     const conversation = { id: '00000000-0000-4000-8000-000000000002', title: '普通会话', createdAt: 0, updatedAt: 0 };
     const { promise: history, resolve: resolveHistory } = Promise.withResolvers();
+    const userPrefix = { temporary: [{ ruleId: 'rule.message-time', displayName: '消息时间', position: 0,
+      data: { timestamp: new Date(1).toISOString() } }], permanent: [] };
     let run, text, listener, watched, cancelled;
     let historyRequested = false;
     contextBridge.exposeInMainWorld('trackingTest', {
@@ -203,14 +205,14 @@ test("desktop tracks an accepted run while its history refresh is pending or fai
       conversation: async () => {
         if (!run) return ok({ conversation, messages: [], runs: [] });
         if (run.status === 'running') { historyRequested = true; return history; }
-        const messages = [{ id: run.id, runId: run.id, role: 'user', text, createdAt: 1 }];
+        const messages = [{ id: run.id, runId: run.id, role: 'user', text, createdAt: 1, userPrefix }];
         return ok({ conversation, messages, runs: [run] });
       },
       submit: async (_id, input) => {
         text = input.text;
         run = { id: '1', requestId: input.requestId, conversationId: conversation.id, providerId: 'mock', model: 'mock',
           status: 'running', turns: 0, content: [], createdAt: 1, updatedAt: 1 };
-        return ok(run);
+        return ok({ ...run, userPrefix });
       },
       cancel: async target => {
         cancelled = target;
@@ -235,6 +237,9 @@ test("desktop tracks an accepted run while its history refresh is pending or fai
   await page.getByTestId("send").click();
   await page.waitForFunction(() => (window as unknown as TrackingWindow).trackingTest.state().historyRequested);
   await message.waitFor();
+  const prefix = page.locator(".message.user .message-prefix");
+  await prefix.locator("summary").filter({ hasText: "前置 · 消息时间" }).click();
+  assert.deepEqual(JSON.parse(await prefix.locator("pre").innerText()), { timestamp: new Date(1).toISOString() });
   assert.deepEqual((await state()).watched, { scope: "conversation", id: "1" });
   assert.ok(await cancel.isEnabled());
 
@@ -246,4 +251,5 @@ test("desktop tracks an accepted run while its history refresh is pending or fai
   await page.evaluate(() => (window as unknown as TrackingWindow).trackingTest.finishCancellation());
   await status.filter({ hasText: "已停止" }).waitFor();
   assert.equal(await message.count(), 1);
+  assert.ok(await prefix.locator("pre").isVisible());
 });

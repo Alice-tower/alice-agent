@@ -1,8 +1,9 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { z } from "zod";
-import { ContextItemIdSchema, ExecutionSnapshotSchema, RunIdSchema, RunStatusSchema } from "../api/contracts.ts";
+import { ExecutionSnapshotSchema, RunIdSchema, RunStatusSchema, UserMessagePrefixSchema } from "../api/contracts.ts";
+import type { UserMessagePrefix } from "../api/contracts.ts";
 import { formatUserMessage } from "../context/index.ts";
-import type { ContextHistory, UserMessagePrefix } from "../context/index.ts";
+import type { ContextHistory } from "../context/index.ts";
 import { ProviderMessageSchema, type AssistantMessage, type ProviderMessage } from "../provider/index.ts";
 import { markRunInterrupted, PendingRunContentSchema, type AssistantEvent, type ExecutionRecord, type ModelRequestRecord, type ToolInvocationUpdate } from "../run-execution/index.ts";
 import type { ToolInvocation } from "../runtime/index.ts";
@@ -58,12 +59,6 @@ const ToolMetadataSchema = z.object({
 });
 const ToolRowSchema = EventSchema.pick({ id: true, extra_json: true, started_at: true, finished_at: true });
 const ArgumentsSchema = z.record(z.string(), z.json());
-const UserPrefixPartSchema = z.strictObject({
-  ruleId: ContextItemIdSchema,
-  position: z.number().int().nonnegative(),
-  data: z.record(z.string(), z.json()),
-});
-const UserPrefixSchema = z.strictObject({ temporary: z.array(UserPrefixPartSchema), permanent: z.array(UserPrefixPartSchema) });
 type EventRow = z.infer<typeof EventSchema>;
 type State = z.infer<typeof StateSchema>;
 type RunContent = ExecutionRecord["content"][number];
@@ -137,6 +132,17 @@ function runFromEvents(rows: EventRow[], state: State | undefined): ExecutionRec
   });
 }
 
+function readUserPrefix(payload: EventRow["payload_json"]): UserMessagePrefix | undefined {
+  return payload === null ? undefined : UserMessagePrefixSchema.parse(JSON.parse(payload));
+}
+
+function entryFromEvents(rows: EventRow[], state: State | undefined) {
+  const run = runFromEvents(rows, state);
+  const input = rows[0];
+  const userPrefix = readUserPrefix(input?.payload_json ?? null);
+  return { run, text: z.string().parse(input?.text), ...(userPrefix && { userPrefix }) };
+}
+
 function historyFromEvents(rows: EventRow[]): ProviderMessage[] {
   const messages: ProviderMessage[] = [];
   const turns = new Map<number, { message: AssistantMessage; results: ProviderMessage[] }>();
@@ -144,7 +150,7 @@ function historyFromEvents(rows: EventRow[]): ProviderMessage[] {
   for (const row of rows) {
     if (row.kind === "user_message") {
       const text = z.string().parse(row.text);
-      const parts = row.payload_json === null ? [] : UserPrefixSchema.parse(JSON.parse(row.payload_json)).permanent;
+      const parts = readUserPrefix(row.payload_json)?.permanent ?? [];
       messages.push({ role: "user", content: formatUserMessage(text, parts) });
       continue;
     }
@@ -224,7 +230,7 @@ export class SqliteChatEvents {
     const state = this.#state();
     const rows = this.#db.prepare(`SELECT ${eventFields} FROM ${this.#eventTable} AS event WHERE run_id IS NOT NULL${this.#sessionFilter()} ORDER BY id`)
       .all(...this.#sessionParameters).map(row => EventSchema.parse(row));
-    return [...groupRuns(rows)].map(group => ({ run: runFromEvents(group, state), text: z.string().parse(group[0]?.text) }));
+    return [...groupRuns(rows)].map(group => entryFromEvents(group, state));
   }
 
   history(): ProviderMessage[] { return this.contextHistory().messages; }
@@ -283,13 +289,13 @@ export class SqliteChatEvents {
   }
 
   findRequest(requestId: string) {
-    const root = this.#db.prepare(`SELECT id, CAST(text AS BLOB) AS text FROM ${this.#eventTable} WHERE request_id=? AND id=run_id${this.#sessionFilter()}`)
+    const root = this.#db.prepare(`SELECT id FROM ${this.#eventTable} WHERE request_id=? AND id=run_id${this.#sessionFilter()}`)
       .get(requestId, ...this.#sessionParameters);
-    return root ? { run: runFromEvents(this.#runEvents(Number(root.id)), this.#state()), text: SqliteTextSchema.parse(root.text) } : undefined;
+    return root && entryFromEvents(this.#runEvents(Number(root.id)), this.#state());
   }
 
   startRun(run: Omit<ExecutionRecord, "id">, text: string, prefix?: UserMessagePrefix, registerStart?: () => void): ExecutionRecord {
-    const parts = UserPrefixSchema.optional().parse(prefix);
+    const parts = UserMessagePrefixSchema.optional().parse(prefix);
     const payload = parts && (parts.temporary.length || parts.permanent.length) ? JSON.stringify(parts) : null;
     let id = 0;
     writeTransaction(this.#db, () => {

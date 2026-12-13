@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { ConversationSchema, RunIdSchema, RunSchema, type ChatMessage, type Conversation, type SubmitMessage } from "../api/contracts.ts";
-import type { UserMessagePrefix } from "../context/index.ts";
+import type { UserMessagePrefix } from "../api/contracts.ts";
 import type { AssistantEvent, ModelRequestRecord, ToolInvocationUpdate } from "../run-execution/index.ts";
 import type { ToolInvocation } from "../runtime/index.ts";
 import { SqliteChatEvents } from "./chat-events.ts";
@@ -41,8 +41,8 @@ export class SqliteChatStore implements ChatStore {
     const row = this.#db.prepare(`SELECT ${conversationFields} FROM session_chat_state WHERE session_id=?`).get(id);
     if (!row) return undefined;
     const messages: ChatMessage[] = [];
-    const runs = this.#events(id).entries().map(({ run, text }) => {
-      messages.push({ id: run.id, runId: run.id, role: "user", text, createdAt: run.createdAt });
+    const runs = this.#events(id).entries().map(({ run, ...input }) => {
+      messages.push({ id: run.id, runId: run.id, role: "user", ...input, createdAt: run.createdAt });
       const assistantAt = run.messageCreatedAt ?? run.finishedAt;
       if (assistantAt !== undefined) {
         messages.push({ id: `assistant:${run.id}`, runId: run.id, role: "assistant", createdAt: assistantAt });
@@ -81,7 +81,9 @@ export class SqliteChatStore implements ChatStore {
 
   findRequest(conversationId: string, requestId: string) {
     const existing = this.#events(conversationId).findRequest(requestId);
-    return existing && { run: { ...existing.run, conversationId }, input: { requestId, text: existing.text } };
+    if (!existing) return undefined;
+    const { run, text, ...prefix } = existing;
+    return { run: { ...run, conversationId }, input: { requestId, text }, ...prefix };
   }
 
   startRun(run: Omit<RunRecord, "id">, input: SubmitMessage, prefix?: UserMessagePrefix): RunRecord {

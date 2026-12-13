@@ -1,5 +1,5 @@
 import { ApplicationError } from "../api/application-error.ts";
-import { ExecutionSnapshotSchema, PersistentChatDetailSchema, type ExecutionSnapshot, type PersistentChatDetail, type SubmitMessage } from "../api/contracts.ts";
+import { ExecutionSnapshotSchema, PersistentChatDetailSchema, PersistentChatSubmissionSchema, type ExecutionSnapshot, type PersistentChatDetail, type PersistentChatSubmission, type SubmitMessage } from "../api/contracts.ts";
 import type { ScheduledTaskSource } from "../api/scheduled-tasks.ts";
 import type { ContextService, InputSourceReader } from "../context/index.ts";
 import type { ModelResolver } from "../provider/index.ts";
@@ -38,14 +38,15 @@ export class PersistentChatService {
 
   submit(input: SubmitMessage, source?: {
     scheduledTask?: ScheduledTaskSource; readInputSource?: InputSourceReader;
-  }): ExecutionSnapshot {
+  }): PersistentChatSubmission {
     const scheduledTask = source?.scheduledTask;
     const existing = this.#store.findRequest(input.requestId);
     if (existing) {
       if (existing.text !== input.text || existing.run.scheduledTask?.runId !== scheduledTask?.runId) {
         throw new ApplicationError(409, "request-conflict", "请求标识已用于其他内容。");
       }
-      return ExecutionSnapshotSchema.parse(existing.run);
+      const { run, userPrefix } = existing;
+      return PersistentChatSubmissionSchema.parse({ ...run, ...(userPrefix && { userPrefix }) });
     }
     if (this.#store.runStatus() !== "idle") throw new ApplicationError(409, "conversation-busy", "常驻对话仍在执行，请等待或停止后再发送。");
     const resolved = this.#models.resolve("persistent-chat");
@@ -56,12 +57,13 @@ export class PersistentChatService {
       readInputSource: source?.readInputSource,
       ...this.contextReaders(),
     });
+    const { userPrefix } = context;
     const run = this.#store.startRun({
       requestId: input.requestId, providerId: provider.id, model: policy.model, policy,
       status: "running", turns: 0, content: [], createdAt: now, updatedAt: now,
       ...(scheduledTask && { scheduledTask }),
-    }, input.text, context.userPrefix);
-    return this.#execution.start(run, context, resolved);
+    }, input.text, userPrefix);
+    return { ...this.#execution.start(run, context, resolved), ...(userPrefix && { userPrefix }) };
   }
 
   requestRecords() { return this.#store.requestRecords(); }

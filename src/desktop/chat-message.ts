@@ -1,0 +1,81 @@
+import type { ChatMessage, UserMessagePrefix } from "../api/contracts.ts";
+import { reuseChild } from "./dom-reconcile.ts";
+
+const defaultPrefixNames = new Map([
+  ["rule.input-source", "输入来源"],
+  ["rule.message-time", "消息时间"],
+]);
+
+export function message(role: "user" | "assistant", author?: string) {
+  const article = document.createElement("article");
+  article.className = `message ${role}`;
+  article.dataset.role = role;
+  const label = document.createElement("div");
+  label.className = "message-label";
+  label.textContent = author ?? (role === "user" ? "你" : "Alice");
+  article.append(label);
+  return article;
+}
+
+export function disclosure(key: string, open = false) {
+  const details = document.createElement("details");
+  details.dataset.disclosureKey = key;
+  details.open = open;
+  details.addEventListener("click", event => {
+    if (event.target instanceof Element && event.target.closest("summary")?.parentElement === details) {
+      details.dataset.userOpen = String(!details.open);
+    }
+  });
+  return details;
+}
+
+function prefixDetails(id: string, prefix: UserMessagePrefix) {
+  const parts = [
+    ...prefix.temporary.map(part => ({ ...part, lifetime: "临时" })),
+    ...prefix.permanent.map(part => ({ ...part, lifetime: "永久" })),
+  ].sort((a, b) => a.position - b.position);
+  if (!parts.length) return;
+
+  const details = disclosure(`user-prefix:${id}`);
+  details.className = "message-prefix";
+  const summary = document.createElement("summary");
+  const list = document.createElement("dl");
+  const names: string[] = [];
+  for (const part of parts) {
+    const name = part.displayName ?? defaultPrefixNames.get(part.ruleId) ?? part.ruleId;
+    names.push(name);
+    const label = document.createElement("dt");
+    const title = document.createElement("span");
+    title.textContent = name;
+    const badge = document.createElement("small");
+    badge.textContent = part.lifetime;
+    label.append(title, badge);
+    const value = document.createElement("dd");
+    const json = document.createElement("pre");
+    json.textContent = JSON.stringify(part.data, null, 2);
+    value.append(json);
+    list.append(label, value);
+  }
+  const ruleNames = document.createElement("span");
+  ruleNames.textContent = ` · ${names.join("、")}`;
+  summary.append("前置", ruleNames);
+  details.append(summary, list);
+  return details;
+}
+
+export function userMessage(parent: HTMLElement, item: Extract<ChatMessage, { role: "user" }>, author?: string) {
+  const { id, text, userPrefix } = item;
+  return reuseChild(parent, `user:${id}`, JSON.stringify([text, author, userPrefix]), () => {
+    const article = message("user", author);
+    const bubble = document.createElement("div");
+    bubble.className = "user-bubble";
+    const body = document.createElement("div");
+    body.className = "message-body";
+    body.textContent = text;
+    const details = userPrefix && prefixDetails(id, userPrefix);
+    if (details) bubble.append(details);
+    bubble.append(body);
+    article.append(bubble);
+    return article;
+  });
+}

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { RunIdSchema } from "../api/contracts.ts";
-import type { DeveloperSettings, ModelSettings, ModelPolicyInput, ModelPolicy, ModelUsage, ModelUsageInput, Conversation, ConversationDetail, ExecutionSnapshot, PersistentChatDetail, ProviderDetails, ProviderInput, ProviderTestInput, RunSnapshot, ServerInfo, SubmitMessage } from "../api/contracts.ts";
+import type { DeveloperSettings, ModelSettings, ModelPolicyInput, ModelPolicy, ModelUsage, ModelUsageInput, Conversation, ConversationDetail, ExecutionSnapshot, PersistentChatDetail, PersistentChatSubmission, ProviderDetails, ProviderInput, ProviderTestInput, RunSubmission, ServerInfo, SubmitMessage } from "../api/contracts.ts";
 import type { ContextCatalogEdit, ContextCatalogItem, ContextPreview, ContextPreviewInput, ContextProfile, ContextSelection, ContextUsage } from "../api/contracts.ts";
 import type { ModelRequestDetail, ModelRequestGroup, ModelRequestScope } from "../api/contracts.ts";
 import type { ScheduledTaskPlan, ScheduledTaskPlanInput, ScheduledTaskPlanPage, ScheduledTaskPlanQuery, ScheduledTaskRun, ScheduledTaskRunPage, ScheduledTaskRunQuery, ScheduledTaskSummary, ScheduledTaskUpcoming } from "../api/scheduled-tasks.ts";
@@ -55,9 +55,9 @@ export interface DesktopBridge {
   enableScheduledTaskPlan(id: string, enabled: boolean): Promise<BridgeResult<ScheduledTaskPlan>>;
   acknowledgeScheduledTaskFailures(ids: string[]): Promise<BridgeResult<ScheduledTaskSummary>>;
   retryScheduledTaskRun(id: string, requestId: string): Promise<BridgeResult<ScheduledTaskRun>>;
-  submit(id: string, message: SubmitMessage): Promise<BridgeResult<RunSnapshot>>;
+  submit(id: string, message: SubmitMessage): Promise<BridgeResult<RunSubmission>>;
   persistentChat(): Promise<BridgeResult<PersistentChatDetail>>;
-  submitPersistentChat(message: SubmitMessage): Promise<BridgeResult<ExecutionSnapshot>>;
+  submitPersistentChat(message: SubmitMessage): Promise<BridgeResult<PersistentChatSubmission>>;
   cancel(target: RunReference): Promise<BridgeResult<ExecutionSnapshot>>;
   watch(target?: RunReference): Promise<BridgeResult<void>>;
   onRun(handler: (update: RunUpdate) => void): () => void;

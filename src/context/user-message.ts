@@ -1,15 +1,4 @@
-import type { JsonObject } from "../provider/index.ts";
-
-export interface UserMessagePrefixPart {
-  ruleId: string;
-  position: number;
-  data: JsonObject;
-}
-
-export interface UserMessagePrefix {
-  temporary: UserMessagePrefixPart[];
-  permanent: UserMessagePrefixPart[];
-}
+import type { UserMessagePrefixPart } from "../api/contracts.ts";
 
 export function formatUserMessage(original: string, parts: readonly UserMessagePrefixPart[]): string {
   const fields = parts.toSorted((a, b) => a.position - b.position).flatMap(part => Object.entries(part.data));

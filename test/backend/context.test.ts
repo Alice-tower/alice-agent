@@ -3,10 +3,10 @@ import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { test } from "node:test";
-import { API_VERSION, CLIENT_SESSION_HEADER, ContextCatalogItemSchema, ContextPreviewSchema, isRunActive, type ContextPreviewInput, type ExecutionSnapshot } from "../../src/api/contracts.ts";
+import { API_VERSION, CLIENT_SESSION_HEADER, ContextCatalogItemSchema, ContextPreviewSchema, isRunActive, type ContextPreviewInput, type ExecutionSnapshot, type UserMessagePrefixPart } from "../../src/api/contracts.ts";
 import { createBackendServer } from "../../src/backend/index.ts";
 import { scheduledChatAdapter } from "../../src/backend/scheduled-chat.ts";
-import { ContextService, formatUserMessage, type StoredContextProfile, type UserMessagePrefixPart } from "../../src/context/index.ts";
+import { ContextService, formatUserMessage, type StoredContextProfile } from "../../src/context/index.ts";
 import { BackendClient } from "../../src/desktop/backend-client.ts";
 import { PersistentChatService } from "../../src/persistent-chat/index.ts";
 import { ProviderRegistry, type CompletionRequest } from "../../src/provider/index.ts";
@@ -188,12 +188,27 @@ test("context choices reach both chat entry points, stay fixed within a task, an
   assert.equal(readTime.mock.callCount(), 0);
   assert.equal((await request("preview", { ...previewInput, conversationId: randomUUID() }, "POST")).status, 404);
   assert.equal((await request("profiles/session-chat", { items: draft })).status, 200);
-  const first = await client.submit(conversation.id, { requestId: randomUUID(), text: "查时间" });
+  const firstInput = { requestId: randomUUID(), text: "查时间" };
+  const first = await client.submit(conversation.id, firstInput);
+  assert.deepEqual(first.userPrefix, {
+    temporary: [{ ruleId: messageTime, displayName: "消息时间", position: 0, data: { timestamp: new Date(first.createdAt).toISOString() } }],
+    permanent: [],
+  });
   await reached.promise;
   const saves = await Promise.all([
     request("profiles/session-chat", disabled), request("profiles/persistent-chat", { items: { ...replay.items, [messageTime]: 2 } }),
   ]);
   assert.deepEqual(saves.map(response => response.status), [200, 200]);
+  const rename = await request(`catalog/${messageTime}`, { displayName: "后端消息时间" });
+  assert.equal(rename.status, 200);
+  const renamedTime = ContextCatalogItemSchema.parse(await rename.json());
+  const retry = await client.submit(conversation.id, firstInput);
+  assert.equal(retry.id, first.id);
+  assert.deepEqual(retry.userPrefix, first.userPrefix);
+  const firstHistory = (await client.conversation(conversation.id)).messages.find(message => message.role === "user");
+  assert.deepEqual(firstHistory, {
+    id: first.id, runId: first.id, createdAt: first.createdAt, role: "user", text: firstInput.text, userPrefix: first.userPrefix,
+  });
   resume.resolve();
   await client.follow({ scope: "conversation", id: first.id }, AbortSignal.timeout(3000), () => {});
   assert.equal(service.run(first.id).status, "completed");
@@ -235,11 +250,21 @@ test("context choices reach both chat entry points, stay fixed within a task, an
   const gap = await preview({ ...previewTarget, itemId: messageTime, items: { ...draft, [messageTime]: 3 } });
   assert.equal(gap.sections[0]?.status, "gap-not-met");
   const second = await client.submit(conversation.id, { requestId: randomUUID(), text: "接着说" });
+  assert.equal(second.userPrefix, undefined);
   await client.follow({ scope: "conversation", id: second.id }, AbortSignal.timeout(3000), () => {});
-  const third = await client.submitPersistentChat({ requestId: randomUUID(), text: "常驻会话" });
+  const thirdInput = { requestId: randomUUID(), text: "常驻会话" };
+  const third = await client.submitPersistentChat(thirdInput);
+  assert.deepEqual(third.userPrefix, {
+    temporary: [],
+    permanent: [{ ruleId: messageTime, displayName: "后端消息时间", position: 0, data: { timestamp: new Date(third.createdAt).toISOString() } }],
+  });
   await client.follow({ scope: "persistent-chat", id: third.id }, AbortSignal.timeout(3000), () => {});
   assert.equal((await request("profiles/persistent-chat", replay)).status, 200);
+  const persistentRetry = await client.submitPersistentChat(thirdInput);
+  assert.equal(persistentRetry.id, third.id);
+  assert.deepEqual(persistentRetry.userPrefix, third.userPrefix);
   const fourth = await client.submitPersistentChat({ requestId: randomUUID(), text: "继续常驻会话" });
+  assert.equal(fourth.userPrefix, undefined);
   await client.follow({ scope: "persistent-chat", id: fourth.id }, AbortSignal.timeout(3000), () => {});
   assert.deepEqual(requests.map(request => (request.tools ?? []).map(tool => tool.name)), [["get_backend_time"], ["get_backend_time"], [], [], []]);
   assert.equal(requests[3]?.messages[0]?.content, basePrompt);
@@ -248,14 +273,18 @@ test("context choices reach both chat entry points, stay fixed within a task, an
   assert.deepEqual(requests[3]?.messages.filter(message => message.role === "user").map(message => message.content), [withTimestamp("常驻会话", third.createdAt)]);
   assert.deepEqual(requests[4]?.messages.map(message => message.role), ["system", "user", "assistant", "user"]);
   assert.deepEqual(requests[4]?.messages.filter(message => message.role === "user").map(message => message.content), [withTimestamp("常驻会话", third.createdAt), "继续常驻会话"]);
-  assert.deepEqual((await client.persistentChat()).entries.map(entry => entry.text), ["常驻会话", "继续常驻会话"]);
+  const persistentEntries = (await client.persistentChat()).entries;
+  assert.deepEqual(persistentEntries.map(entry => entry.text), ["常驻会话", "继续常驻会话"]);
+  assert.deepEqual(persistentEntries.map(entry => entry.userPrefix), [third.userPrefix, undefined]);
+  assert.deepEqual(await client.requestRecords(conversation.id), []);
+  assert.deepEqual(await client.requestRecords("persistent-chat"), []);
 
   const restored = new ContextService({ catalog: storage.contextCatalog, profiles: new FileContextProfileStore(profilePath), tools: [registerBackendTimeTool()] });
   await restored.initialize();
   assert.deepEqual(restored.profile("session-chat"), { usage: "session-chat", ...disabled });
   assert.deepEqual(restored.profile("persistent-chat"), { usage: "persistent-chat", ...replay });
   assert.deepEqual(restored.profile("scheduled-task"), { usage: "scheduled-task", ...scheduledSelection });
-  assert.deepEqual(restored.catalog(), reordered);
+  assert.deepEqual(restored.catalog(), reordered.map(item => item.id === messageTime ? renamedTime : item));
   assert.deepEqual(restored.catalog().find(item => item.id === historyRule), historyItem);
   const restoredTool = restored.catalog().find(item => item.id === timeTool);
   assert.ok(restoredTool);
@@ -330,12 +359,14 @@ test("gap modes measure task inputs per conversation and replay permanent timest
 
   now = start + halfHour + 1;
   const input = { requestId: randomUUID(), text: "临时前置" };
-  const temporary = await complete(service.submit(conversation.id, input), service);
+  const submission = service.submit(conversation.id, input);
+  const temporary = await complete(submission, service);
+  assert.deepEqual(submission.userPrefix?.temporary[0]?.data, { timestamp: new Date(temporary.createdAt).toISOString() });
   assert.deepEqual(userInputs(), [withTimestamp(input.text, temporary.createdAt)]);
   assert.deepEqual(storage.chat.history(conversation.id).filter(message => message.role === "user").map(message => message.content), ["查时间", input.text]);
 
   now += halfHour - 1;
-  assert.deepEqual(service.submit(conversation.id, input), temporary);
+  assert.deepEqual(service.submit(conversation.id, input), { ...temporary, userPrefix: submission.userPrefix });
   assert.equal(storage.chat.latestInputAt(conversation.id), temporary.createdAt);
   now++;
   await submit("恰好半小时");
@@ -352,7 +383,8 @@ test("gap modes measure task inputs per conversation and replay permanent timest
   assert.deepEqual(userInputs(), ["常驻首条"]);
   now += halfHour + 1;
   const permanent = withTimestamp("永久前置", now);
-  await complete(persistentChat.submit({ requestId: randomUUID(), text: "永久前置" }), persistentChat);
+  const permanentSubmission = persistentChat.submit({ requestId: randomUUID(), text: "永久前置" });
+  await complete(permanentSubmission, persistentChat);
   assert.deepEqual(userInputs(), ["常驻首条", permanent]);
 
   await Promise.all([service.stop(), persistentChat.stop()]);
@@ -363,6 +395,7 @@ test("gap modes measure task inputs per conversation and replay permanent timest
   assert.equal(restoredContext.profile("session-chat").items[messageTime], 3);
   assert.equal(restoredContext.profile("persistent-chat").items[messageTime], 4);
   restored = new PersistentChatService({ store: storage.persistentChat, models, runtime, context: restoredContext });
+  assert.deepEqual(restored.detail().entries.at(-1)?.userPrefix, permanentSubmission.userPrefix);
   now += 60_000;
   await complete(restored.submit({ requestId: randomUUID(), text: "常驻续接" }), restored);
   assert.deepEqual(userInputs(), ["常驻首条", permanent, "常驻续接"]);

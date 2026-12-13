@@ -446,6 +446,17 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await sidebarButton("收起侧栏").click();
   await page.getByTestId("message-input").fill("读取后端当前时间，计算今天还剩多久");
   await page.getByTestId("send").click();
+  const timePrefix = () => page.locator(".message.user .message-prefix").first();
+  const timeSummary = () => timePrefix().locator("summary");
+  await timeSummary().filter({ hasText: "前置 · 消息时间" }).waitFor();
+  assert.equal(await timePrefix().getAttribute("open"), null);
+  await timeSummary().press("Enter");
+  await timePrefix().locator("small").filter({ hasText: "临时" }).waitFor();
+  assert.equal(await timeSummary().innerText(), "前置");
+  assert.equal(await page.locator(".user-bubble > .message-prefix + .message-body").innerText(), "读取后端当前时间，计算今天还剩多久");
+  const timedRun = service.conversation(service.listConversations()[0]!.id).runs[0]!;
+  const originalTimestamp = { timestamp: new Date(timedRun.createdAt).toISOString() };
+  assert.deepEqual(JSON.parse(await timePrefix().locator("pre").innerText()), originalTimestamp);
   const contentOrder = () => page.locator(".message.assistant").last().evaluate(article =>
     Array.from(article.children).flatMap(child => child.classList.contains("reasoning") ? ["reasoning"]
       : child.classList.contains("tool-section") ? ["tool"] : child.classList.contains("message-body") ? ["text"] : []));
@@ -486,6 +497,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   answerGate.resolve();
   await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
   assert.deepEqual(await contentOrder(), expectedOrder);
+  assert.ok(await timePrefix().locator("pre").isVisible());
   assert.ok(!await page.locator(".message.assistant .tool-section").first().evaluate(details => (details as HTMLDetailsElement).open));
   assert.match(await page.getByTestId("messages").innerText(), /后端时间已读取/);
   assert.match(await page.getByTestId("messages").innerText(), /工具活动/);
@@ -715,6 +727,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
   const persistentRun = persistentChat.detail().entries[0]!.run;
   const conversationRun = service.conversation(service.listConversations()[0]!.id).runs[0]!;
+  assert.equal(await page.locator(".message.user .message-prefix").count(), 0);
   assert.equal(persistentRun.policy?.id, persistentChatPolicy.id);
   assert.equal(persistentRun.id, "1");
   assert.equal(conversationRun.id, persistentRun.id);
@@ -862,6 +875,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.equal(await page.evaluate(() => localStorage.getItem("temporary-probe")), null);
   await page.getByTestId("messages").getByText("后端时间已读取，今天剩余时间已计算。", { exact: true }).waitFor();
   assert.equal(await page.getByText("在常驻对话中读取时间", { exact: true }).count(), 0);
+  await timeSummary().click();
+  assert.deepEqual(JSON.parse(await timePrefix().locator("pre").innerText()), originalTimestamp);
   await pin().click();
   await page.getByTestId("messages").getByText("在常驻对话中读取时间", { exact: true }).waitFor();
   await page.getByTestId("conversation-item").first().click();
@@ -929,6 +944,7 @@ test("Electron discovers scheduled chats and updates open rule cards without reo
   await models.setUsage("persistent-chat", { primaryPolicyId: policy.id });
   const storage = openSqliteStorage(":memory:");
   const context = await mockContext(storage.contextCatalog);
+  await context.saveProfile("scheduled-task", { items: { "rule.message-time": 1 } });
   const runtime = createPiRuntime();
   const service = new RunService({ store: storage.chat, models, runtime, context });
   const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, context });
@@ -988,6 +1004,13 @@ test("Electron discovers scheduled chats and updates open rule cards without reo
   await messages.getByText("定时任务 · 定时长回复", { exact: true }).waitFor();
   await conversationButton(newConversation.id).waitFor();
   assert.ok(await originalConversation.evaluate(button => document.activeElement === button));
+  const scheduledPrefix = messages.locator(".message.user .message-prefix");
+  await scheduledPrefix.locator("summary").filter({ hasText: "前置 · 输入来源、消息时间" }).click();
+  assert.deepEqual(await scheduledPrefix.locator("dt span").allTextContents(), ["输入来源", "消息时间"]);
+  assert.deepEqual(await scheduledPrefix.locator("dt small").allTextContents(), ["永久", "临时"]);
+  assert.deepEqual(JSON.parse(await scheduledPrefix.locator("pre").first().innerText()), {
+    scheduledTask: { planName: "定时长回复", scheduledAt: new Date(now).toISOString(), retry: false },
+  });
   await page.getByTestId("cancel").click();
   await page.getByTestId("run-status").filter({ hasText: "已停止" }).waitFor();
   assert.equal(persistentChat.detail().entries.at(-1)?.run.status, "cancelled");

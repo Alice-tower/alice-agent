@@ -1,11 +1,10 @@
-import type { ContextAssembly, ContextPreview } from "../api/contracts.ts";
+import type { ContextAssembly, ContextPreview, UserMessagePrefix } from "../api/contracts.ts";
 import type { JsonObject, ProviderMessage } from "../provider/index.ts";
 import type { RuntimeServices, RuntimeTool } from "../runtime/index.ts";
 import { runContextRules } from "./rules.ts";
-import { formatUserMessage, type UserMessagePrefix } from "./user-message.ts";
+import { formatUserMessage } from "./user-message.ts";
 
 export { formatUserMessage };
-export type { UserMessagePrefix, UserMessagePrefixPart } from "./user-message.ts";
 
 const conversationUsages = ["session-chat", "persistent-chat"] as const;
 const usages = [...conversationUsages, "scheduled-task"] as const;
@@ -289,7 +288,8 @@ export class ContextService {
         const data = rule.data({ createdAt, readInputSource });
         if (!data || Object.keys(data).length === 0) continue;
         const lifetime = mode === 1 || mode === 3 ? "temporary" : "permanent";
-        userPrefix[lifetime].push({ ruleId: rule.id, position: position++, data });
+        const displayName = this.#catalog.get(rule.id)?.displayName ?? rule.displayName;
+        userPrefix[lifetime].push({ ruleId: rule.id, displayName, position: position++, data });
       }
     }
     const parts = [...userPrefix.temporary, ...userPrefix.permanent].sort((a, b) => a.position - b.position);

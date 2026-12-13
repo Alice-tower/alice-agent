@@ -60,7 +60,7 @@
 | `output` | `tool_call` | `tool_name` 是工具名，`payload_json` 保存模型提出的参数。`extra_json.providerCallId` 保存供应商返回的调用标识。`extra_json.registeredAt` 是执行登记时间，提交登记后运行时才可调用工具。附加信息还可记录来源、续聊签名、跳过事实和结果状态。 |
 | `input` | `tool_result` | `text` 保存工具返回文本，`ref_event_id` 指向调用行。工具是否成功记录在调用行的 `extra_json.outcome`。 |
 
-用户消息前置快照是包含 `temporary` 和 `permanent` 两个数组的 JSON 对象。数组项包含 `ruleId`、`position` 和 `data`，分别记录规则、组装位置和生成的数据。两个数组均空时，`payload_json` 为 `NULL`。历史展示使用 `text` 原文，模型续接按已保存的 `position` 重组 `completed` 任务的永久前置项。 [上下文模块](../context.md)
+用户消息前置快照是包含 `temporary` 和 `permanent` 两个数组的 JSON 对象。数组项包含 `ruleId`、`position`、`data` 和可选的 `displayName`，记录规则、组装位置、生成的数据和当时的显示名。两个数组均空时，`payload_json` 为 `NULL`。会话详情使用同一行的 `text` 原文和前置快照，模型续接按已保存的 `position` 重组 `completed` 任务的永久前置项。 [上下文模块](../context.md)
 
 任务最终结果 `outcome` 可取 `completed`、`failed`、`cancelled`、`limited` 或 `interrupted`。工具调用的 `outcome` 可取 `completed`、`failed`、`skipped` 或 `unknown`。登记后确认取消先于实际调用时记为 `skipped`。收尾时，已登记或已开始且缺少明确结果的调用记为 `unknown`，由用户核对。仅由模型提出的调用在流水中保留提议，开始时间、结束时间和结果留空。启用会话历史时，模型续接从 `completed` 的任务里重组用户输入、助手消息和工具结果。 [流水读写与还原源码](../../../src/storage/chat-events.ts)
 

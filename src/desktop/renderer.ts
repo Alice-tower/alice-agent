@@ -1,6 +1,7 @@
 import type { DesktopBridge, BridgeResult, ConnectResult, RunReference } from "./bridge.ts";
 import { isRunActive, MessageTextSchema } from "../api/contracts.ts";
-import type { ChatMessage, DeveloperSettings, Conversation, ExecutionSnapshot, ServerInfo } from "../api/contracts.ts";
+import type { ChatMessage, DeveloperSettings, Conversation, ExecutionSnapshot, ServerInfo, UserMessagePrefix } from "../api/contracts.ts";
+import { disclosure, message, userMessage } from "./chat-message.ts";
 import { reconcileChildren, reuseChild } from "./dom-reconcile.ts";
 import { ModelSettings } from "./model-settings.ts";
 import { ContextSettings } from "./context-settings.ts";
@@ -194,14 +195,6 @@ function renderConversations() {
   }
 }
 
-function message(role: "user" | "assistant", text: string, author?: string) {
-  const article = document.createElement("article"); article.className = `message ${role}`; article.dataset.role = role;
-  const label = document.createElement("div"); label.className = "message-label"; label.textContent = author ?? (role === "user" ? "你" : "Alice");
-  const body = document.createElement("div"); body.className = "message-body"; body.textContent = text;
-  article.append(label, body);
-  return article;
-}
-
 const statusLabels: Record<ExecutionSnapshot["status"], string> = {
   running: "正在处理", cancelling: "正在停止…", completed: "已完成", failed: "执行失败", cancelled: "已停止", limited: "已达到执行上限", interrupted: "后端重启，任务已中断",
 };
@@ -213,18 +206,6 @@ function runStatus(run: ExecutionSnapshot) {
   if (run.activity?.type === "thinking") return "思考中…";
   if (run.activity?.type === "tool") return `正在使用工具：${toolName(run.activity.name)}…`;
   return "正在处理…";
-}
-
-function disclosure(key: string, open = false) {
-  const details = document.createElement("details");
-  details.dataset.disclosureKey = key;
-  details.open = open;
-  details.addEventListener("click", event => {
-    if (event.target instanceof Element && event.target.closest("summary")?.parentElement === details) {
-      details.dataset.userOpen = String(!details.open);
-    }
-  });
-  return details;
 }
 
 type ToolContent = Extract<ExecutionSnapshot["content"][number], { type: "tool" }>;
@@ -291,9 +272,7 @@ function displayRunContent(content: ExecutionSnapshot["content"]): ExecutionSnap
 
 function assistantMessage(run: ExecutionSnapshot) {
   const article = reuseChild(ui.messages, `assistant:${run.id}`, run.id, () => {
-    const article = message("assistant", "");
-    article.querySelector(".message-body")?.remove();
-    return article;
+    return message("assistant");
   });
   const children = Array.from(article.querySelectorAll<HTMLElement>(":scope > .message-label"));
   let toolIndex = 0;
@@ -365,7 +344,7 @@ function renderMessages() {
     else if (item.role === "user") {
       const scheduled = run?.scheduledTask;
       const author = scheduled ? `定时任务 · ${scheduled.planName}` : undefined;
-      children.push(reuseChild(ui.messages, `user:${item.id}`, JSON.stringify([item.text, author]), () => message("user", item.text, author)));
+      children.push(userMessage(ui.messages, item, author));
     }
   }
   if (currentRun && !renderedRuns.has(currentRun.id)) {
@@ -410,8 +389,11 @@ function assistantEntry(run: ExecutionSnapshot): ChatMessage {
   };
 }
 
-function userEntry(target: ChatTarget, run: ExecutionSnapshot, text: string): ChatMessage {
-  return { id: target === persistentChat ? run.requestId : run.id, runId: run.id, role: "user", text, createdAt: run.createdAt };
+function userEntry(target: ChatTarget, run: ExecutionSnapshot, text: string, userPrefix?: UserMessagePrefix): ChatMessage {
+  return {
+    id: target === persistentChat ? run.requestId : run.id, runId: run.id, role: "user", text, createdAt: run.createdAt,
+    ...(userPrefix && { userPrefix }),
+  };
 }
 
 async function readChat(target: ChatTarget): Promise<ChatView> {
@@ -420,7 +402,7 @@ async function readChat(target: ChatTarget): Promise<ChatView> {
     return { title: conversation.title, messages: [...messages], runs: [...runs] };
   }
   const { entries } = await unwrap(window.alice.persistentChat());
-  const messages = entries.flatMap(({ text, run }) => [userEntry(target, run, text), assistantEntry(run)]);
+  const messages = entries.flatMap(({ text, run, userPrefix }) => [userEntry(target, run, text, userPrefix), assistantEntry(run)]);
   return { title: "常驻对话", messages, runs: entries.map(entry => entry.run) };
 }
 
@@ -717,7 +699,7 @@ async function send(event: SubmitEvent) {
     if (run.requestId !== requestId) throw new Error("后端返回的提交结果与请求不匹配。");
     confirmSubmissions(target, [run]);
     if (selection !== selectionGeneration || selected !== target || !detail) return;
-    for (const message of [userEntry(target, run, text), assistantEntry(run)]) {
+    for (const message of [userEntry(target, run, text, run.userPrefix), assistantEntry(run)]) {
       if (!detail.messages.some(item => item.runId === run.id && item.role === message.role)) detail.messages.push(message);
     }
     acceptRun(run);

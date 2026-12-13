@@ -167,9 +167,19 @@ test("scheduled inputs persist source choices and execute explicitly enabled too
   assert.equal(collidedRetry.chatRunId, null);
   const restoredConversation = services.sessions.conversation(conversationId);
   assert.deepEqual(restoredConversation.runs.map(run => run.scheduledTask), [undefined, scheduledTask, omittedSource]);
-  assert.deepEqual(restoredConversation.messages.filter(message => message.role === "user").map(message => message.text),
-    ["手动消息", sessionInput.text, omittedText]);
-  assert.deepEqual(services.persistent.detail().entries.at(-1), { text: persistentInput.text, run: persistentRun });
+  const restoredInputs = restoredConversation.messages.filter(message => message.role === "user");
+  assert.deepEqual(restoredInputs.map(message => message.text), ["手动消息", sessionInput.text, omittedText]);
+  assert.equal(restoredInputs.at(-1)?.userPrefix, undefined);
+  assert.deepEqual(services.persistent.detail().entries.at(-1), {
+    text: persistentInput.text, run: persistentRun,
+    userPrefix: {
+      temporary: [],
+      permanent: [{
+        ruleId: "rule.input-source", displayName: "输入来源", position: 0,
+        data: { scheduledTask: { planName: retry.planName, scheduledAt: new Date(retry.scheduledAt).toISOString(), retry: true } },
+      }],
+    },
+  });
 
   const clockStart = requests.length;
   const clockSource = { ...scheduledTask, runId: randomUUID() };

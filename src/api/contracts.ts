@@ -4,7 +4,7 @@ import { ScheduledTaskSourceSchema } from "./scheduled-tasks.ts";
 
 export { MAX_MESSAGE_TEXT_BYTES, MessageTextSchema } from "./message-text.ts";
 
-export const API_VERSION = 20;
+export const API_VERSION = 21;
 export const API_VERSION_MISMATCH = "version-mismatch";
 export const CLIENT_HEARTBEAT_INTERVAL_MS = 10_000;
 export const DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS = 30;
@@ -188,15 +188,29 @@ export const ExecutionSnapshotSchema = z.object({
   messageCreatedAt: z.number().optional(), firstOutputAt: z.number().optional(), finishedAt: z.number().optional(),
 });
 export const RunSchema = ExecutionSnapshotSchema.extend({ conversationId: ConversationSchema.shape.id });
+const UserMessagePrefixPartSchema = z.strictObject({
+  ruleId: ContextItemIdSchema,
+  displayName: ContextCatalogEditSchema.shape.displayName.optional(),
+  position: z.number().int().nonnegative(),
+  data: z.record(z.string(), z.json()),
+});
+export const UserMessagePrefixSchema = z.strictObject({
+  temporary: z.array(UserMessagePrefixPartSchema), permanent: z.array(UserMessagePrefixPartSchema),
+});
+export type UserMessagePrefixPart = z.infer<typeof UserMessagePrefixPartSchema>;
+export type UserMessagePrefix = z.infer<typeof UserMessagePrefixSchema>;
+const prefixFields = { userPrefix: UserMessagePrefixSchema.optional() };
+export const RunSubmissionSchema = RunSchema.extend(prefixFields);
+export const PersistentChatSubmissionSchema = ExecutionSnapshotSchema.extend(prefixFields);
 const messageFields = { id: z.string(), createdAt: z.number(), runId: RunIdSchema };
 export const ChatMessageSchema = z.discriminatedUnion("role", [
-  z.object({ ...messageFields, role: z.literal("user"), text: z.string() }),
+  z.object({ ...messageFields, ...prefixFields, role: z.literal("user"), text: z.string() }),
   z.object({ ...messageFields, role: z.literal("assistant") }),
 ]);
 export const ConversationDetailSchema = z.object({
   conversation: ConversationSchema, messages: z.array(ChatMessageSchema), runs: z.array(RunSchema),
 });
-export const PersistentChatEntrySchema = z.object({ text: z.string(), run: ExecutionSnapshotSchema });
+export const PersistentChatEntrySchema = z.object({ text: z.string(), ...prefixFields, run: ExecutionSnapshotSchema });
 export const PersistentChatDetailSchema = z.object({ entries: z.array(PersistentChatEntrySchema) });
 export const SubmitMessageSchema = z.strictObject({
   requestId: z.uuid(), text: MessageTextSchema,
@@ -208,6 +222,8 @@ export type PersistentChatDetail = z.infer<typeof PersistentChatDetailSchema>;
 export type ChatMessage = z.infer<typeof ChatMessageSchema>;
 export type ExecutionSnapshot = z.infer<typeof ExecutionSnapshotSchema>;
 export type RunSnapshot = z.infer<typeof RunSchema>;
+export type RunSubmission = z.infer<typeof RunSubmissionSchema>;
+export type PersistentChatSubmission = z.infer<typeof PersistentChatSubmissionSchema>;
 export type SubmitMessage = z.infer<typeof SubmitMessageSchema>;
 
 const ContextPreviewTargetSchema = ContextProfileSchema.extend({

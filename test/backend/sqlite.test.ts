@@ -192,9 +192,15 @@ test("both chat stores retain raw user messages and replay only permanent prefix
     const completed = { status: "completed" as const, finishedAt: 2, updatedAt: 2 };
     storage.chat.finishRun({ ...session, ...completed });
     storage.persistentChat.finishRun({ ...persistent, ...completed });
-    assert.equal(storage.chat.conversation(conversationId)?.messages.find(message => message.role === "user")?.text, text);
-    assert.equal(storage.chat.findRequest(conversationId, input.requestId)?.input.text, text);
-    assert.equal(storage.persistentChat.entries()[0]?.text, text);
+    const sessionMessage = storage.chat.conversation(conversationId)?.messages.find(message => message.role === "user");
+    assert.equal(sessionMessage?.text, text);
+    assert.deepEqual(sessionMessage?.userPrefix, prefix);
+    const sessionRetry = storage.chat.findRequest(conversationId, input.requestId);
+    assert.equal(sessionRetry?.input.text, text);
+    assert.deepEqual(sessionRetry?.userPrefix, prefix);
+    const persistentMessage = storage.persistentChat.entries()[0];
+    assert.equal(persistentMessage?.text, text);
+    assert.deepEqual(persistentMessage?.userPrefix, prefix);
     assert.deepEqual(storage.chat.history(conversationId), [{ role: "user", content: replay }]);
     assert.deepEqual(storage.persistentChat.history(), [{ role: "user", content: replay }]);
 

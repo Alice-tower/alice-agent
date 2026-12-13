@@ -1,5 +1,5 @@
 import { ApplicationError } from "../api/application-error.ts";
-import { RunSchema, type RunSnapshot, type SubmitMessage } from "../api/contracts.ts";
+import { RunSchema, RunSubmissionSchema, type RunSnapshot, type RunSubmission, type SubmitMessage } from "../api/contracts.ts";
 import type { ScheduledTaskSource } from "../api/scheduled-tasks.ts";
 import type { ContextService, InputSourceReader } from "../context/index.ts";
 import type { ModelResolver } from "../provider/index.ts";
@@ -53,7 +53,7 @@ export class RunService {
 
   submit(conversationId: string, input: SubmitMessage, source?: {
     scheduledTask?: ScheduledTaskSource; readInputSource?: InputSourceReader;
-  }): RunSnapshot {
+  }): RunSubmission {
     const scheduledTask = source?.scheduledTask;
     const status = this.#store.runStatus(conversationId);
     if (status === undefined) throw new ApplicationError(404, "not-found", "对话不存在。");
@@ -62,7 +62,8 @@ export class RunService {
       if (existing.input.text !== input.text || existing.run.scheduledTask?.runId !== scheduledTask?.runId) {
         throw new ApplicationError(409, "request-conflict", "请求标识已用于其他内容。");
       }
-      return RunSchema.parse(existing.run);
+      const { run, userPrefix } = existing;
+      return RunSubmissionSchema.parse({ ...run, ...(userPrefix && { userPrefix }) });
     }
     if (status !== "idle") throw new ApplicationError(409, "conversation-busy", "当前对话仍在执行，请等待或取消后再发送。");
     const resolved = this.#models.resolve("chat");
@@ -73,12 +74,13 @@ export class RunService {
       readInputSource: source?.readInputSource,
       ...this.contextReaders(conversationId),
     });
+    const { userPrefix } = context;
     const run = this.#store.startRun({
       conversationId, requestId: input.requestId, providerId: provider.id, model: policy.model, policy,
       status: "running", turns: 0, content: [], createdAt: now, updatedAt: now,
       ...(scheduledTask && { scheduledTask }),
-    }, input, context.userPrefix);
-    return this.#execution.start(run, context, resolved);
+    }, input, userPrefix);
+    return { ...this.#execution.start(run, context, resolved), ...(userPrefix && { userPrefix }) };
   }
 
   run(id: string) { return this.#execution.run(id); }
