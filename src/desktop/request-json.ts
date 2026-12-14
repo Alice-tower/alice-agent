@@ -121,7 +121,10 @@ function jsonSearch(rows: HTMLElement[], tree: HTMLElement, state: JsonReading) 
     tree.scrollTop += box.top - viewport.top - viewport.height / 2;
     tree.scrollLeft += box.left - viewport.left - viewport.width / 2;
   }
-  function find(reveal: boolean) {
+  let pending: number | undefined;
+  function find(reveal: boolean, delta = 0) {
+    window.clearTimeout(pending);
+    pending = undefined;
     hits.length = 0;
     if (state.query) {
       const pattern = new RegExp(state.query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
@@ -129,17 +132,24 @@ function jsonSearch(rows: HTMLElement[], tree: HTMLElement, state: JsonReading) 
         for (const match of (row.textContent ?? "").matchAll(pattern)) hits.push({ row, start: match.index });
       }
     }
-    move(0, reveal);
+    move(delta, reveal);
   }
   input.addEventListener("input", () => {
     state.query = input.value;
     state.index = 0;
-    find(true);
+    window.clearTimeout(pending);
+    CSS.highlights.delete("request-match");
+    result.textContent = "";
+    prev.disabled = next.disabled = true;
+    pending = state.query ? window.setTimeout(() => {
+      if (tree.isConnected) find(true);
+    }, 300) : undefined;
   });
   input.addEventListener("keydown", event => {
     if (event.key === "Enter" && !event.isComposing) {
       event.preventDefault();
-      move(event.shiftKey ? -1 : 1);
+      if (pending !== undefined) find(true, event.shiftKey ? -1 : 0);
+      else if (state.query) move(event.shiftKey ? -1 : 1);
     }
   });
   find(false);

@@ -92,7 +92,10 @@ export async function verifyRequestViewer(page: Page, record: ModelRequestDetail
   await tree.locator("summary").filter({ hasText: '"messages"' }).click();
   assert.equal(await tree.locator("details:not([open])").count(), 1);
   const search = raw.getByRole("searchbox");
+  await search.fill("time-");
+  assert.equal(await tree.locator("details:not([open])").count(), 1);
   await search.fill("time-1");
+  await raw.getByRole("status").filter({ hasText: "1/2" }).waitFor();
   assert.equal(await tree.locator("details:not([open])").count(), 0);
   assert.equal(await raw.getByRole("status").innerText(), "1/2");
   await search.press("Enter");
