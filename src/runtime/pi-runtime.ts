@@ -54,7 +54,10 @@ export function createPiRuntime(): AgentRuntime {
       const cancel = () => controller.abort();
       services.signal?.addEventListener("abort", cancel, { once: true });
       if (services.signal?.aborted) cancel();
-      const timer = setTimeout(() => { timedOut = true; controller.abort(); }, parsed.data.timeoutMs);
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort(new DOMException("Runtime deadline exceeded", "TimeoutError"));
+      }, parsed.data.timeoutMs);
       timer.unref();
       const model: Model<"alice-provider"> = { id: request.model, name: request.model, api: "alice-provider", provider: services.provider.id, baseUrl: "", reasoning: false, input: ["text", "image"], contextWindow: Number.MAX_SAFE_INTEGER, maxTokens: Number.MAX_SAFE_INTEGER, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
       const toolError = () => { error ??= { code: "tool-error", message: "工具执行失败。" }; };

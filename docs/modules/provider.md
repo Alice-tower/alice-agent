@@ -6,6 +6,8 @@ Provider 负责三层模型配置管理与模型服务接入，对上提供统�
 
 推理调用支持在 HTTP 发送前读取最终序列化的请求。回调返回方法、脱敏地址和原始 JSON 请求体，认证头和令牌交换留在发送链路。OpenAI 兼容与 DeepSeek 复用 Chat Completions 的 `fetch` 接驳，Vertex 使用 SDK 的请求级 `fetch`。 [Chat Completions](../../src/provider/openai-chat.ts) · [Vertex](../../src/provider/google-vertex.ts)
 
+适配器从流式响应中校验并提取供应商报告的 Token 用量。用量回调只传已报告的计数，供运行时按次记录。完整推理结果可用输入和输出之和补齐缺失的总量，该推算值不写入请求记录。 [用量字段](backend/database.md#model_request_records)
+
 ## 核心类与入口
 
 | 核心符号 | 职责与源码 |

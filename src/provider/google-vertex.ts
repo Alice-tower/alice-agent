@@ -129,7 +129,9 @@ class GoogleVertexProvider implements LlmProvider {
     const life = operation(this.id, this.#timeoutMs, options);
     const toolNames = new Set(request.tools?.map(tool => tool.name));
     const toolIds = new Set<string>();
-    let usage: TokenUsage | undefined;
+    let reportedUsage: Partial<TokenUsage> | undefined;
+    let candidateTokens = 0;
+    let thoughtTokens = 0;
     let failure: ProviderError | undefined;
     let receivedResponse = false;
     try {
@@ -173,14 +175,20 @@ class GoogleVertexProvider implements LlmProvider {
           if (!parsed.success) throw new ProviderError("protocol", this.id, "Google Vertex returned an invalid completion chunk.");
           const reported = parsed.data.usageMetadata;
           if (!reported) return;
-          const inputTokens = reported.promptTokenCount ?? 0;
-          const outputTokens = (reported.candidatesTokenCount ?? 0) + (reported.thoughtsTokenCount ?? 0);
-          usage = {
-            inputTokens, outputTokens,
-            totalTokens: reported.totalTokenCount ?? inputTokens + outputTokens,
+          const counts: Partial<TokenUsage> = {
+            ...(reported.promptTokenCount !== undefined && { inputTokens: reported.promptTokenCount }),
+            ...(reported.totalTokenCount !== undefined && { totalTokens: reported.totalTokenCount }),
             ...(reported.cachedContentTokenCount !== undefined && { cachedInputTokens: reported.cachedContentTokenCount }),
             ...(reported.thoughtsTokenCount !== undefined && { reasoningTokens: reported.thoughtsTokenCount }),
           };
+          // Vertex can report these cumulative counters in separate chunks.
+          if (reported.candidatesTokenCount !== undefined || reported.thoughtsTokenCount !== undefined) {
+            candidateTokens = reported.candidatesTokenCount ?? candidateTokens;
+            thoughtTokens = reported.thoughtsTokenCount ?? thoughtTokens;
+            counts.outputTokens = candidateTokens + thoughtTokens;
+          }
+          reportedUsage = { ...reportedUsage, ...counts };
+          options?.onUsage?.(counts);
         },
       });
       const events = stream[Symbol.asyncIterator]();
@@ -205,9 +213,15 @@ class GoogleVertexProvider implements LlmProvider {
             yield { type: "tool-call", index: event.contentIndex, toolCall };
             break;
           }
-          case "done":
+          case "done": {
+            const inputTokens = reportedUsage?.inputTokens ?? 0;
+            const outputTokens = reportedUsage?.outputTokens ?? 0;
+            const usage = reportedUsage && {
+              ...reportedUsage, inputTokens, outputTokens, totalTokens: reportedUsage.totalTokens ?? inputTokens + outputTokens,
+            };
             yield { type: "done", result: fromPiResult(event.message, request, this.id, usage, this.#projectId) };
             return;
+          }
           case "error":
             throw failure ?? new ProviderError(receivedResponse ? "protocol" : "network", this.id, "Google Vertex completion failed.");
         }

@@ -1,20 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import { initialSystemPrompt } from "../../src/context/index.ts";
 import { markRunInterrupted } from "../../src/run-execution/index.ts";
 import { openSqliteStorage, type RunRecord } from "../../src/storage/index.ts";
 import { SqliteChatEvents } from "../../src/storage/chat-events.ts";
-
-async function databasePath(t: TestContext) {
-  await mkdir(resolve("tmp"), { recursive: true });
-  const directory = await mkdtemp(resolve("tmp/sqlite-test-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  return resolve(directory, "chat.sqlite");
-}
+import { databasePath, restoreLegacyModelRequests } from "./sqlite-fixture.ts";
 
 test("fresh databases store assistant content once and keep only current tables", async t => {
   const path = await databasePath(t);
@@ -49,9 +41,9 @@ test("fresh databases store assistant content once and keep only current tables"
   } finally { storage.close(); }
   const db = new DatabaseSync(path, { readOnly: true });
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 12);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 13);
     assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => row.name),
-      ["context_items", "model_request_records", "persistent_chat_events", "persistent_chat_state",
+      ["context_items", "model_request_details", "model_request_records", "persistent_chat_events", "persistent_chat_state",
         "scheduled_task_plans", "scheduled_task_runs", "session_chat_events", "session_chat_state"]);
     const eventColumns = [
       "id", "run_id", "ref_event_id", "request_id", "direction", "kind", "turn", "created_at", "updated_at",
@@ -98,7 +90,7 @@ for (const version of [5, 6, 7]) {
     const retired = { id: "rule.retired-clock", kind: "system-prompt", configType: "boolean", displayName: "Retired rule", sortOrder: 4 } as const;
     const legacy = new DatabaseSync(path);
     try {
-      legacy.exec("DROP TABLE scheduled_task_runs; DROP TABLE scheduled_task_plans; DROP TABLE model_request_records; DROP TABLE context_items");
+      legacy.exec("DROP TABLE scheduled_task_runs; DROP TABLE scheduled_task_plans; DROP TABLE model_request_details; DROP TABLE model_request_records; DROP TABLE context_items");
       if (version >= 6) {
         const allowedKinds = version === 6 ? "'rule', 'tool'" : "'run-rule', 'inference-rule', 'tool'";
         legacy.exec(`
@@ -138,7 +130,7 @@ for (const version of [5, 6, 7]) {
 
     const db = new DatabaseSync(path, { readOnly: true });
     try {
-      assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 12);
+      assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 13);
       assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE name='legacy_context_items'").get(), undefined);
       if (version >= 6) assert.equal(db.prepare("SELECT display_name FROM context_items WHERE id = ?").get(retired.id)?.display_name, retired.displayName);
     } finally { db.close(); }
@@ -263,6 +255,7 @@ test("v10 scheduled inputs keep their original source and prefix history after u
   const previousMetadata = tables.map(table => legacy.prepare(`SELECT extra_json FROM ${table}`).get()?.extra_json);
   try {
     assert.equal(legacy.prepare("SELECT payload_json FROM session_chat_events").get()?.payload_json, null);
+    restoreLegacyModelRequests(legacy);
     legacy.exec("ALTER TABLE context_items DROP COLUMN content; PRAGMA user_version=10");
   } finally { legacy.close(); }
 
@@ -284,7 +277,7 @@ test("v10 scheduled inputs keep their original source and prefix history after u
   }
   const db = new DatabaseSync(path, { readOnly: true });
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 12);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 13);
     assert.deepEqual(tables.map(table => db.prepare(`SELECT extra_json FROM ${table}`).get()?.extra_json), previousMetadata);
     const payloads = tables.map(table => {
       const payload = db.prepare(`SELECT payload_json FROM ${table}`).get()?.payload_json;

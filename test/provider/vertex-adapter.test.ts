@@ -171,6 +171,38 @@ test("Vertex streams native tool calls and replays their signatures while reusin
   assert.equal(records.length, 2);
 });
 
+test("Vertex reports partial usage without default zeros and counts thoughts once in the output", async t => {
+  mockGoogle(t, () => sse(
+    { usageMetadata: { promptTokenCount: 12, cachedContentTokenCount: 0 }, candidates: [{ content: { parts: [{ text: "ok" }] } }] },
+    { usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 2, thoughtsTokenCount: 3, totalTokenCount: 17 },
+      candidates: [{ finishReason: "STOP", content: { parts: [{ text: "." }] } }] },
+  ));
+  const reports: unknown[] = [];
+  await googleVertexAdapter.create(fixture).complete(request, { onUsage: counts => reports.push(counts) });
+  assert.deepEqual(reports, [
+    { inputTokens: 12, cachedInputTokens: 0 },
+    { inputTokens: 12, outputTokens: 5, reasoningTokens: 3, totalTokens: 17 },
+  ]);
+});
+
+test("Vertex merges separate candidate and thought counters using their latest values", async t => {
+  const chunks = [
+    { promptTokenCount: 12, candidatesTokenCount: 2, cachedContentTokenCount: 0 },
+    { thoughtsTokenCount: 3 },
+    { candidatesTokenCount: 4, totalTokenCount: 19 },
+    { thoughtsTokenCount: 0, totalTokenCount: 16 },
+  ];
+  mockGoogle(t, () => sse(...chunks.map((usageMetadata, index) => ({
+    usageMetadata, candidates: [{ content: { parts: [{ text: "." }] }, ...(index === chunks.length - 1 && { finishReason: "STOP" }) }],
+  }))));
+  const outputs: (number | undefined)[] = [];
+  const completion = await googleVertexAdapter.create(fixture).complete(request, {
+    onUsage: counts => outputs.push(counts.outputTokens),
+  });
+  assert.deepEqual(outputs, [2, 5, 7, 4]);
+  assert.deepEqual(completion.usage, { inputTokens: 12, outputTokens: 4, totalTokens: 16, reasoningTokens: 0, cachedInputTokens: 0 });
+});
+
 test("Vertex replays thought signatures on their original text parts, including empty ones", async t => {
   const parts = [
     { text: "Thinking. ", thought: true },

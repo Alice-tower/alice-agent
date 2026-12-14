@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { ContextService } from "../../src/context/index.ts";
 import { FileContextProfileStore, openSqliteStorage } from "../../src/storage/index.ts";
 import { registerBackendTimeTool } from "../../src/tools/index.ts";
+import { restoreLegacyModelRequests } from "./sqlite-fixture.ts";
 
 const baseId = "rule.system-prompt";
 const oldInstructions = "rule.tool-instructions";
@@ -25,6 +26,7 @@ test("v11 prompts migrate once, preserve per-usage choices and can all be delete
   openSqliteStorage(path).close();
   const legacy = new DatabaseSync(path);
   try {
+    restoreLegacyModelRequests(legacy);
     legacy.exec(`
       ALTER TABLE context_items DROP COLUMN content;
       UPDATE context_items SET display_name = '旧名称', sort_order = 63 WHERE id = 'rule.system-prompt';

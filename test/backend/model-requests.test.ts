@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { API_VERSION } from "../../src/api/contracts.ts";
+import { API_VERSION, isRunActive } from "../../src/api/contracts.ts";
 import { createBackendServer } from "../../src/backend/index.ts";
 import { BackendClient } from "../../src/desktop/backend-client.ts";
 import { PersistentChatService } from "../../src/persistent-chat/index.ts";
@@ -15,6 +13,7 @@ import { createBackendTimeTool } from "../../src/tools/index.ts";
 import { chunk, fixture, sse } from "../provider/fixture.ts";
 import { mockContext } from "./context-fixture.ts";
 import { memoryModelConfiguration } from "./model-fixture.ts";
+import { databasePath, restoreLegacyModelRequests } from "./sqlite-fixture.ts";
 
 test("request records correlate real payloads and assembly decisions with the scope and model round", { timeout: 10_000 }, async t => {
   const upstream = await fixture(t, (incoming, response) => {
@@ -121,11 +120,144 @@ test("request records correlate real payloads and assembly decisions with the sc
   assert.deepEqual(savedFailure.assembly.initial.historyRuns, [{ runId: ordinary.id, inputPreview: "查时钟", messageCount: 4 }]);
 });
 
-test("SQLite upgrades v8 and retains the newest 200 model sends across chats", async t => {
-  await mkdir(resolve("tmp"), { recursive: true });
-  const directory = await mkdtemp(resolve("tmp/model-requests-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const path = resolve(directory, "alice.sqlite");
+test("each model send stores its own reported counters and terminal status", { timeout: 10_000 }, async t => {
+  const path = await databasePath(t);
+  const pending = Promise.withResolvers<void>();
+  const shutdown = Promise.withResolvers<void>();
+  let sends = 0;
+  const upstream = await fixture(t, (incoming, response) => {
+    if (incoming.path.endsWith("/models")) {
+      response.end(JSON.stringify({ data: [{ id: "test-model" }] }));
+      return;
+    }
+    switch (++sends) {
+      case 1:
+        return sse(response, [
+          chunk({ tool_calls: [{ index: 0, id: "clock", type: "function", function: { name: "get_backend_time", arguments: "{}" } }] }, "tool_calls"),
+          { choices: [], usage: { prompt_tokens: 20, completion_tokens: 6, total_tokens: 26,
+            prompt_tokens_details: { cached_tokens: 8 }, completion_tokens_details: { reasoning_tokens: 3 } } },
+        ]);
+      case 2:
+        return sse(response, [
+          { ...chunk({ content: "回复" }), usage: { prompt_tokens: 32, completion_tokens: 1 } },
+          { ...chunk({ content: "结束" }, "stop"), usage: { prompt_tokens: 32, completion_tokens: 2, prompt_cache_hit_tokens: 0 } },
+        ]);
+      case 3: return sse(response, [chunk({ content: "没有统计" }, "stop")]);
+      case 4: return sse(response, [{ ...chunk({ content: "截断" }, "length"), usage: { prompt_tokens: 3, completion_tokens: 4, total_tokens: 7 } }]);
+      case 5: return sse(response, [{ ...chunk({ content: "中断" }), usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 } }]);
+      case 6: return pending.resolve();
+      case 7: return shutdown.resolve();
+      default: response.writeHead(429).end();
+    }
+  });
+  const { models } = await memoryModelConfiguration();
+  const provider = await models.saveProvider({ name: "测试", protocol: "openai-chat", baseUrl: upstream.baseUrl, maxTokensField: "both" });
+  const policy = await models.savePolicy({ name: "测试", providerId: provider.id, model: "test-model", parameters: {} });
+  await models.setUsage("chat", { primaryPolicyId: policy.id });
+  await models.setUsage("persistent-chat", { primaryPolicyId: policy.id });
+  const storage = openSqliteStorage(path);
+  const context = await mockContext(storage.contextCatalog, [{ ...createBackendTimeTool(), execute: async () => "12:00" }]);
+  const runtime = createPiRuntime();
+  const service = new RunService({ store: storage.chat, models, runtime, context });
+  const persistent = new PersistentChatService({ store: storage.persistentChat, models, runtime, context });
+  const { id } = service.createConversation();
+  const input = () => ({ requestId: randomUUID(), text: "测试" });
+  const signal = AbortSignal.timeout(5000);
+  async function waitForRun(chat: RunService | PersistentChatService, runId: string) {
+    let run = chat.run(runId);
+    while (isRunActive(run.status) && !signal.aborted) run = await chat.waitForUpdate(runId, run.updatedAt, signal);
+    return run.status;
+  }
+  try {
+    const first = input();
+    const run = service.submit(id, first);
+    assert.equal(await waitForRun(service, run.id), "completed");
+    assert.equal(service.submit(id, first).id, run.id);
+    assert.equal(await waitForRun(persistent, persistent.submit(input()).id), "completed");
+    assert.equal(await waitForRun(service, service.submit(id, input()).id), "limited");
+    assert.equal(await waitForRun(service, service.submit(id, input()).id), "failed");
+    const cancelled = service.submit(id, input());
+    await pending.promise;
+    service.cancel(cancelled.id);
+    assert.equal(await waitForRun(service, cancelled.id), "cancelled");
+    persistent.submit(input());
+    await shutdown.promise;
+  } finally {
+    await Promise.all([service.stop(), persistent.stop()]);
+    storage.close();
+  }
+
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const rows = db.prepare("SELECT * FROM model_request_records ORDER BY id").all();
+    assert.ok(rows.every(row => row.provider_id === provider.id && row.policy_id === policy.id && typeof row.finished_at === "number"));
+    assert.ok(rows.every(row => !("assembly_json" in row) && !("request_json" in row)));
+    assert.deepEqual(rows.map(row => [row.scope, row.turn, row.status, row.input_tokens, row.output_tokens,
+      row.total_tokens, row.cached_input_tokens, row.reasoning_tokens]), [
+      [id, 1, "completed", 20, 6, 26, 8, 3],
+      [id, 2, "completed", 32, 2, null, 0, null],
+      ["persistent-chat", 1, "completed", null, null, null, null, null],
+      [id, 1, "limited", 3, 4, 7, null, null],
+      [id, 1, "failed", 2, 1, 3, null, null],
+      [id, 1, "cancelled", null, null, null, null, null],
+      ["persistent-chat", 1, "interrupted", null, null, null, null, null],
+    ]);
+  } finally { db.close(); }
+});
+
+function requestRecord(providerId: string, model: string) {
+  return {
+    turn: 1, createdAt: 20, model,
+    assembly: {
+      initial: { rules: [], historyMessages: 0, historyRuns: [], userPrefix: [] },
+      policy: { id: randomUUID(), name: "测试策略", providerId, providerName: "测试供应商", model, parameters: {} },
+      round: { messageRoles: ["user" as const], tools: [], toolResults: [] },
+    },
+    request: { method: "POST", url: "http://127.0.0.1/v1/chat/completions", body: '{"model":"test-model"}' },
+  };
+}
+
+test("v12 migration keeps request IDs, payloads and policy references without inventing outcomes or usage", async t => {
+  const path = await databasePath(t);
+  const initial = openSqliteStorage(path);
+  const record = requestRecord(randomUUID(), "test-model");
+  const { policy } = record.assembly;
+  const run = initial.persistentChat.startRun({
+    requestId: randomUUID(), providerId: policy.providerId, model: record.model, status: "running",
+    turns: 0, content: [], createdAt: 1, updatedAt: 1,
+  }, "旧对话");
+  initial.persistentChat.finishRun({ ...run, status: "completed", finishedAt: 30, updatedAt: 30 });
+  initial.close();
+  const legacy = new DatabaseSync(path);
+  try {
+    restoreLegacyModelRequests(legacy);
+    legacy.prepare("INSERT INTO model_request_records VALUES (57, 'persistent-chat', ?, 1, 20, ?, ?, ?)")
+      .run(Number(run.id), record.model, JSON.stringify(record.assembly), JSON.stringify(record.request));
+    legacy.exec("PRAGMA user_version=12");
+  } finally { legacy.close(); }
+
+  const upgraded = openSqliteStorage(path);
+  try {
+    assert.deepEqual(upgraded.persistentChat.requestRecord("57"), { id: "57", runId: run.id, ...record });
+    assert.equal(upgraded.persistentChat.requestRecords()[0]?.inputPreview, "旧对话");
+    const finish = upgraded.persistentChat.saveModelRequest(run, record);
+    finish({ status: "completed", finishedAt: 50, usage: { totalTokens: 42 } });
+  } finally { upgraded.close(); }
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 13);
+    assert.deepEqual(db.prepare(`
+      SELECT id, provider_id, policy_id, status, finished_at, total_tokens FROM model_request_records ORDER BY id
+    `).all().map(row => Object.values(row)), [
+      [57, policy.providerId, policy.id, "unknown", null, null],
+      [58, policy.providerId, policy.id, "completed", 50, 42],
+    ]);
+    assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+  } finally { db.close(); }
+});
+
+test("SQLite upgrades v8 and retains all sends but only the newest 200 details across chats", async t => {
+  const path = await databasePath(t);
   const initial = openSqliteStorage(path);
   const conversation = initial.chat.createConversation();
   const fields = { providerId: randomUUID(), model: "test-model", status: "running" as const, turns: 0, content: [], createdAt: 1, updatedAt: 1 };
@@ -137,30 +269,25 @@ test("SQLite upgrades v8 and retains the newest 200 model sends across chats", a
   initial.persistentChat.finishRun({ ...persistent, ...completed });
   initial.close();
   const legacy = new DatabaseSync(path);
-  legacy.exec("DROP TABLE scheduled_task_runs; DROP TABLE scheduled_task_plans; DROP TABLE model_request_records; ALTER TABLE context_items DROP COLUMN content; PRAGMA user_version=8;");
+  legacy.exec("DROP TABLE scheduled_task_runs; DROP TABLE scheduled_task_plans; DROP TABLE model_request_details; DROP TABLE model_request_records; ALTER TABLE context_items DROP COLUMN content; PRAGMA user_version=8;");
   legacy.close();
 
   const storage = openSqliteStorage(path);
   try {
-    const record = {
-      turn: 1, createdAt: 20, model: fields.model,
-      assembly: {
-        initial: { rules: [], historyMessages: 0, historyRuns: [], userPrefix: [] },
-        policy: { id: randomUUID(), name: "测试策略", providerId: fields.providerId, providerName: "测试供应商", model: fields.model, parameters: {} },
-        round: { messageRoles: ["user" as const], tools: [], toolResults: [] },
-      },
-      request: { method: "POST", url: "http://127.0.0.1/v1/chat/completions", body: '{"model":"test-model"}' },
-    };
+    const record = requestRecord(fields.providerId, fields.model);
     assert.deepEqual(storage.chat.requestRecords(conversation.id), []);
-    storage.chat.saveModelRequest(ordinary, record);
+    const finishOldest = storage.chat.saveModelRequest(ordinary, record);
     const oldest = storage.chat.requestRecords(conversation.id)[0]?.requests[0];
     assert.ok(oldest);
     for (let index = 0; index < 200; index++) {
-      storage.persistentChat.saveModelRequest(persistent, { ...record, createdAt: 10 });
+      const finish = storage.persistentChat.saveModelRequest(persistent, { ...record, createdAt: 10 });
+      if (index < 199) finish({ status: "completed", finishedAt: 11, usage: { totalTokens: index } });
     }
     assert.deepEqual(storage.chat.requestRecords(conversation.id), []);
     assert.equal(storage.chat.requestRecord(conversation.id, oldest.id), undefined);
     assert.equal(storage.persistentChat.requestRecords()[0]?.requests.length, 200);
+    finishOldest({ status: "completed", finishedAt: 30, usage: { totalTokens: 999 } });
+    finishOldest({ status: "failed", finishedAt: 40 });
     assert.deepEqual(storage.chat.history(conversation.id), [{ role: "user", content: "普通消息" }]);
   } finally { storage.close(); }
 
@@ -172,4 +299,15 @@ test("SQLite upgrades v8 and retains the newest 200 model sends across chats", a
     assert.ok(last);
     assert.equal(reopened.persistentChat.requestRecord(last.id)?.request.body, '{"model":"test-model"}');
   } finally { reopened.close(); }
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM model_request_records").get()?.n, 201);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM model_request_details").get()?.n, 200);
+    assert.deepEqual(db.prepare(`
+      SELECT id, status, finished_at, total_tokens FROM model_request_records WHERE id IN (1, 2, 200, 201) ORDER BY id
+    `).all().map(row => Object.values(row)), [
+      [1, "completed", 30, 999], [2, "completed", 11, 0], [200, "completed", 11, 198], [201, "interrupted", null, null],
+    ]);
+    assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+  } finally { db.close(); }
 });

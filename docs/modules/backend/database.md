@@ -1,6 +1,8 @@
 # SQLite 数据库结构
 
-当前数据库格式为 v12，默认文件为 `data/alice.sqlite`。普通会话和常驻对话各用一张状态表和一张流水表。时间字段使用 Unix 毫秒。后端在启动时以事务升级版本 5 至 11 并保留已有会话和执行数据。版本 5 新建 `context_items`，版本 6 和 7 保留已有目录条目的 ID、显示名和排序，将历史规则映射到 `conversation-history`，其余已有规则映射到 `system-prompt`，工具保留 `tool`。迁移后的目录项配置类型初始为 `boolean`。升级到 v9 时新增 `model_request_records`，升级到 v10 时新增定时计划与执行记录，升级到 v11 时将既有定时输入的来源补入永久前置快照。v12 为上下文目录增加系统提示词正文，保留已有基础提示的 ID、显示名和排序。建表约束以源码为准。 [后端与存储](../backend.md) · [建表源码](../../../src/storage/database.ts)
+当前数据库格式为 v13，默认文件为 `data/alice.sqlite`。普通会话和常驻对话各用一张状态表和一张流水表。时间字段使用 Unix 毫秒。后端在启动时以事务升级版本 5 至 12 并保留已有会话和执行数据。建表约束以源码为准。 [后端与存储](../backend.md) · [建表源码](../../../src/storage/database.ts)
+
+版本 5 新建 `context_items`，版本 6 和 7 保留已有目录条目的 ID、显示名和排序，将历史规则映射到 `conversation-history`，其余已有规则映射到 `system-prompt`，工具保留 `tool`。迁移后的目录项配置类型初始为 `boolean`。升级到 v9 时新增 `model_request_records`，升级到 v10 时新增定时计划与执行记录，升级到 v11 时将既有定时输入的来源补入永久前置快照。v12 为上下文目录增加系统提示词正文，保留已有基础提示的 ID、显示名和排序。v13 将模型请求拆分为长期记录和近期详情，保留原记录 ID，从组装快照提取供应商和策略 ID。
 
 ## `session_chat_state`
 
@@ -66,7 +68,7 @@
 
 ## `model_request_records`
 
-普通会话和常驻对话共用此表。每次模型 HTTP 发送触发一次记录，用会话、任务触发行和模型轮次关联。写入时同事务按 `id` 淘汰最早的记录，全库保留最近 200 条。对话流水按自己的生命周期保存。请求记录从启用功能后的新请求开始积累。 [写入和查询](../../../src/storage/model-requests.ts)
+普通会话和常驻对话共用此表，长期保留。每次模型 HTTP 发送新增一行，按 `scope`、`run_id` 和 `turn` 关联会话、任务及模型轮次。每次发送按独立的 `id` 回填状态、结束时间和用量，即使同一任务还有后续工具调用或该条详情已被清理，也能独立统计。 [写入和查询](../../../src/storage/model-requests.ts)
 
 | 字段 | SQLite 类型与约束 | 含义 |
 | --- | --- | --- |
@@ -76,6 +78,25 @@
 | `turn` | `INTEGER`，必填，正整数 | 模型轮次。 |
 | `created_at` | `INTEGER`，必填 | 进入 HTTP 发送时的记录时间。 |
 | `model` | `TEXT`，必填 | 任务选用的模型，用于列表摘要。 |
+| `provider_id` | `TEXT` | 当时的供应商 ID。 |
+| `policy_id` | `TEXT` | 当时的模型策略 ID。 |
+| `status` | `TEXT`，必填 | 单次发送状态。新建为 `running`，结束后为 `completed`、`limited`（输出受限或超时）、`failed`、`cancelled` 或 `interrupted`。旧版迁入的记录为 `unknown`。 |
+| `finished_at` | `INTEGER` | 后端观察到请求结束的时间。启动时将遗留的 `running` 记录标为 `interrupted`，实际结束时间未知，留空。 |
+| `input_tokens` | `INTEGER`，非负 | 输入用量，包含缓存命中的部分。 |
+| `output_tokens` | `INTEGER`，非负 | 输出用量。Vertex 分别取本次请求中候选内容和思考用量的最新计数再相加，两项可分块上报。 |
+| `total_tokens` | `INTEGER`，非负 | 供应商返回的总用量。 |
+| `cached_input_tokens` | `INTEGER`，非负 | 缓存命中的输入用量。 |
+| `reasoning_tokens` | `INTEGER`，非负 | 思考用量。 |
+
+五项用量均可为空。未报告的计数和旧版记录的用量为 `NULL`，显式报告的零保留为 `0`。缓存和思考是明细，汇总时不要再加到总量上。流式响应按字段保留最后一次报告值。
+
+## `model_request_details`
+
+与主表在同一事务写入，按 `request_id` 从新到旧在全库保留最近 200 条，清理详情不会删除主表记录。桌面请求列表只查询仍有详情的记录，列表和详情都按主表的 `scope` 隔离。
+
+| 字段 | SQLite 类型与约束 | 含义 |
+| --- | --- | --- |
+| `request_id` | `INTEGER`，主键，外键 | 对应 `model_request_records.id`，每次发送最多一行详情。 |
 | `assembly_json` | `TEXT`，必填，JSON 对象 | 初始组装决策、模型策略快照和本轮消息及工具概况。 |
 | `request_json` | `TEXT`，必填，JSON 对象 | HTTP 方法、脱敏地址、原始业务请求体字符串。 |
 

@@ -36,7 +36,7 @@ desktop ── HTTP ──▶ backend ──▶ runs / persistent-chat ──▶
 
 `backend` 将定时任务的会话端口接到现有的两种对话入口。定时触发的会话输入使用目标对话的模型策略，来源随会话流水保存。业务接驳层可以提供输入来源，是否发送给模型由 `context` 的共享规则决定。`storage` 实现调度的计划与执行记录端口。 [定时任务](modules/scheduled-tasks.md)
 
-`context` 以类型引用 `api` 的目录条目、提示词输入和组装快照契约。任务执行通过运行时给每次模型调用绑定会话、任务和轮次。供应商适配器在发送边界回传请求快照，由 `storage` 和组装决策一起保存。 [请求记录的存储](modules/backend/database.md#model_request_records)
+`context` 以类型引用 `api` 的目录条目、提示词输入和组装快照契约。任务执行通过运行时给每次模型调用绑定会话、任务和轮次。供应商适配器在发送边界回传请求快照，并在流中提取 Token 用量。任务执行层通过存储端口为每次发送登记请求，结束时回填状态与用量。请求详情独立于长期统计数据清理。 [请求记录的存储](modules/backend/database.md#model_request_records)
 
 开发者选项的 `DeveloperSettingsStore` 端口归 `backend` 的连接模块。`storage` 仅以类型引用该端口，由 `FileDeveloperSettingsStore` 实现文件读写，启动入口将实例注入 `ClientSessions`。见 [端口声明](../src/backend/client-sessions.ts)、[文件存储](../src/storage/developer-settings.ts)及[单客户端连接](modules/backend/client-sessions.md)。
 

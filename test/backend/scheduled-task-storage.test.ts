@@ -7,6 +7,7 @@ import { test } from "node:test";
 import type { ScheduledTaskPlan, ScheduledTaskRun } from "../../src/api/scheduled-tasks.ts";
 import { initialSystemPrompt } from "../../src/context/index.ts";
 import { openSqliteStorage } from "../../src/storage/index.ts";
+import { restoreLegacyModelRequests } from "./sqlite-fixture.ts";
 
 function once(): ScheduledTaskPlan {
   return {
@@ -36,6 +37,7 @@ test("v9 databases gain schedules without changing existing conversations and co
   initial.close();
   const legacy = new DatabaseSync(path);
   try {
+    restoreLegacyModelRequests(legacy);
     legacy.exec("DROP TABLE scheduled_task_runs; DROP TABLE scheduled_task_plans; ALTER TABLE context_items DROP COLUMN content; PRAGMA user_version=9;");
   } finally { legacy.close(); }
 

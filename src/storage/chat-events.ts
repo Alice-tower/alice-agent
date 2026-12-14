@@ -264,7 +264,7 @@ export class SqliteChatEvents {
 
   requestRecords() { return this.#modelRequests.list(); }
   requestRecord(id: string) { return this.#modelRequests.detail(id); }
-  saveModelRequest(run: ExecutionRecord, record: ModelRequestRecord): void { this.#modelRequests.save(run.id, record); }
+  saveModelRequest(run: ExecutionRecord, record: ModelRequestRecord) { return this.#modelRequests.save(run.id, record); }
 
   run(id: string): ExecutionRecord | undefined {
     if (!RunIdSchema.safeParse(id).success) return undefined;

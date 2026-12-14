@@ -3,14 +3,14 @@ import { test } from "node:test";
 import { setImmediate as onNextTick } from "node:timers/promises";
 import { createPiRuntime, type RuntimeEvent, type RuntimeResult, type RuntimeTool } from "../../src/runtime/index.ts";
 import { createBackendTimeTool } from "../../src/tools/index.ts";
-import { ProviderError, type CompletionRequest, type CompletionResult, type LlmProvider, type ProviderEvent } from "../../src/provider/index.ts";
+import { ProviderError, type CompletionRequest, type CompletionResult, type LlmProvider } from "../../src/provider/index.ts";
 
 const input = { model: "test-model", messages: [{ role: "user" as const, content: "What time is it?" }] };
 function result(content: CompletionResult["message"]["content"], finishReason: CompletionResult["finishReason"] = "stop"): CompletionResult {
   return { providerId: "fake", model: "test-model", message: { role: "assistant", content, origin: { providerId: "fake", model: "test-model" } }, finishReason };
 }
-function provider(generate: (request: CompletionRequest, signal?: AbortSignal) => AsyncIterable<ProviderEvent>): LlmProvider {
-  return { id: "fake", protocol: "fake", listModels: async () => [{ id: "test-model", name: "Test" }], complete: async () => result([]), stream: (request, options) => generate(request, options?.signal) };
+function provider(stream: LlmProvider["stream"]): LlmProvider {
+  return { id: "fake", protocol: "fake", listModels: async () => [{ id: "test-model", name: "Test" }], complete: async () => result([]), stream };
 }
 type ToolRegistration = Extract<RuntimeEvent, { type: "tool-register" }>;
 
@@ -239,11 +239,98 @@ test("Provider failures retain stable safe error codes", async () => {
   assert.equal(output.result.error?.code, "authentication");
 });
 
+test("a rejected completion cannot affect the next send or its final usage in the same turn", async t => {
+  const logged = t.mock.method(console, "error", () => {});
+  const llm = provider(async function* (_request, options) {
+    const http = { method: "POST", url: "http://localhost/test" };
+    options?.onHttpRequest?.({ ...http, body: "first" });
+    options?.onUsage?.({ inputTokens: 1 });
+    options?.onHttpRequest?.({ ...http, body: "second" });
+    yield { type: "done", result: { ...result([{ type: "text", text: "ok" }]), usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 } } };
+  });
+  const finished: unknown[] = [];
+  const output = await collect(createPiRuntime().run(input, {
+    provider: llm, tools: [], allowedTools: [],
+    onModelRequest: (turn, _context, request) => async (status, usage) => {
+      finished.push({ turn, body: request.body, status, usage });
+      if (request.body === "first") throw new Error("observer failed");
+    },
+  }));
+  assert.equal(output.result.status, "completed");
+  assert.equal(logged.mock.callCount(), 1);
+  assert.deepEqual(finished, [
+    { turn: 1, body: "first", status: "failed", usage: { inputTokens: 1 } },
+    { turn: 1, body: "second", status: "completed", usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 } },
+  ]);
+});
+
+test("throwing request completions run only once and cannot replace the model outcome", { timeout: 2000 }, async t => {
+  const logged = t.mock.method(console, "error", () => {});
+  for (const fail of [false, true]) {
+    const statuses: string[] = [];
+    const llm = provider(async function* (_request, options) {
+      options?.onHttpRequest?.({ method: "POST", url: "http://localhost/test", body: "{}" });
+      if (fail) throw new ProviderError("network", "fake", "Network failure");
+      yield { type: "done", result: result([{ type: "text", text: "ok" }]) };
+    });
+    const output = await collect(createPiRuntime().run(input, {
+      provider: llm, tools: [], allowedTools: [],
+      onModelRequest: () => status => {
+        statuses.push(status);
+        throw new Error("private observer error");
+      },
+    }));
+    assert.equal(output.result.status, fail ? "failed" : "completed");
+    assert.equal(output.result.error?.code, fail ? "network" : undefined);
+    assert.deepEqual(statuses, [output.result.status]);
+  }
+  assert.equal(logged.mock.callCount(), 2);
+  assert.doesNotMatch(JSON.stringify(logged.mock.calls.map(call => call.arguments)), /private observer error/);
+});
+
+test("a finished model turn ignores late provider callbacks during iterator cleanup", async () => {
+  const sends: number[] = [];
+  const llm = provider(async function* (_request, options) {
+    const http = { method: "POST", url: "http://localhost/test", body: "{}" };
+    options?.onHttpRequest?.(http);
+    try {
+      yield { type: "done", result: result([{ type: "text", text: "ok" }]) };
+    } finally {
+      options?.onUsage?.({ totalTokens: 99 });
+      options?.onHttpRequest?.(http);
+    }
+  });
+  const output = await collect(createPiRuntime().run(input, {
+    provider: llm, tools: [], allowedTools: [],
+    onModelRequest: turn => { sends.push(turn); return undefined; },
+  }));
+  assert.equal(output.result.status, "completed");
+  assert.deepEqual(sends, [1]);
+});
+
 test("total timeout settles even if a Provider ignores AbortSignal", async () => {
   const keepAlive = setTimeout(() => {}, 1000);
   try {
-    const llm = provider(async function* () { await new Promise<void>(() => {}); yield { type: "start" }; });
-    const output = await collect(createPiRuntime().run({ ...input, timeoutMs: 30 }, { provider: llm, tools: [], allowedTools: [] }));
+    const release = Promise.withResolvers<void>();
+    const llm = provider(async function* (_request, options) {
+      options?.onHttpRequest?.({ method: "POST", url: "http://localhost/test", body: "{}" });
+      await release.promise;
+      options?.onHttpRequest?.({ method: "POST", url: "http://localhost/late", body: "{}" });
+      yield { type: "start" };
+    });
+    const sends: string[] = [];
+    const statuses: string[] = [];
+    const output = await collect(createPiRuntime().run({ ...input, timeoutMs: 30 }, {
+      provider: llm, tools: [], allowedTools: [],
+      onModelRequest: (_turn, _context, http) => {
+        sends.push(http.url);
+        return status => { statuses.push(status); };
+      },
+    }));
+    release.resolve();
+    await onNextTick();
+    assert.deepEqual(sends, ["http://localhost/test"]);
+    assert.deepEqual(statuses, ["limited"]);
     assert.equal(output.result.status, "limited");
     assert.equal(output.result.error?.code, "timeout");
   } finally { clearTimeout(keepAlive); }
@@ -302,9 +389,9 @@ test("thinking starts before the provider produces its first event", async t => 
   const gate = Promise.withResolvers<void>();
   t.after(() => gate.resolve());
   let providerFinished = false;
-  const llm = provider(async function* (_request, signal) {
+  const llm = provider(async function* (_request, options) {
     await gate.promise;
-    assert.equal(signal?.aborted, false);
+    assert.equal(options?.signal?.aborted, false);
     providerFinished = true;
     yield { type: "done", result: result([{ type: "text", text: "完整答案" }]) };
   });

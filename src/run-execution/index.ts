@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { ApplicationError } from "../api/application-error.ts";
 import { isRunActive, type ContextAssembly, type ExecutionSnapshot, type ModelRequestDetail } from "../api/contracts.ts";
-import { ProviderError, type ProviderMessage, type ResolvedModel } from "../provider/index.ts";
-import type { AgentRuntime, RuntimeEvent, RuntimeServices, ToolInvocation } from "../runtime/index.ts";
+import { ProviderError, type ProviderMessage, type ResolvedModel, type TokenUsage } from "../provider/index.ts";
+import type { AgentRuntime, RequestCompletion, RuntimeEvent, RuntimeResult, RuntimeServices, ToolInvocation } from "../runtime/index.ts";
 
 export const PendingRunContentSchema = z.object({
   insertAt: z.number().int().nonnegative(),
@@ -29,6 +29,11 @@ export type ToolInvocationUpdate =
 
 export type AssistantEvent = Extract<RuntimeEvent, { type: "assistant-message" }>;
 export type ModelRequestRecord = Omit<ModelRequestDetail, "id" | "runId">;
+export type FinishModelRequest = (result: {
+  status: RuntimeResult["status"] | "interrupted";
+  finishedAt: number;
+  usage?: Partial<TokenUsage>;
+}) => void;
 
 export interface RunPersistence<Snapshot extends ExecutionSnapshot = ExecutionSnapshot> {
   run(id: string): ExecutionRecord<Snapshot> | undefined;
@@ -36,7 +41,7 @@ export interface RunPersistence<Snapshot extends ExecutionSnapshot = ExecutionSn
   registerTool(run: ExecutionRecord<Snapshot>, call: ToolInvocation, registeredAt: number): void;
   updateRun(run: ExecutionRecord<Snapshot>, toolUpdate?: ToolInvocationUpdate, event?: AssistantEvent): void;
   finishRun(run: ExecutionRecord<Snapshot>): ExecutionRecord<Snapshot>;
-  saveModelRequest(run: ExecutionRecord<Snapshot>, record: ModelRequestRecord): void;
+  saveModelRequest(run: ExecutionRecord<Snapshot>, record: ModelRequestRecord): FinishModelRequest;
 }
 
 function finishContent(run: ExecutionRecord): void {
@@ -91,15 +96,9 @@ export class RunExecution<Snapshot extends ExecutionSnapshot> {
       try {
         for await (const event of this.#runtime.run({ messages, model: policy.model, ...this.#limits, ...policy.parameters }, {
           provider, tools, allowedTools, prepareContext, signal: controller.signal,
-          onModelRequest: (turn, round, request) => {
-            try {
-              this.#store.saveModelRequest(run, {
-                turn, createdAt: Date.now(), model: policy.model, assembly: { initial: assembly, policy, round }, request,
-              });
-            } catch {
-              console.error("Could not save the model request record.");
-            }
-          },
+          onModelRequest: (turn, round, request) => this.#recordRequest(run, controller.signal, {
+            turn, createdAt: Date.now(), model: policy.model, assembly: { initial: assembly, policy, round }, request,
+          }),
         })) {
           let toolUpdate: ToolInvocationUpdate | undefined;
           if (event.type === "message-start") {
@@ -249,6 +248,24 @@ export class RunExecution<Snapshot extends ExecutionSnapshot> {
       const unsubscribe = this.subscribe(id, finish);
       signal.addEventListener("abort", aborted, { once: true });
     });
+  }
+
+  #recordRequest(run: ExecutionRecord<Snapshot>, signal: AbortSignal, record: ModelRequestRecord): RequestCompletion | undefined {
+    let finish: FinishModelRequest;
+    try {
+      finish = this.#store.saveModelRequest(run, record);
+    } catch {
+      console.error("Could not save the model request record.");
+      return undefined;
+    }
+    return (status, usage) => {
+      try {
+        const interrupted = status === "cancelled" && signal.reason === backendShutdown;
+        finish({ status: interrupted ? "interrupted" : status, finishedAt: Date.now(), usage });
+      } catch {
+        console.error("Could not finalize the model request record.");
+      }
+    };
   }
 
   #finish(run: ExecutionRecord<Snapshot>, status: RunOutcome, error: ExecutionSnapshot["error"], signal: AbortSignal): void {

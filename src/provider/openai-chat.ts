@@ -166,13 +166,15 @@ class OpenAIChatProvider implements LlmProvider {
           if (reported) {
             const cached = reported.prompt_tokens_details?.cached_tokens ?? reported.prompt_cache_hit_tokens ?? reported.cached_tokens;
             const reasoning = reported.completion_tokens_details?.reasoning_tokens;
-            usage = {
+            const counts = {
               inputTokens: reported.prompt_tokens,
               outputTokens: reported.completion_tokens,
-              totalTokens: reported.total_tokens ?? reported.prompt_tokens + reported.completion_tokens,
+              ...(reported.total_tokens !== undefined && { totalTokens: reported.total_tokens }),
               ...(cached !== undefined ? { cachedInputTokens: cached } : {}),
               ...(reasoning !== undefined ? { reasoningTokens: reasoning } : {}),
             };
+            options?.onUsage?.(counts);
+            usage = { ...counts, totalTokens: counts.totalTokens ?? counts.inputTokens + counts.outputTokens };
           }
         },
         onPayload: payload => {

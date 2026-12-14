@@ -44,10 +44,12 @@ test("DeepSeek discovers models, omits unset limits, and reads usage on the fina
   });
   const provider = new ProviderRegistry().add({ id: "deepseek-service", protocol: "deepseek", baseUrl: server.baseUrl, apiKey: "deepseek-test-key" });
   assert.deepEqual((await provider.listModels()).map(model => model.id), ["deepseek-flash", "deepseek-v4-pro"]);
-  const result = await provider.complete(request);
+  const reports: unknown[] = [];
+  const result = await provider.complete(request, { onUsage: counts => reports.push(counts) });
   assert.equal(server.requests[1]?.body.max_tokens, undefined);
   assert.equal(server.requests[1]?.body.max_completion_tokens, undefined);
   assert.deepEqual(result.usage, { inputTokens: 20, outputTokens: 12, totalTokens: 32, cachedInputTokens: 8, reasoningTokens: 10 });
+  assert.deepEqual(reports, [result.usage]);
 });
 
 test("DeepSeek rejects unsupported parameters before any upstream call", async t => {

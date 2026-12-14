@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { ModelRequestDetailSchema, ModelRequestSummarySchema, type ModelRequestGroup } from "../api/contracts.ts";
-import type { ModelRequestRecord } from "../run-execution/index.ts";
+import type { FinishModelRequest, ModelRequestRecord } from "../run-execution/index.ts";
 import { SqliteTextSchema } from "./sqlite-text.ts";
 import { writeTransaction } from "./transaction.ts";
 
@@ -11,7 +11,7 @@ const summaryFields = `CAST(record.id AS TEXT) AS id, CAST(record.run_id AS TEXT
 const listRowSchema = ModelRequestSummarySchema.extend({ inputPreview: SqliteTextSchema, inputCreatedAt: z.number() });
 const detailRowSchema = ModelRequestSummarySchema.extend({ assemblyJson: z.string(), requestJson: z.string() });
 
-export function createModelRequestTable(db: DatabaseSync): void {
+export function createModelRequestTables(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE model_request_records (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -20,10 +20,37 @@ export function createModelRequestTable(db: DatabaseSync): void {
       turn INTEGER NOT NULL CHECK (turn > 0),
       created_at INTEGER NOT NULL,
       model TEXT NOT NULL,
+      provider_id TEXT,
+      policy_id TEXT,
+      status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'limited', 'failed', 'cancelled', 'interrupted', 'unknown')),
+      finished_at INTEGER,
+      input_tokens INTEGER CHECK (input_tokens >= 0),
+      output_tokens INTEGER CHECK (output_tokens >= 0),
+      total_tokens INTEGER CHECK (total_tokens >= 0),
+      cached_input_tokens INTEGER CHECK (cached_input_tokens >= 0),
+      reasoning_tokens INTEGER CHECK (reasoning_tokens >= 0)
+    ) STRICT;
+    CREATE INDEX model_request_records_run ON model_request_records(scope, run_id, turn);
+    CREATE INDEX model_request_records_running ON model_request_records(id) WHERE status='running';
+    CREATE TABLE model_request_details (
+      request_id INTEGER PRIMARY KEY REFERENCES model_request_records(id),
       assembly_json TEXT NOT NULL CHECK (json_type(assembly_json) = 'object'),
       request_json TEXT NOT NULL CHECK (json_type(request_json) = 'object')
     ) STRICT;
-    CREATE INDEX model_request_records_scope ON model_request_records(scope, id);
+  `);
+}
+
+export function migrateModelRequests(db: DatabaseSync): void {
+  db.exec("ALTER TABLE model_request_records RENAME TO legacy_model_requests");
+  createModelRequestTables(db);
+  db.exec(`
+    INSERT INTO model_request_records(id, scope, run_id, turn, created_at, model, provider_id, policy_id, status)
+    SELECT id, scope, run_id, turn, created_at, model,
+      json_extract(assembly_json, '$.policy.providerId'), json_extract(assembly_json, '$.policy.id'), 'unknown'
+    FROM legacy_model_requests;
+    INSERT INTO model_request_details(request_id, assembly_json, request_json)
+    SELECT id, assembly_json, request_json FROM legacy_model_requests ORDER BY id DESC LIMIT ${retention};
+    DROP TABLE legacy_model_requests;
   `);
 }
 
@@ -40,29 +67,43 @@ export class SqliteModelRequests {
     this.#sessionFilter = sessionId === undefined ? "" : " AND input.session_id=record.scope";
   }
 
-  save(runId: string, record: ModelRequestRecord): void {
+  save(runId: string, record: ModelRequestRecord): FinishModelRequest {
     const { turn, createdAt, model, assembly, request } = record;
     const assemblyJson = JSON.stringify(assembly);
     const requestJson = JSON.stringify(request);
-    writeTransaction(this.#db, () => {
+    const id = writeTransaction(this.#db, () => {
+      const { lastInsertRowid } = this.#db.prepare(`
+        INSERT INTO model_request_records(scope, run_id, turn, created_at, model, provider_id, policy_id, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'running')
+      `).run(this.#scope, Number(runId), turn, createdAt, model, assembly.policy.providerId, assembly.policy.id);
       this.#db.prepare(`
-        INSERT INTO model_request_records(scope, run_id, turn, created_at, model, assembly_json, request_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `).run(this.#scope, Number(runId), turn, createdAt, model, assemblyJson, requestJson);
+        INSERT INTO model_request_details(request_id, assembly_json, request_json) VALUES (?, ?, ?)
+      `).run(lastInsertRowid, assemblyJson, requestJson);
       this.#db.prepare(`
-        DELETE FROM model_request_records WHERE id < (
-          SELECT id FROM model_request_records ORDER BY id DESC LIMIT 1 OFFSET ?
+        DELETE FROM model_request_details WHERE request_id < (
+          SELECT request_id FROM model_request_details ORDER BY request_id DESC LIMIT 1 OFFSET ?
         )
       `).run(retention - 1);
+      return lastInsertRowid;
     });
+    return ({ status, finishedAt, usage }) => {
+      this.#db.prepare(`
+        UPDATE model_request_records SET status=?, finished_at=?, input_tokens=?, output_tokens=?,
+          total_tokens=?, cached_input_tokens=?, reasoning_tokens=?
+        WHERE id=? AND status='running'
+      `).run(status, finishedAt, usage?.inputTokens ?? null, usage?.outputTokens ?? null, usage?.totalTokens ?? null,
+        usage?.cachedInputTokens ?? null, usage?.reasoningTokens ?? null, id);
+    };
   }
 
   list(): ModelRequestGroup[] {
+    // Start with the bounded detail table, even when a scope has years of requests.
     const rows = this.#db.prepare(`
       SELECT ${summaryFields}, input.created_at AS inputCreatedAt, substr(CAST(input.text AS BLOB), 1, 480) AS inputPreview
-      FROM model_request_records AS record
+      FROM model_request_details AS detail
+      CROSS JOIN model_request_records AS record ON record.id=detail.request_id
       JOIN ${this.#inputTable} AS input ON input.id=record.run_id AND input.id=input.run_id${this.#sessionFilter}
-      WHERE record.scope=? ORDER BY record.id DESC
+      WHERE record.scope=? ORDER BY detail.request_id DESC
     `).all(this.#scope);
     const groups = new Map<string, ModelRequestGroup>();
     for (const row of rows) {
@@ -78,8 +119,9 @@ export class SqliteModelRequests {
 
   detail(id: string) {
     const row = this.#db.prepare(`
-      SELECT ${summaryFields}, record.assembly_json AS assemblyJson, record.request_json AS requestJson
-      FROM model_request_records AS record WHERE record.scope=? AND record.id=?
+      SELECT ${summaryFields}, detail.assembly_json AS assemblyJson, detail.request_json AS requestJson
+      FROM model_request_records AS record JOIN model_request_details AS detail ON detail.request_id=record.id
+      WHERE record.scope=? AND record.id=?
     `).get(this.#scope, Number(id));
     if (!row) return undefined;
     const { assemblyJson, requestJson, ...summary } = detailRowSchema.parse(row);

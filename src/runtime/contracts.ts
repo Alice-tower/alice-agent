@@ -1,4 +1,4 @@
-import type { AssistantMessage, CompletionRequest, JsonObject, LlmProvider, ModelHttpRequest, ProviderMessage, ToolDefinition } from "../provider/index.ts";
+import type { AssistantMessage, CompletionRequest, JsonObject, LlmProvider, ModelHttpRequest, ProviderMessage, TokenUsage, ToolDefinition } from "../provider/index.ts";
 
 export interface RuntimeTool extends ToolDefinition {
   execute(args: JsonObject, signal: AbortSignal): Promise<string>;
@@ -25,8 +25,10 @@ export interface RuntimeServices {
   allowedTools: string[];
   signal?: AbortSignal;
   prepareContext?: (messages: ProviderMessage[], signal: AbortSignal) => Promise<ProviderMessage[]>;
-  onModelRequest?: (turn: number, context: RequestContext, request: ModelHttpRequest) => void;
+  onModelRequest?: (turn: number, context: RequestContext, request: ModelHttpRequest) => RequestCompletion | undefined;
 }
+
+export type RequestCompletion = (status: RuntimeResult["status"], usage?: Partial<TokenUsage>) => void;
 
 export interface RequestContext {
   messageRoles: ProviderMessage["role"][];

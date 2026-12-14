@@ -69,6 +69,8 @@ export interface RequestOptions {
   /** Total operation deadline, including streaming, in milliseconds. */
   timeoutMs?: number;
   onHttpRequest?: (request: import("../api/contracts.ts").ModelHttpRequest) => void;
+  /** Cumulative counts reported by the stream, before filling in missing totals or defaults. */
+  onUsage?: (usage: Partial<TokenUsage>) => void;
 }
 
 export type { ModelHttpRequest } from "../api/contracts.ts";
