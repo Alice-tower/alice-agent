@@ -5,6 +5,7 @@ export interface LoadedRequest {
   detail: ModelRequestDetail;
   inputCreatedAt: number;
   messages: RequestMessage[] | undefined;
+  declarations: string[] | undefined;
   start?: number;
   note: string;
 }

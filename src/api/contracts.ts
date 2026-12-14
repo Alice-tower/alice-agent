@@ -4,7 +4,7 @@ import { ScheduledTaskSourceSchema } from "./scheduled-tasks.ts";
 
 export { MAX_MESSAGE_TEXT_BYTES, MessageTextSchema } from "./message-text.ts";
 
-export const API_VERSION = 22;
+export const API_VERSION = 23;
 export const API_VERSION_MISMATCH = "version-mismatch";
 export const CLIENT_HEARTBEAT_INTERVAL_MS = 10_000;
 export const DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS = 30;
@@ -185,6 +185,19 @@ export const RunContentSchema = z.discriminatedUnion("type", [
     registeredAt: z.number().optional(), startedAt: z.number().optional(), finishedAt: z.number().optional(),
   }),
 ]);
+const tokenCount = z.number().int().nonnegative().nullable();
+export const TokenCountsSchema = z.strictObject({
+  inputTokens: tokenCount, outputTokens: tokenCount, totalTokens: tokenCount,
+  cachedInputTokens: tokenCount, reasoningTokens: tokenCount,
+});
+export type TokenCounts = z.infer<typeof TokenCountsSchema>;
+export const RunUsageSchema = TokenCountsSchema.extend({
+  requestCount: z.number().int().positive(),
+  // Fields with a known subtotal but missing reports from one or more sends.
+  partial: z.array(TokenCountsSchema.keyof()),
+});
+export type RunUsage = z.infer<typeof RunUsageSchema>;
+
 export const ExecutionSnapshotSchema = z.object({
   scheduledTask: ScheduledTaskSourceSchema.optional(),
   id: RunIdSchema, requestId: z.string(), providerId: z.string(), model: z.string(),
@@ -199,6 +212,7 @@ export const ExecutionSnapshotSchema = z.object({
   // updatedAt is a monotonic snapshot ordering marker; use the phase timestamps for elapsed time.
   createdAt: z.number(), updatedAt: z.number(),
   messageCreatedAt: z.number().optional(), firstOutputAt: z.number().optional(), finishedAt: z.number().optional(),
+  usage: RunUsageSchema.optional(),
 });
 export const RunSchema = ExecutionSnapshotSchema.extend({ conversationId: ConversationSchema.shape.id });
 const UserMessagePrefixPartSchema = z.strictObject({
@@ -290,9 +304,12 @@ const ModelRequestAssemblySchema = z.strictObject({
 const ModelHttpRequestSchema = z.strictObject({ method: z.string(), url: z.url(), body: z.string() });
 export type ModelHttpRequest = z.infer<typeof ModelHttpRequestSchema>;
 
-export const ModelRequestSummarySchema = z.strictObject({
+export const ModelRequestSummarySchema = TokenCountsSchema.extend({
   id: RunIdSchema, runId: RunIdSchema, turn: z.number().int().positive(), createdAt: z.number(), model: z.string(),
+  status: z.enum(["running", "completed", "limited", "failed", "cancelled", "interrupted", "unknown"]),
+  finishedAt: z.number().nullable(),
 });
+export type ModelRequestSummary = z.infer<typeof ModelRequestSummarySchema>;
 export const ModelRequestGroupsSchema = z.array(z.strictObject({
   runId: RunIdSchema, inputPreview: z.string(), inputCreatedAt: z.number(), requests: z.array(ModelRequestSummarySchema),
 }));

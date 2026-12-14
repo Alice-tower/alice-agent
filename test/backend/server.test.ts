@@ -58,6 +58,19 @@ test("model message creation time stays fixed across bursts and consecutive requ
   assert.ok(run.finishedAt !== undefined && run.finishedAt >= run.firstOutputAt!);
 });
 
+test("empty text and reasoning deltas do not count as first output", async t => {
+  const runtime: AgentRuntime = { async *run() {
+    yield { type: "text-delta", turn: 1, index: 0, text: "" };
+    yield { type: "reasoning-delta", turn: 1, index: 1, text: "" };
+    const message: AssistantMessage = { role: "assistant", content: [{ type: "text", text: "", signature: "ZA==" }] };
+    yield { type: "assistant-message", turn: 1, message };
+    yield { type: "done", result: { status: "completed", turns: 1, messages: [message] } };
+  } };
+  const api = await fixture(t, runtime);
+  const run = await api.submit((await api.create()).id);
+  assert.equal((await api.wait(run.id, "completed")).firstOutputAt, undefined);
+});
+
 function mockProviders() {
   const provider: LlmProvider = {
     id: "mock", protocol: "openai-chat",

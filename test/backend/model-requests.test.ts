@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { API_VERSION, isRunActive } from "../../src/api/contracts.ts";
+import { API_VERSION, isRunActive, type RunUsage } from "../../src/api/contracts.ts";
 import { createBackendServer } from "../../src/backend/index.ts";
 import { BackendClient } from "../../src/desktop/backend-client.ts";
 import { PersistentChatService } from "../../src/persistent-chat/index.ts";
@@ -15,6 +15,8 @@ import { mockContext } from "./context-fixture.ts";
 import { memoryModelConfiguration } from "./model-fixture.ts";
 import { databasePath, restoreLegacyModelRequests } from "./sqlite-fixture.ts";
 
+const missingCounts = { inputTokens: null, outputTokens: null, totalTokens: null, cachedInputTokens: null, reasoningTokens: null };
+
 test("request records correlate real payloads and assembly decisions with the scope and model round", { timeout: 10_000 }, async t => {
   const upstream = await fixture(t, (incoming, response) => {
     if (incoming.path.endsWith("/models")) {
@@ -23,7 +25,15 @@ test("request records correlate real payloads and assembly decisions with the sc
     }
     const last = (incoming.body.messages as { role: string; content?: string }[]).at(-1);
     if (last?.role === "user" && last.content?.includes("查时钟")) {
-      sse(response, [chunk({ tool_calls: [{ index: 0, id: "clock", type: "function", function: { name: "get_backend_time", arguments: "{}" } }] }, "tool_calls")]);
+      sse(response, [
+        chunk({ tool_calls: [{ index: 0, id: "clock", type: "function", function: { name: "get_backend_time", arguments: "{}" } }] }, "tool_calls"),
+        { choices: [], usage: { prompt_tokens: 800, completion_tokens: 50, total_tokens: 850, prompt_cache_hit_tokens: 400 } },
+      ]);
+    } else if (last?.role === "tool") {
+      sse(response, [{ ...chunk({ content: "完成" }, "stop"), usage: {
+        prompt_tokens: 1200, completion_tokens: 100, total_tokens: 1300, prompt_cache_hit_tokens: 0,
+        completion_tokens_details: { reasoning_tokens: 30 },
+      } }]);
     } else if (last?.role === "user" && last.content?.includes("失败请求")) {
       response.writeHead(429).end();
     } else sse(response, [chunk({ content: "完成" }, "stop")]);
@@ -59,13 +69,26 @@ test("request records correlate real payloads and assembly decisions with the sc
   const other = await client.createConversation();
   const input = { requestId: randomUUID(), text: "查时钟" };
   const ordinary = await client.submit(conversation.id, input);
-  await client.follow({ scope: "conversation", id: ordinary.id }, AbortSignal.timeout(3000), () => {});
+  let liveUsage: RunUsage | undefined;
+  await client.follow({ scope: "conversation", id: ordinary.id }, AbortSignal.timeout(3000), run => {
+    if (isRunActive(run.status)) assert.equal(run.usage, undefined);
+    else liveUsage = run.usage;
+  });
+  const expectedUsage = {
+    requestCount: 2, inputTokens: 2000, outputTokens: 150, totalTokens: 2150,
+    cachedInputTokens: 400, reasoningTokens: 30, partial: ["reasoningTokens"],
+  };
+  assert.deepEqual(liveUsage, expectedUsage);
+  assert.deepEqual((await client.conversation(conversation.id)).runs[0]?.usage, expectedUsage);
   assert.equal(service.run(ordinary.id).status, "completed");
-  assert.equal((await client.submit(conversation.id, input)).id, ordinary.id);
+  const repeated = await client.submit(conversation.id, input);
+  assert.equal(repeated.id, ordinary.id);
+  assert.deepEqual(repeated.usage, expectedUsage);
   const persistent = await client.submitPersistentChat({ requestId: randomUUID(), text: "常驻消息" });
   await client.follow({ scope: "persistent-chat", id: persistent.id }, AbortSignal.timeout(3000), () => {});
   assert.equal(persistentChat.run(persistent.id).status, "completed");
   assert.equal(ordinary.id, persistent.id);
+  assert.deepEqual((await client.persistentChat()).entries[0]?.run.usage, { ...missingCounts, requestCount: 1, partial: [] });
 
   context.editCatalogItem("rule.message-time", { displayName: "修改后的名称" });
   await context.saveProfile("session-chat", { items: { "rule.history": true, "rule.message-time": 4 } });
@@ -80,6 +103,13 @@ test("request records correlate real payloads and assembly decisions with the sc
 
   const first = await client.requestRecord(conversation.id, group.requests[0].id);
   const second = await client.requestRecord(conversation.id, group.requests[1].id);
+  assert.deepEqual(group.requests.map(r => [r.status, r.inputTokens, r.outputTokens, r.totalTokens, r.cachedInputTokens, r.reasoningTokens]), [
+    ["completed", 800, 50, 850, 400, null], ["completed", 1200, 100, 1300, 0, 30],
+  ]);
+  for (const [index, detail] of [first, second].entries()) {
+    assert.equal(typeof detail.finishedAt, "number");
+    assert.deepEqual(detail, { ...group.requests[index], assembly: detail.assembly, request: detail.request });
+  }
   const modelRequests = () => upstream.requests.filter(request => request.path.endsWith("/chat/completions"));
   assert.deepEqual(first.assembly.initial, second.assembly.initial);
   assert.equal(first.assembly.policy.id, policy.id);
@@ -112,6 +142,8 @@ test("request records correlate real payloads and assembly decisions with the sc
   const failedRequest = (await client.requestRecords(conversation.id))[0]?.requests[0];
   assert.ok(failedRequest);
   const savedFailure = await client.requestRecord(conversation.id, failedRequest.id);
+  assert.equal(savedFailure.status, "failed");
+  assert.deepEqual(service.run(rejected.id).usage, { ...missingCounts, requestCount: 1, partial: [] });
   assert.equal(savedFailure.runId, rejected.id);
   assert.equal(savedFailure.request.body, modelRequests()[3]?.rawBody);
   assert.equal(savedFailure.assembly.initial.inputGap?.previousInputAt, ordinary.createdAt);
@@ -172,14 +204,22 @@ test("each model send stores its own reported counters and terminal status", { t
     const first = input();
     const run = service.submit(id, first);
     assert.equal(await waitForRun(service, run.id), "completed");
+    assert.deepEqual(service.run(run.id).usage, {
+      requestCount: 2, inputTokens: 52, outputTokens: 8, totalTokens: 26, cachedInputTokens: 8, reasoningTokens: 3,
+      partial: ["totalTokens", "reasoningTokens"],
+    });
     assert.equal(service.submit(id, first).id, run.id);
     assert.equal(await waitForRun(persistent, persistent.submit(input()).id), "completed");
     assert.equal(await waitForRun(service, service.submit(id, input()).id), "limited");
     assert.equal(await waitForRun(service, service.submit(id, input()).id), "failed");
     const cancelled = service.submit(id, input());
     await pending.promise;
+    assert.equal(service.requestRecords(id)[0]?.requests[0]?.status, "running");
+    assert.equal(service.run(cancelled.id).usage, undefined);
     service.cancel(cancelled.id);
     assert.equal(await waitForRun(service, cancelled.id), "cancelled");
+    assert.equal(service.requestRecords(id)[0]?.requests[0]?.status, "cancelled");
+    assert.equal(service.conversation(id).runs.find(run => run.status === "failed")?.usage?.totalTokens, 3);
     persistent.submit(input());
     await shutdown.promise;
   } finally {
@@ -217,6 +257,32 @@ function requestRecord(providerId: string, model: string) {
   };
 }
 
+test("unsafe token counts and sums do not block task history or request details", () => {
+  const storage = openSqliteStorage(":memory:");
+  try {
+    const chat = storage.persistentChat;
+    const record = requestRecord(randomUUID(), "test-model");
+    const run = chat.startRun({
+      requestId: randomUUID(), providerId: record.assembly.policy.providerId, model: record.model,
+      status: "running", turns: 0, content: [], createdAt: 1, updatedAt: 1,
+    }, "测试用量");
+    for (const inputTokens of [Number.MAX_SAFE_INTEGER, 2]) {
+      const finish = chat.saveModelRequest(run, record);
+      finish({ status: "completed", finishedAt: 21, usage: {
+        inputTokens, outputTokens: 1, cachedInputTokens: 0, totalTokens: inputTokens + 1,
+      } });
+    }
+    const result = chat.finishRun({ ...run, status: "completed", finishedAt: 30, updatedAt: 30 });
+    assert.deepEqual(result.usage, { ...missingCounts, requestCount: 2, outputTokens: 2, cachedInputTokens: 0, partial: [] });
+    assert.deepEqual(chat.entries()[0]?.run.usage, result.usage);
+    const requests = chat.requestRecords()[0]?.requests;
+    assert.deepEqual(requests?.map(r => [r.inputTokens, r.totalTokens]), [[Number.MAX_SAFE_INTEGER, null], [2, 3]]);
+    const first = requests?.[0];
+    assert.ok(first);
+    assert.deepEqual(chat.requestRecord(first.id), { ...first, ...record });
+  } finally { storage.close(); }
+});
+
 test("v12 migration keeps request IDs, payloads and policy references without inventing outcomes or usage", async t => {
   const path = await databasePath(t);
   const initial = openSqliteStorage(path);
@@ -238,10 +304,15 @@ test("v12 migration keeps request IDs, payloads and policy references without in
 
   const upgraded = openSqliteStorage(path);
   try {
-    assert.deepEqual(upgraded.persistentChat.requestRecord("57"), { id: "57", runId: run.id, ...record });
+    assert.deepEqual(upgraded.persistentChat.requestRecord("57"), {
+      id: "57", runId: run.id, ...record, ...missingCounts, status: "unknown", finishedAt: null,
+    });
     assert.equal(upgraded.persistentChat.requestRecords()[0]?.inputPreview, "旧对话");
     const finish = upgraded.persistentChat.saveModelRequest(run, record);
     finish({ status: "completed", finishedAt: 50, usage: { totalTokens: 42 } });
+    assert.deepEqual(upgraded.persistentChat.run(run.id)?.usage, {
+      ...missingCounts, requestCount: 2, totalTokens: 42, partial: ["totalTokens"],
+    });
   } finally { upgraded.close(); }
   const db = new DatabaseSync(path, { readOnly: true });
   try {
@@ -293,6 +364,12 @@ test("SQLite upgrades v8 and retains all sends but only the newest 200 details a
 
   const reopened = openSqliteStorage(path);
   try {
+    assert.deepEqual(reopened.chat.conversation(conversation.id)?.runs[0]?.usage, {
+      ...missingCounts, requestCount: 1, totalTokens: 999, partial: [],
+    });
+    assert.deepEqual(reopened.persistentChat.entries()[0]?.run.usage, {
+      ...missingCounts, requestCount: 200, totalTokens: 199 * 198 / 2, partial: ["totalTokens"],
+    });
     const retained = reopened.persistentChat.requestRecords()[0]?.requests;
     assert.equal(retained?.length, 200);
     const last = retained?.at(-1);

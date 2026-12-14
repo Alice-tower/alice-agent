@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { resolve } from "node:path";
 import type { Page } from "playwright";
 import type { ModelRequestDetail } from "../../src/api/contracts.ts";
 
@@ -12,6 +13,9 @@ export async function verifyRequestViewer(page: Page, record: ModelRequestDetail
   const rows = messages.locator(".request-message:visible");
   await rows.first().waitFor();
   assert.equal(await round(2).getAttribute("aria-current"), "true");
+  const usage = dialog.locator("#request-usage");
+  assert.match(await dialog.locator("#request-status").innerText(), /已完成 · \d/);
+  assert.equal(await usage.count(), 0);
   assert.deepEqual(await rows.locator("strong").allTextContents(), ["用户", "助手", "工具"]);
   assert.equal(await rows.locator("small").count(), 2);
   assert.match(await rows.nth(1).innerText(), /工具调用 · get_backend_time · time-1/);
@@ -50,7 +54,19 @@ export async function verifyRequestViewer(page: Page, record: ModelRequestDetail
   const assembly = section("组装详情");
   const group = (name: string) => assembly.getByRole("region", { name, exact: true });
   const changes = group("本轮变化");
-  assert.match(await group("上下文构成").innerText(), /组装 3 条消息/);
+  const breakdown = group("上下文构成");
+  assert.deepEqual(await group("本轮用量").locator("dd").allTextContents(), ["2,000", "200", "2,200", "20", "1,000", "50%"]);
+  assert.match(await usage.locator("p").innerText(), /较上轮.*输入 \+1,000 Token.*缓存命中率 \+50 个百分点/);
+  assert.ok(await usage.evaluate(node => node.scrollWidth <= node.clientWidth));
+  assert.match(await breakdown.innerText(), /组装 3 条消息/);
+  assert.deepEqual(await breakdown.locator("tbody th").allTextContents(), ["系统提示词", "会话历史", "本次输入", "任务执行", "工具声明"]);
+  assert.deepEqual(await breakdown.locator("tbody td:nth-child(2)").allTextContents(), ["0 条", "0 条", "1 条", "2 条", "1 个"]);
+  const estimates = await breakdown.locator("tbody td:nth-child(3)").allTextContents();
+  assert.equal(estimates.reduce((sum, value) => sum + Number(value.replace(/[≈ ,]/g, "")), 0), 2000);
+  assert.match(estimates[4]!, /^≈ /);
+  const shares = await breakdown.locator("tbody td:nth-child(4)").allTextContents();
+  assert.equal(shares.reduce((sum, value) => sum + Math.round(parseFloat(value) * 10), 0), 1000);
+  await page.screenshot({ path: resolve("tmp/screenshots/alice-request-usage.png") });
   assert.match(await changes.innerText(), /新增 2 条/);
   assert.doesNotMatch(await assembly.innerText(), /消息顺序|助手基础提示/);
   assert.match(await group("系统提示词").innerText(), /基础系统提示[\s\S]*已关闭/);
@@ -59,6 +75,8 @@ export async function verifyRequestViewer(page: Page, record: ModelRequestDetail
   await timeRule.locator("summary").click();
   assert.deepEqual(JSON.parse(await timeRule.locator("pre").innerText()), record.assembly.initial.userPrefix[0]?.data);
   const tools = group("可用工具");
+  await breakdown.getByRole("button", { name: /工具声明/ }).click();
+  assert.ok(await tools.evaluate(el => document.activeElement === el));
   assert.match(await tools.innerText(), /get_backend_time[\s\S]*time-1/);
   await tools.getByRole("button", { name: /调用 #02/ }).click();
   assert.ok(await filter.isChecked());
@@ -73,11 +91,16 @@ export async function verifyRequestViewer(page: Page, record: ModelRequestDetail
   await tab("组装详情").click();
   await round(1).click();
   await changes.getByText("首次组装").waitFor();
+  assert.deepEqual(await usage.locator("dd").allTextContents(), ["1,000", "100", "1,100", "10", "0", "0%"]);
+  assert.equal(await usage.locator("p").count(), 0);
+  await round(3).click();
+  assert.match(await usage.locator("p").innerText(), /缓存命中率 \+16.7 个百分点/);
   await round(2).click();
   await timeRule.locator("pre").waitFor();
   assert.ok(await assembly.evaluate(el => el.scrollWidth <= el.clientWidth));
 
   await tab("原始 JSON").click();
+  assert.equal(await usage.count(), 0);
   const raw = section("原始 JSON");
   const tree = raw.locator(".request-json");
   assert.deepEqual(JSON.parse(await tree.innerText()), JSON.parse(record.request.body));

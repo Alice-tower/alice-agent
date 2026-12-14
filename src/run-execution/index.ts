@@ -28,7 +28,7 @@ export type ToolInvocationUpdate =
   | { type: "skipped"; turn: number; callId: string; name: string; finishedAt: number };
 
 export type AssistantEvent = Extract<RuntimeEvent, { type: "assistant-message" }>;
-export type ModelRequestRecord = Omit<ModelRequestDetail, "id" | "runId">;
+export type ModelRequestRecord = Pick<ModelRequestDetail, "turn" | "createdAt" | "model" | "assembly" | "request">;
 export type FinishModelRequest = (result: {
   status: RuntimeResult["status"] | "interrupted";
   finishedAt: number;
@@ -106,7 +106,7 @@ export class RunExecution<Snapshot extends ExecutionSnapshot> {
             run.activity = { type: "thinking", turn: event.turn };
           } else if (event.type === "text-delta" || event.type === "reasoning-delta") {
             run.messageCreatedAt ??= Date.now();
-            run.firstOutputAt ??= Date.now();
+            if (event.text.length > 0) run.firstOutputAt ??= Date.now();
             const type = event.type === "text-delta" ? "text" : "reasoning";
             const pending = run.pendingContent ??= { insertAt: run.content.length, parts: [] };
             const existing = pending.parts.find(part => part.type === type && part.turn === event.turn && part.index === event.index);

@@ -2,11 +2,12 @@ import type { ModelRequestGroup, ModelRequestScope } from "../api/contracts.ts";
 import type { DesktopBridge } from "./bridge.ts";
 import { navigateDetailTabs, selectDetailTab } from "./detail-tabs.ts";
 import { jsonView, type JsonReading, type JsonView } from "./request-json.ts";
-import { addedFrom, requestMessages } from "./request-messages.ts";
+import { addedFrom, requestMessages, requestPayload } from "./request-messages.ts";
 import { button, dateTime, element, textElement } from "./request-ui.ts";
 import type { LoadedRequest } from "./request-assembly.ts";
 import { assemblyView } from "./request-assembly-view.ts";
 import { messagesView, overview } from "./request-views.ts";
+import { renderRequestStatus } from "./token-usage.ts";
 
 const sections = [["messages", "消息内容"], ["rules", "组装详情"], ["json", "原始 JSON"]] as const;
 type Section = typeof sections[number][0];
@@ -24,13 +25,15 @@ export class RequestViewer {
   readonly #maximize = element<HTMLButtonElement>("request-maximize");
   readonly #rounds = element("request-rounds");
   readonly #parameters = element("request-parameters");
+  readonly #status = element("request-status");
   readonly #facts = element("request-facts");
   readonly #nav = element("request-record-sections");
   readonly #pane = element("request-record-pane");
   readonly #tabs = new Map<Section, HTMLButtonElement>();
   readonly #reading = new Map<string, Reading>();
-  #active: { scroll: HTMLElement; state: Reading } | undefined;
+  #active: { scroll: HTMLElement; state: Reading; updateUsage?: (request: Round, previous?: Round) => void } | undefined;
   #generation = 0;
+  #selected: { request: Round; previous?: Round } | undefined;
   #loaded: LoadedRequest | undefined;
   #section: Section = "messages";
   #json: JsonView = "request";
@@ -84,6 +87,8 @@ export class RequestViewer {
     this.#generation++;
     this.#remember();
     this.#loaded = undefined;
+    this.#selected = undefined;
+    this.#status.textContent = "";
     this.#rounds.replaceChildren();
     this.#pane.replaceChildren();
     this.#facts.replaceChildren();
@@ -97,6 +102,23 @@ export class RequestViewer {
     time.textContent = "";
     time.removeAttribute("datetime");
     element("request-round-title").textContent = "请求轮次";
+  }
+
+  // A request can finish while its payload is open. Keep the current tab and reading position.
+  refreshUsage(groups: ModelRequestGroup[]) {
+    const selected = this.#selected?.request;
+    if (selected?.status !== "running" || !this.#dialog.open) return;
+    const requests = groups.find(group => group.runId === selected.runId)?.requests;
+    if (!requests) return;
+    const index = requests.findIndex(request => request.id === selected.id);
+    const request = requests[index];
+    if (request) this.#showUsage(request, requests[index - 1]);
+  }
+
+  #showUsage(request: Round, previous?: Round) {
+    this.#selected = { request, previous };
+    renderRequestStatus(this.#status, request);
+    this.#active?.updateUsage?.(request, previous);
   }
 
   open(scope: ModelRequestScope, group: ModelRequestGroup, index: number) {
@@ -147,6 +169,7 @@ export class RequestViewer {
 
     const prior = group.requests[index - 1];
     const adjacent = prior && prior.runId === request.runId && prior.turn === request.turn - 1;
+    this.#showUsage(request, prior);
     const [current, previous] = await Promise.allSettled([
       this.#read(scope, request), adjacent ? this.#read(scope, prior) : undefined,
     ]);
@@ -158,8 +181,9 @@ export class RequestViewer {
       return;
     }
     const detail = current.value;
-    const messages = requestMessages(detail.request.body);
-    const loaded: LoadedRequest = { detail, inputCreatedAt: group.inputCreatedAt, messages, note: "" };
+    if (this.#selected?.request.status === "running") this.#showUsage(detail, previous.status === "fulfilled" ? previous.value : prior);
+    const { messages, declarations } = requestPayload(detail.request.body) ?? {};
+    const loaded: LoadedRequest = { detail, inputCreatedAt: group.inputCreatedAt, messages, declarations, note: "" };
     if (request.turn > 1 && messages) {
       const before = previous.status === "fulfilled" && previous.value ? requestMessages(previous.value.request.body) : undefined;
       loaded.start = addedFrom(messages, before);
@@ -203,7 +227,7 @@ export class RequestViewer {
   }
 
   #render() {
-    if (!this.#loaded) return;
+    if (!this.#loaded || !this.#selected) return;
     this.#remember();
     this.#pane.replaceChildren();
     const { detail, messages, start, note } = this.#loaded;
@@ -213,10 +237,14 @@ export class RequestViewer {
     };
     this.#reading.set(key, state);
     let scroll: HTMLElement;
+    let updateUsage;
     if (this.#section === "messages") {
       scroll = messagesView(this.#bridge, this.#pane, messages, start, note, this.#onlyAdded, value => { this.#onlyAdded = value; });
     } else if (this.#section === "rules") {
-      scroll = assemblyView(this.#loaded, index => this.#showMessage(index));
+      const assembly = assemblyView(this.#loaded, index => this.#showMessage(index));
+      scroll = assembly.scroll;
+      updateUsage = assembly.updateUsage;
+      updateUsage(this.#selected.request, this.#selected.previous);
     } else {
       const source = this.#json === "request" ? detail.request.body : JSON.stringify(detail.assembly, null, 2);
       scroll = jsonView(this.#bridge, this.#pane, source, this.#json, state.json, view => {
@@ -235,6 +263,6 @@ export class RequestViewer {
       state.top = scroll.scrollTop;
       state.left = scroll.scrollLeft;
     });
-    this.#active = { scroll, state };
+    this.#active = { scroll, state, updateUsage };
   }
 }

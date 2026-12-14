@@ -3,6 +3,7 @@ import type { DesktopBridge } from "./bridge.ts";
 import { reconcileChildren, reuseChild } from "./dom-reconcile.ts";
 import { dateTime, element, textElement } from "./request-ui.ts";
 import { RequestViewer } from "./request-viewer.ts";
+import { requestUsageLine } from "./token-usage.ts";
 
 export class RequestRecords {
   readonly #status = element("request-records-status");
@@ -55,6 +56,7 @@ export class RequestRecords {
       const result = await this.#bridge.requestRecords(scope);
       if (generation !== this.#generation) return;
       if (!result.ok) throw new Error(result.error);
+      this.#viewer.refreshUsage(result.value);
       const expanded = new Set(Array.from(this.#list.querySelectorAll<HTMLDetailsElement>("details[open]"), item => item.dataset.renderKey));
       reconcileChildren(this.#list, result.value.map(group => reuseChild(this.#list, group.runId, JSON.stringify(group),
         () => this.#group(scope, group, expanded.has(group.runId)))));
@@ -80,7 +82,8 @@ export class RequestRecords {
       entry.type = "button";
       entry.className = "request-entry";
       entry.setAttribute("aria-haspopup", "dialog");
-      entry.append(textElement("span", `第 ${request.turn} 轮 · ${request.model}`), textElement("small", dateTime(request.createdAt)));
+      entry.append(textElement("span", `第 ${request.turn} 轮 · ${request.model}`),
+        requestUsageLine(request), textElement("small", dateTime(request.createdAt)));
       entry.addEventListener("click", () => this.#viewer.open(scope, group, index));
       entries.append(entry);
     }

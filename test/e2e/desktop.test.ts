@@ -112,9 +112,15 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
         if (toolCount === 0) content.push({ type: "text", text: toolPreview });
         content.push({ type: "tool-call", id: `time-${calls}`, name: "get_backend_time", arguments: {} });
       }
+      const turn = toolCount + 1;
       const result: CompletionResult = {
         providerId: this.id, model: request.model, finishReason: final ? "stop" : "tool-calls",
         message: { role: "assistant", content },
+        // Omit the first persistent-chat send to exercise a partial task total.
+        ...(calls !== 4 && { usage: {
+          inputTokens: turn * 1000, outputTokens: turn * 100, totalTokens: turn * 1100,
+          cachedInputTokens: toolCount * 1000, reasoningTokens: turn * 10,
+        } }),
       };
       yield { type: "done", result };
     },
@@ -473,6 +479,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
     Array.from(article.children).flatMap(child => child.classList.contains("reasoning") ? ["reasoning"]
       : child.classList.contains("tool-section") ? ["tool"] : child.classList.contains("message-body") ? ["text"] : []));
   await page.locator(".tool-card.running").waitFor({ state: "visible" });
+  const runUsage = () => page.locator(".message.assistant > .run-usage");
+  assert.equal(await runUsage().count(), 0);
   await assertMessageTime(page, "user", timedRun.createdAt);
   await assertMessageTime(page, "assistant", service.conversation(timedRun.conversationId).runs[0]!.messageCreatedAt);
   assert.deepEqual(await contentOrder(), ["reasoning", "text", "tool"]);
@@ -508,8 +516,41 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.ok(await page.locator(".message.assistant .reasoning").first().evaluate(details => (details as HTMLDetailsElement).open));
   assert.ok(await page.locator(".message.assistant .tool-section").first().evaluate(details => (details as HTMLDetailsElement).open));
   await page.locator(".message.assistant .tool-section summary").first().click();
+  assert.equal(await runUsage().count(), 0);
+  await sidebarButton("请求记录").click();
+  const requestPane = page.getByRole("region", { name: "请求记录", exact: true });
+  await requestPane.locator(".request-group > summary").click();
+  await requestPane.getByRole("button", { name: /^第 3 轮.*请求中/ }).click();
+  await page.locator("#request-status").filter({ hasText: "请求中" }).waitFor();
+  await page.locator(".request-message").first().waitFor();
+  assert.equal(await page.locator("#request-usage").count(), 0);
+  await page.getByRole("tab", { name: "组装详情" }).click();
+  const breakdown = page.locator(".assembly-breakdown");
+  assert.equal(await breakdown.locator("tbody tr").count(), 5);
+  assert.equal(await breakdown.locator("tfoot td").first().innerText(), "—");
+  assert.equal(await breakdown.locator("tfoot td").last().innerText(), "100%");
+  const inputLink = breakdown.getByRole("button", { name: /本次输入/ });
+  await inputLink.focus();
+  assert.deepEqual(await page.locator("#request-usage dd").allTextContents(), Array(6).fill("—"));
   answerGate.resolve();
+  await page.locator("#request-status").filter({ hasText: "已完成" }).waitFor();
+  assert.equal(await page.locator("#request-usage dd").first().innerText(), "3,000");
+  assert.equal(await breakdown.locator("tfoot td").first().innerText(), "3,000");
+  assert.ok(await inputLink.evaluate(el => document.activeElement === el));
+  await page.keyboard.press("Escape");
+  await sidebarButton("收起侧栏").click();
   await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
+  assert.equal(await runUsage().count(), 1);
+  const usageSummary = runUsage().locator("summary");
+  assert.equal(await runUsage().getAttribute("open"), null);
+  assert.equal(await runUsage().locator("dl").count(), 0);
+  assert.match(await usageSummary.getAttribute("aria-label") ?? "", /输入 6,000 Token，输出 600 Token，3 次请求/);
+  await usageSummary.press("Enter");
+  await runUsage().locator("dl").waitFor({ state: "visible" });
+  assert.deepEqual((await runUsage().locator("dd").allTextContents()).slice(0, 6), ["6,000", "600", "6,600", "60", "3,000", "50%"]);
+  assert.equal(await runUsage().getByText("—", { exact: true }).count(), 0);
+  await page.screenshot({ path: resolve("tmp/screenshots/alice-usage.png") });
+  await usageSummary.click();
   assert.deepEqual(await contentOrder(), expectedOrder);
   assert.ok(await timePrefix().locator("pre").isVisible());
   assert.ok(!await page.locator(".message.assistant .tool-section").first().evaluate(details => (details as HTMLDetailsElement).open));
@@ -779,6 +820,10 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.getByTestId("send").click();
   await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
   const persistentRun = persistentChat.detail().entries[0]!.run;
+  assert.deepEqual(await runUsage().locator(".usage-inline span").allTextContents(), ["↑ ≥ 5,000", "↓ ≥ 500"]);
+  await runUsage().locator("summary").click();
+  assert.equal(await runUsage().locator("dd").nth(5).innerText(), "—");
+  assert.match(await runUsage().locator("p").innerText(), /部分请求未上报/);
   const conversationRun = service.conversation(service.listConversations()[0]!.id).runs[0]!;
   assert.equal(await page.locator(".message.user .message-prefix").count(), 0);
   await assertMessageTime(page, "user", persistentRun.createdAt);
@@ -851,7 +896,6 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.equal(await page.getByTestId("messages").getByText(/模型策略/).count(), 0);
   assert.equal(await page.locator(".message.assistant > .run-notice, .message.assistant > .run-details").count(), 0);
   await sidebarButton("请求记录").click();
-  const requestPane = page.getByRole("region", { name: "请求记录", exact: true });
   const normalRequestGroup = requestPane.locator(".request-group > summary").filter({ hasText: "读取后端当前时间，计算今天还剩多久" });
   await normalRequestGroup.click();
   assert.match(await normalRequestGroup.innerText(), /3 次请求/);
@@ -861,6 +905,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await refreshRequests.click();
   await refreshRequests.and(requestPane.locator("button:enabled")).waitFor();
   assert.ok(await secondRound.isVisible());
+  assert.deepEqual(await secondRound.locator(".usage-inline span").allTextContents(), ["↑ 2,000", "↓ 200"]);
+  await page.screenshot({ path: resolve("tmp/screenshots/alice-request-usage-list.png") });
   await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setContentSize(840, 620));
   await page.waitForFunction(() => innerWidth === 840);
   await secondRound.click();
@@ -888,6 +934,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.equal(await page.getByText("在常驻对话中读取时间", { exact: true }).count(), 0);
   await assertMessageTime(page, "user", conversationRun.createdAt);
   await assertMessageTime(page, "assistant", conversationRun.messageCreatedAt);
+  assert.deepEqual(await runUsage().locator(".usage-inline span").allTextContents(), ["↑ 6,000", "↓ 600"]);
   await timeSummary().click();
   assert.deepEqual(JSON.parse(await timePrefix().locator("pre").innerText()), originalTimestamp);
   await pin().click();
@@ -905,6 +952,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.equal(await page.locator(".message.assistant").last().locator(".message-body").count(), 0);
   await page.getByTestId("cancel").click();
   await page.getByTestId("run-status").filter({ hasText: "已停止" }).waitFor();
+  assert.match(await runUsage().last().locator("summary").innerText(), /用量未记录/);
   assert.deepEqual(await contentOrder(), ["text"]);
   assert.match(await page.locator(".message.assistant").last().locator(":scope > .run-notice").innerText(), /已停止/);
   assert.match(await page.locator(".message.assistant").last().innerText(), /以下内容未完成/);
@@ -1060,8 +1108,10 @@ test("Electron keeps the unknown-tool warning visible and identifies a skipped t
     conversation: { id: conversationId, title: "工具结果", createdAt: now, updatedAt: now },
     messages: [{ id: "2", runId: "1", role: "assistant", createdAt: now }],
     runs: [{
-      id: "1", conversationId, requestId, providerId: "test", model: "test", status: "cancelled", turns: 1,
-      createdAt: now, updatedAt: now + 2,
+      id: "1", conversationId, requestId, providerId: "test", model: "test", status: "interrupted", turns: 1,
+      createdAt: now, updatedAt: now + 86_400_000, finishedAt: now + 86_400_000,
+      usage: { requestCount: 1, inputTokens: 12, outputTokens: 3, totalTokens: 15,
+        cachedInputTokens: null, reasoningTokens: null, partial: [] },
       content: [
         { type: "tool", status: "unknown", callId: "time", name: "get_backend_time", arguments: args, registeredAt: now, startedAt: now + 1 },
         { type: "tool", status: "skipped", callId: "follow-up", name: "follow_up", arguments: "{}", registeredAt: now, finishedAt: now + 2 },
@@ -1109,4 +1159,8 @@ test("Electron keeps the unknown-tool warning visible and identifies a skipped t
   assert.ok(await warning.isVisible());
   assert.ok(!await card.isVisible());
   assert.ok(await page.getByText("follow_up · 已取消，未执行", { exact: true }).isVisible());
+  const usage = page.locator(".run-usage");
+  assert.equal(await usage.locator("summary > span").last().innerText(), "—");
+  await usage.locator("summary").click();
+  assert.equal(await usage.locator("dd").last().innerText(), "—");
 });

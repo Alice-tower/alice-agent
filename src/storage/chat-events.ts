@@ -1,7 +1,7 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { z } from "zod";
-import { ExecutionSnapshotSchema, RunIdSchema, RunStatusSchema, UserMessagePrefixSchema } from "../api/contracts.ts";
-import type { UserMessagePrefix } from "../api/contracts.ts";
+import { ExecutionSnapshotSchema, isRunActive, RunIdSchema, RunStatusSchema, UserMessagePrefixSchema } from "../api/contracts.ts";
+import type { RunUsage, UserMessagePrefix } from "../api/contracts.ts";
 import { formatUserMessage } from "../context/index.ts";
 import type { ContextHistory } from "../context/index.ts";
 import { ProviderMessageSchema, type AssistantMessage, type ProviderMessage } from "../provider/index.ts";
@@ -136,13 +136,6 @@ function readUserPrefix(payload: EventRow["payload_json"]): UserMessagePrefix | 
   return payload === null ? undefined : UserMessagePrefixSchema.parse(JSON.parse(payload));
 }
 
-function entryFromEvents(rows: EventRow[], state: State | undefined) {
-  const run = runFromEvents(rows, state);
-  const input = rows[0];
-  const userPrefix = readUserPrefix(input?.payload_json ?? null);
-  return { run, text: z.string().parse(input?.text), ...(userPrefix && { userPrefix }) };
-}
-
 function historyFromEvents(rows: EventRow[]): ProviderMessage[] {
   const messages: ProviderMessage[] = [];
   const turns = new Map<number, { message: AssistantMessage; results: ProviderMessage[] }>();
@@ -226,11 +219,28 @@ export class SqliteChatEvents {
       .all(id, ...this.#sessionParameters).map(row => EventSchema.parse(row));
   }
 
+  #readRun(rows: EventRow[], state: State | undefined, usages?: ReadonlyMap<string, RunUsage>) {
+    const run = runFromEvents(rows, state);
+    if (!isRunActive(run.status)) {
+      const usage = (usages ?? this.#modelRequests.usageByRun(run.id)).get(run.id);
+      if (usage) run.usage = usage;
+    }
+    return run;
+  }
+
+  #entry(rows: EventRow[], state: State | undefined, usages?: ReadonlyMap<string, RunUsage>) {
+    const run = this.#readRun(rows, state, usages);
+    const input = rows[0];
+    const userPrefix = readUserPrefix(input?.payload_json ?? null);
+    return { run, text: z.string().parse(input?.text), ...(userPrefix && { userPrefix }) };
+  }
+
   entries() {
     const state = this.#state();
     const rows = this.#db.prepare(`SELECT ${eventFields} FROM ${this.#eventTable} AS event WHERE run_id IS NOT NULL${this.#sessionFilter()} ORDER BY id`)
       .all(...this.#sessionParameters).map(row => EventSchema.parse(row));
-    return [...groupRuns(rows)].map(group => entryFromEvents(group, state));
+    const usages = this.#modelRequests.usageByRun();
+    return [...groupRuns(rows)].map(group => this.#entry(group, state, usages));
   }
 
   history(): ProviderMessage[] { return this.contextHistory().messages; }
@@ -269,7 +279,7 @@ export class SqliteChatEvents {
   run(id: string): ExecutionRecord | undefined {
     if (!RunIdSchema.safeParse(id).success) return undefined;
     const rows = this.#runEvents(Number(id));
-    return rows.length ? runFromEvents(rows, this.#state()) : undefined;
+    return rows.length ? this.#readRun(rows, this.#state()) : undefined;
   }
 
   runStatus() {
@@ -291,7 +301,7 @@ export class SqliteChatEvents {
   findRequest(requestId: string) {
     const root = this.#db.prepare(`SELECT id FROM ${this.#eventTable} WHERE request_id=? AND id=run_id${this.#sessionFilter()}`)
       .get(requestId, ...this.#sessionParameters);
-    return root && entryFromEvents(this.#runEvents(Number(root.id)), this.#state());
+    return root && this.#entry(this.#runEvents(Number(root.id)), this.#state());
   }
 
   startRun(run: Omit<ExecutionRecord, "id">, text: string, prefix?: UserMessagePrefix, registerStart?: () => void): ExecutionRecord {
@@ -466,7 +476,7 @@ export class SqliteChatEvents {
         WHERE ${this.#stateKey}=? AND active_run_id=?
       `).run(run.updatedAt, this.#stateId, id);
       if (changes !== 1) throw new Error("Chat task is no longer active.");
-      return runFromEvents(this.#runEvents(id), undefined);
+      return this.#readRun(this.#runEvents(id), undefined);
     });
   }
 }

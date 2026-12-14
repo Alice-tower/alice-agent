@@ -1,8 +1,10 @@
-import type { ContextAssembly } from "../api/contracts.ts";
+import type { ContextAssembly, ModelRequestSummary } from "../api/contracts.ts";
 import { contextGroups } from "./context-directory.ts";
+import { apportion, contextBreakdown } from "./context-estimate.ts";
 import { byInterval, composition, duration, ruleDecision, toolLinks, type LoadedRequest, type Rule } from "./request-assembly.ts";
 import { roleLabel } from "./request-messages.ts";
 import { button, textElement } from "./request-ui.ts";
+import { renderRequestUsage } from "./token-usage.ts";
 
 const inputTime = new Intl.DateTimeFormat("zh-CN", {
   year: "numeric", month: "2-digit", day: "2-digit",
@@ -37,35 +39,83 @@ function jumpLink(label: string, index: number, jump: Jump) {
 
 type Breakdown = ReturnType<typeof composition>;
 
-function overview({ detail, messages }: LoadedRequest, parts: Breakdown, jump: Jump) {
-  const { messageRoles } = detail.assembly.round;
+function overview({ detail, messages, declarations }: LoadedRequest, parts: Breakdown, jump: Jump, showTools: () => void) {
+  const { messageRoles, tools } = detail.assembly.round;
   const total = messageRoles.length;
   const sent = messages && messages.length !== total ? ` · 实际发送 ${messages.length} 条` : "";
   const group = section("上下文构成", `组装 ${total} 条消息${sent}`);
   if (!parts) {
     group.append(textElement("p", "无法从快照确认各部分的消息范围。"));
-    return group;
+    return { group };
   }
-  const bar = document.createElement("div");
-  bar.className = "assembly-bar";
-  bar.setAttribute("aria-hidden", "true");
-  const legend = document.createElement("div");
-  legend.className = "assembly-legend";
-  const items = [
-    ["系统提示词", parts.system, 0], ["会话历史", parts.history, parts.system],
-    ["本次输入", 1, parts.input], ["任务执行", parts.execution, parts.input + 1],
-  ] as const;
-  for (const [name, count, index] of items) {
-    const segment = document.createElement("span");
-    segment.style.flexGrow = String(count);
-    bar.append(segment);
-    const item = parts.aligned && count ? jumpLink(name, index, jump) : textElement("span", name);
-    item.append(textElement("strong", String(count)));
-    legend.append(item);
+  const { rows, weights } = contextBreakdown(parts, messages, declarations, tools.length);
+  const shares = weights && apportion(weights, 1000);
+  const table = document.createElement("table");
+  table.className = "assembly-breakdown";
+  const head = table.createTHead().insertRow();
+  const body = table.createTBody();
+  for (const label of weights ? ["构成部分", "数量", "估算 Token", "输入占比"] : ["构成部分", "数量"]) {
+    head.append(textElement("th", label));
   }
-  group.append(bar, legend);
-  if (messages && !parts.aligned) group.append(textElement("p", "发送时消息结构有变化，构成按协议转换前的快照统计。"));
-  return group;
+  if (weights) {
+    const bar = document.createElement("div");
+    bar.className = "assembly-bar";
+    bar.setAttribute("aria-hidden", "true");
+    for (const weight of weights) {
+      const segment = document.createElement("span");
+      segment.style.flexGrow = String(weight);
+      bar.append(segment);
+    }
+    group.append(bar);
+  }
+  const cells: HTMLTableCellElement[] = [];
+  for (const [i, { name, count, start }] of rows.entries()) {
+    const row = body.insertRow();
+    const label = document.createElement("th");
+    label.scope = "row";
+    if (start === undefined && count) {
+      const link = button(name, showTools);
+      link.className = "assembly-link";
+      link.title = "查看本轮可用工具";
+      label.append(link);
+    } else if (start !== undefined && parts.aligned && count) {
+      label.append(jumpLink(name, start, jump));
+    } else label.append(name);
+    row.append(label);
+    row.insertCell().textContent = `${count} ${start === undefined ? "个" : "条"}`;
+    const share = shares?.[i];
+    if (share !== undefined) {
+      cells.push(row.insertCell());
+      row.insertCell().textContent = `${share / 10}%`;
+    }
+  }
+  group.append(table);
+  if (!weights) {
+    group.append(textElement("p", !parts.aligned
+      ? "实际发送的消息无法与组装快照一一对应，仅显示数量。"
+      : "请求内容不足以估算输入占比，仅显示数量。"));
+    return { group };
+  }
+  const foot = table.createTFoot().insertRow();
+  const sum = textElement("th", "合计");
+  sum.colSpan = 2;
+  foot.append(sum);
+  const totalCell = foot.insertCell();
+  foot.insertCell().textContent = "100%";
+  const note = document.createElement("p");
+  note.className = "assembly-estimate-note";
+  group.append(note);
+  const update = (inputTokens: number | null) => {
+    const amounts = inputTokens === null ? undefined : apportion(weights, inputTokens);
+    for (const [index, cell] of cells.entries()) {
+      const value = amounts?.[index];
+      cell.textContent = value === undefined ? "—" : value === 0 ? "0" : `≈ ${value.toLocaleString("zh-CN")}`;
+    }
+    totalCell.textContent = inputTokens?.toLocaleString("zh-CN") ?? "—";
+    const basis = inputTokens === null ? "未获取到输入用量，仅估算占比。" : "按字符权重分摊本轮输入 Token。";
+    note.textContent = basis + "汉字和全角标点权重为 2，其余字符为 1。";
+  };
+  return { group, update };
 }
 
 function changes({ detail, messages, start, note }: LoadedRequest, jump: Jump) {
@@ -158,12 +208,21 @@ function toolsView(group: HTMLElement, { detail, messages }: LoadedRequest, jump
   group.append(list);
 }
 
-export function assemblyView(input: LoadedRequest, jump: Jump): HTMLElement {
+export function assemblyView(input: LoadedRequest, jump: Jump) {
   const { initial } = input.detail.assembly;
   const parts = composition(input.detail.assembly, input.messages);
   const content = document.createElement("div");
   content.className = "request-assembly";
-  content.append(overview(input, parts, jump), changes(input, jump));
+  const usage = section("本轮用量", `第 ${input.detail.turn} 轮`);
+  const metrics = document.createElement("div");
+  metrics.id = "request-usage";
+  usage.append(metrics);
+  let tools: HTMLElement | undefined;
+  const breakdown = overview(input, parts, jump, () => {
+    tools?.focus({ preventScroll: true });
+    tools?.scrollIntoView({ block: "start" });
+  });
+  content.append(usage, breakdown.group, changes(input, jump));
   for (const { kind, label, empty } of contextGroups) {
     const rules = initial.rules.filter(rule => rule.kind === kind);
     const applied = rules.filter(rule => rule.applied).length;
@@ -174,8 +233,18 @@ export function assemblyView(input: LoadedRequest, jump: Jump): HTMLElement {
     for (const rule of rules) group.append(ruleRow(rule, initial, input.inputCreatedAt));
     if (kind === "system-prompt" && parts?.aligned && parts.system) group.append(jumpLink(applied > 1 ? "查看合并后的系统消息" : "查看系统消息", 0, jump));
     if (kind === "conversation-history") historySources(group, initial.historyRuns, parts, jump);
-    if (kind === "tool") toolsView(group, input, jump);
+    if (kind === "tool") {
+      tools = group;
+      tools.tabIndex = -1;
+      toolsView(group, input, jump);
+    }
     content.append(group);
   }
-  return content;
+  return {
+    scroll: content,
+    updateUsage(request: ModelRequestSummary, previous?: ModelRequestSummary) {
+      renderRequestUsage(metrics, request, previous);
+      breakdown.update?.(request.inputTokens);
+    },
+  };
 }

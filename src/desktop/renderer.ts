@@ -6,6 +6,7 @@ import { reconcileChildren, reuseChild } from "./dom-reconcile.ts";
 import { ModelSettings } from "./model-settings.ts";
 import { ContextSettings } from "./context-settings.ts";
 import { RequestRecords } from "./request-records.ts";
+import { runUsageDetails } from "./token-usage.ts";
 import { ScheduledTasks } from "./scheduled-tasks.ts";
 import { WorkspaceSidebar } from "./workspace-sidebar.ts";
 import { renderMarkdown } from "./markdown.ts";
@@ -310,6 +311,11 @@ function assistantMessage(run: ExecutionSnapshot) {
       const notice = document.createElement("p"); notice.className = "run-notice"; notice.textContent = text;
       return notice;
     }));
+  }
+  const { usage, createdAt: startedAt, firstOutputAt, finishedAt } = run;
+  if (usage && !isRunActive(run.status)) {
+    children.push(reuseChild(article, "usage", JSON.stringify([usage, run.status, startedAt, firstOutputAt, finishedAt]),
+      () => runUsageDetails(run, usage)));
   }
   reconcileChildren(article, children);
   return article;
@@ -759,11 +765,10 @@ window.alice.onConnection(connection => {
 window.alice.onRun(({ scope, run }) => {
   const target = selected;
   if (target === undefined || scope !== runScope(target) || run.id !== currentRun?.id) return;
+  const completedRound = run.turns > currentRun.turns;
   acceptRun(run); renderMessages();
-  if (!isRunActive(run.status)) {
-    void requestRecords.refresh();
-    void refreshChat(target);
-  }
+  if (completedRound || !isRunActive(run.status)) void requestRecords.refresh();
+  if (!isRunActive(run.status)) void refreshChat(target);
 });
 
 async function initialize() {

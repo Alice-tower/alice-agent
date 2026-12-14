@@ -1,13 +1,31 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { ModelRequestDetailSchema, ModelRequestSummarySchema, type ModelRequestGroup } from "../api/contracts.ts";
+import { ModelRequestDetailSchema, ModelRequestSummarySchema, RunIdSchema, RunUsageSchema, TokenCountsSchema } from "../api/contracts.ts";
+import type { ModelRequestGroup, RunUsage, TokenCounts } from "../api/contracts.ts";
 import type { FinishModelRequest, ModelRequestRecord } from "../run-execution/index.ts";
 import { SqliteTextSchema } from "./sqlite-text.ts";
 import { writeTransaction } from "./transaction.ts";
 
 const retention = 200;
+const tokenColumns: Record<keyof TokenCounts, string> = {
+  inputTokens: "input_tokens", outputTokens: "output_tokens", totalTokens: "total_tokens",
+  cachedInputTokens: "cached_input_tokens", reasoningTokens: "reasoning_tokens",
+};
+const tokenKeys = TokenCountsSchema.keyof().options;
 const summaryFields = `CAST(record.id AS TEXT) AS id, CAST(record.run_id AS TEXT) AS runId,
-  record.turn, record.created_at AS createdAt, record.model`;
+  record.turn, record.created_at AS createdAt, record.model, record.status, record.finished_at AS finishedAt,
+  ${tokenKeys.map(key => {
+    const column = `record.${tokenColumns[key]}`;
+    return `CASE WHEN ${column} <= ${Number.MAX_SAFE_INTEGER} THEN ${column} END AS ${key}`;
+  }).join(", ")}`;
+const usageFields = tokenKeys.map(key => {
+  const column = tokenColumns[key];
+  // Even safe individual counts can overflow node:sqlite's integer reader when added.
+  // TOTAL avoids integer overflow. Keep only exact, reported sums of nonnegative counts.
+  return `CASE WHEN COUNT(${column}) > 0 AND TOTAL(${column}) <= ${Number.MAX_SAFE_INTEGER}
+    THEN TOTAL(${column}) END AS ${key}, COUNT(${column}) AS ${key}Reports`;
+}).join(", ");
+const usageRowSchema = z.object({ runId: RunIdSchema, ...RunUsageSchema.omit({ partial: true }).shape });
 const listRowSchema = ModelRequestSummarySchema.extend({ inputPreview: SqliteTextSchema, inputCreatedAt: z.number() });
 const detailRowSchema = ModelRequestSummarySchema.extend({ assemblyJson: z.string(), requestJson: z.string() });
 
@@ -94,6 +112,22 @@ export class SqliteModelRequests {
       `).run(status, finishedAt, usage?.inputTokens ?? null, usage?.outputTokens ?? null, usage?.totalTokens ?? null,
         usage?.cachedInputTokens ?? null, usage?.reasoningTokens ?? null, id);
     };
+  }
+
+  // History loads all totals for a scope in one query. Live completion reads only its own run.
+  usageByRun(runId?: string): Map<string, RunUsage> {
+    const rows = this.#db.prepare(`
+      SELECT CAST(run_id AS TEXT) AS runId, COUNT(*) AS requestCount, ${usageFields}
+      FROM model_request_records WHERE scope=?${runId === undefined ? "" : " AND run_id=?"}
+      GROUP BY run_id
+    `).all(this.#scope, ...(runId === undefined ? [] : [Number(runId)]));
+    const usages = new Map<string, RunUsage>();
+    for (const row of rows) {
+      const { runId: id, ...usage } = usageRowSchema.parse(row);
+      const partial = tokenKeys.filter(key => usage[key] !== null && row[`${key}Reports`] !== usage.requestCount);
+      usages.set(id, { ...usage, partial });
+    }
+    return usages;
   }
 
   list(): ModelRequestGroup[] {
