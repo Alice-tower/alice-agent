@@ -413,7 +413,10 @@ test("desktop manages backend developer options, suppliers, reusable model polic
     const pane = page.getByRole("region", { name: "请求记录", exact: true });
     await pane.locator(".request-group > summary").filter({ hasText: "你好" }).click();
     await pane.getByRole("button", { name: /^第 1 轮/ }).click();
-    return page.getByRole("dialog", { name: /^请求详情/ });
+    const dialog = page.getByRole("dialog", { name: /^请求详情/ });
+    await dialog.locator(".request-message").getByText("你好", { exact: true }).waitFor();
+    await dialog.getByRole("button", { name: "请求参数" }).click();
+    return dialog;
   };
   const dailyRequest = await showDailyRequest();
   await dailyRequest.getByText("日常助手", { exact: true }).waitFor();

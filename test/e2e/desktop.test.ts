@@ -5,7 +5,8 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { _electron } from "playwright";
+import { _electron, type Page } from "playwright";
+import { verifyRequestViewer } from "./request-viewer.ts";
 import { ProviderRegistry, ProviderError, type LlmProvider, type CompletionRequest, type RequestOptions, type CompletionResult, type ProviderEvent } from "../../src/provider/index.ts";
 import { createPiRuntime } from "../../src/runtime/index.ts";
 import { createBackendTimeTool } from "../../src/tools/index.ts";
@@ -38,6 +39,18 @@ const formattedAnswer = [
   '<img src="https://example.com/remote.png" onerror="window.markdownExecuted=true">', "",
   "<script>window.markdownExecuted=true</script>",
 ].join("\n");
+
+async function assertMessageTime(page: Page, role: "user" | "assistant", timestamp: number | undefined) {
+  assert.ok(timestamp !== undefined);
+  const time = page.locator(`.message.${role} > .message-label > time`);
+  await time.waitFor({ state: "visible" });
+  const date = new Date(timestamp);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const day = [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(pad).join("/");
+  const clock = [date.getHours(), date.getMinutes(), date.getSeconds()].map(pad).join(":");
+  assert.equal(await time.innerText(), `${day} ${clock}`);
+  assert.equal(await time.getAttribute("datetime"), date.toISOString());
+}
 
 // Explicit desktop test: launches a real Electron window against a real API and Pi loop.
 // The model is simulated so verification has no external costs or model randomness.
@@ -460,6 +473,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
     Array.from(article.children).flatMap(child => child.classList.contains("reasoning") ? ["reasoning"]
       : child.classList.contains("tool-section") ? ["tool"] : child.classList.contains("message-body") ? ["text"] : []));
   await page.locator(".tool-card.running").waitFor({ state: "visible" });
+  await assertMessageTime(page, "user", timedRun.createdAt);
+  await assertMessageTime(page, "assistant", service.conversation(timedRun.conversationId).runs[0]!.messageCreatedAt);
   assert.deepEqual(await contentOrder(), ["reasoning", "text", "tool"]);
   assert.match(await page.getByTestId("run-status").innerText(), /正在使用工具：读取后端时间/);
   assert.ok(!await page.getByTestId("messages").getByText("正在准备回答…", { exact: true }).isVisible());
@@ -766,6 +781,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   const persistentRun = persistentChat.detail().entries[0]!.run;
   const conversationRun = service.conversation(service.listConversations()[0]!.id).runs[0]!;
   assert.equal(await page.locator(".message.user .message-prefix").count(), 0);
+  await assertMessageTime(page, "user", persistentRun.createdAt);
+  await assertMessageTime(page, "assistant", persistentRun.messageCreatedAt);
   assert.equal(persistentRun.policy?.id, persistentChatPolicy.id);
   assert.equal(persistentRun.id, "1");
   assert.equal(conversationRun.id, persistentRun.id);
@@ -847,54 +864,10 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setContentSize(840, 620));
   await page.waitForFunction(() => innerWidth === 840);
   await secondRound.click();
-  const requestDialog = page.getByRole("dialog", { name: /^请求详情/ });
-  const requestTabs = requestDialog.getByRole("tablist", { name: "请求详情栏目", exact: true });
-  const requestTab = (name: string) => requestTabs.getByRole("tab", { name, exact: true });
-  const requestSection = (name: string) => requestDialog.getByRole("tabpanel", { name, exact: true });
-  const overview = requestSection("请求总览");
-  await overview.getByText("POST http://127.0.0.1/v1/chat/completions", { exact: true }).waitFor();
-  await overview.getByText("Test policy", { exact: true }).waitFor();
-  assert.ok(await overview.getByText("服务默认参数", { exact: true }).isVisible());
-  assert.equal(await requestDialog.locator("pre").count(), 0);
-  const requestNavBounds = await requestTabs.boundingBox();
-  const requestOverviewBounds = await overview.boundingBox();
-  assert.ok(requestNavBounds && requestOverviewBounds && requestNavBounds.x + requestNavBounds.width <= requestOverviewBounds.x);
-
-  await requestTab("请求总览").press("ArrowDown");
-  const assembly = requestSection("初始组装").getByRole("table", { name: "初始组装规则", exact: true });
-  const originalBasePrompt = assembly.getByRole("row", { name: /基础系统提示/ });
-  assert.match(await originalBasePrompt.innerText(), /关\s*未加入/);
-  assert.equal(await assembly.getByText("助手基础提示", { exact: true }).count(), 0);
-  const timeRule = assembly.locator("tbody tr").filter({ hasText: "消息时间" });
-  await timeRule.locator("summary").click();
-  await timeRule.locator("pre").filter({ hasText: '"timestamp":' }).waitFor();
-
-  await requestTab("本轮消息与工具").click();
-  const roundSection = requestSection("本轮消息与工具");
-  assert.equal(await roundSection.locator(".request-message-roles li").last().innerText(), "工具");
-  const toolResults = roundSection.locator("section").filter({ has: page.getByRole("heading", { name: "工具结果", exact: true }) });
-  assert.match(await toolResults.innerText(), /get_backend_time/);
-
-  await requestTab("原始 JSON").click();
-  const raw = requestSection("原始 JSON");
-  await raw.getByRole("button", { name: "复制请求 JSON" }).click();
-  await raw.getByRole("status").filter({ hasText: "已复制" }).waitFor();
-  const copiedRequest = await application.evaluate(() => (globalThis as unknown as { markdownClipboard: { text: string } }).markdownClipboard.text);
   const storedRound = service.requestRecords(conversationRun.conversationId).find(group => group.runId === conversationRun.id)?.requests.find(request => request.turn === 2);
   assert.ok(storedRound);
-  assert.equal(copiedRequest, service.requestRecord(conversationRun.conversationId, storedRound.id).request.body);
-  assert.equal(JSON.parse(copiedRequest).messages.at(-1).role, "tool");
-  await raw.getByRole("button", { name: "组装快照", exact: true }).click();
-  assert.deepEqual(JSON.parse(await raw.locator("pre").innerText()).round.messageRoles, ["user", "assistant", "tool"]);
-  await requestDialog.getByRole("button", { name: "上一条", exact: true }).click();
-  await requestDialog.getByRole("heading", { name: "请求详情 · 第 1 轮", exact: true }).waitFor();
-  await raw.locator("pre").waitFor();
-  assert.deepEqual(JSON.parse(await raw.locator("pre").innerText()).round.toolResults, []);
-  assert.ok(await requestDialog.getByRole("button", { name: "上一条", exact: true }).isDisabled());
-  await requestDialog.getByRole("button", { name: "下一条", exact: true }).click();
-  await raw.locator("pre").waitFor();
-  assert.equal(JSON.parse(await raw.locator("pre").innerText()).round.toolResults[0].name, "get_backend_time");
-  await requestDialog.getByRole("button", { name: "关闭" }).click();
+  await verifyRequestViewer(page, service.requestRecord(conversationRun.conversationId, storedRound.id), () =>
+    application.evaluate(() => (globalThis as unknown as { markdownClipboard: { text: string } }).markdownClipboard.text));
   await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setContentSize(1180, 820));
   await page.waitForFunction(() => innerWidth === 1180);
   await pin().click();
@@ -913,6 +886,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.equal(await page.evaluate(() => localStorage.getItem("temporary-probe")), null);
   await page.getByTestId("messages").getByText("后端时间已读取，今天剩余时间已计算。", { exact: true }).waitFor();
   assert.equal(await page.getByText("在常驻对话中读取时间", { exact: true }).count(), 0);
+  await assertMessageTime(page, "user", conversationRun.createdAt);
+  await assertMessageTime(page, "assistant", conversationRun.messageCreatedAt);
   await timeSummary().click();
   assert.deepEqual(JSON.parse(await timePrefix().locator("pre").innerText()), originalTimestamp);
   await pin().click();
@@ -1040,6 +1015,7 @@ test("Electron discovers scheduled chats and updates open rule cards without reo
   now += 1_000;
   await messages.getByText(slowInput, { exact: true }).waitFor({ timeout: 12_000 });
   await messages.getByText("定时任务 · 定时长回复", { exact: true }).waitFor();
+  await assertMessageTime(page, "user", persistentChat.detail().entries[0]!.run.createdAt);
   await conversationButton(newConversation.id).waitFor();
   assert.ok(await originalConversation.evaluate(button => document.activeElement === button));
   const scheduledPrefix = messages.locator(".message.user .message-prefix");

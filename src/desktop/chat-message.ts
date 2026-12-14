@@ -6,15 +6,34 @@ const defaultPrefixNames = new Map([
   ["rule.message-time", "消息时间"],
 ]);
 
-export function message(role: "user" | "assistant", author?: string) {
+const messageTime = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+});
+
+export function message(role: "user" | "assistant") {
   const article = document.createElement("article");
   article.className = `message ${role}`;
   article.dataset.role = role;
+  return article;
+}
+
+export function messageLabel(author: string, createdAt: number | undefined) {
   const label = document.createElement("div");
   label.className = "message-label";
-  label.textContent = author ?? (role === "user" ? "你" : "Alice");
-  article.append(label);
-  return article;
+  const name = document.createElement("span");
+  name.textContent = author;
+  label.append(name);
+  if (createdAt !== undefined) {
+    const iso = new Date(createdAt).toJSON();
+    if (iso) {
+      const time = document.createElement("time");
+      time.dateTime = iso;
+      time.textContent = messageTime.format(createdAt);
+      label.append(time);
+    }
+  }
+  return label;
 }
 
 export function disclosure(key: string, open = false) {
@@ -64,9 +83,9 @@ function prefixDetails(id: string, prefix: UserMessagePrefix) {
 }
 
 export function userMessage(parent: HTMLElement, item: Extract<ChatMessage, { role: "user" }>, author?: string) {
-  const { id, text, userPrefix } = item;
-  return reuseChild(parent, `user:${id}`, JSON.stringify([text, author, userPrefix]), () => {
-    const article = message("user", author);
+  const { id, text, createdAt, userPrefix } = item;
+  return reuseChild(parent, `user:${id}`, JSON.stringify([text, author, createdAt, userPrefix]), () => {
+    const article = message("user");
     const bubble = document.createElement("div");
     bubble.className = "user-bubble";
     const body = document.createElement("div");
@@ -75,7 +94,7 @@ export function userMessage(parent: HTMLElement, item: Extract<ChatMessage, { ro
     const details = userPrefix && prefixDetails(id, userPrefix);
     if (details) bubble.append(details);
     bubble.append(body);
-    article.append(bubble);
+    article.append(messageLabel(author ?? "你", createdAt), bubble);
     return article;
   });
 }

@@ -1,7 +1,7 @@
 import type { DesktopBridge, BridgeResult, ConnectResult, RunReference } from "./bridge.ts";
 import { isRunActive, MessageTextSchema } from "../api/contracts.ts";
 import type { ChatMessage, DeveloperSettings, Conversation, ExecutionSnapshot, ServerInfo, UserMessagePrefix } from "../api/contracts.ts";
-import { disclosure, message, userMessage } from "./chat-message.ts";
+import { disclosure, message, messageLabel, userMessage } from "./chat-message.ts";
 import { reconcileChildren, reuseChild } from "./dom-reconcile.ts";
 import { ModelSettings } from "./model-settings.ts";
 import { ContextSettings } from "./context-settings.ts";
@@ -271,10 +271,9 @@ function displayRunContent(content: ExecutionSnapshot["content"]): ExecutionSnap
 }
 
 function assistantMessage(run: ExecutionSnapshot) {
-  const article = reuseChild(ui.messages, `assistant:${run.id}`, run.id, () => {
-    return message("assistant");
-  });
-  const children = Array.from(article.querySelectorAll<HTMLElement>(":scope > .message-label"));
+  const article = reuseChild(ui.messages, `assistant:${run.id}`, run.id, () => message("assistant"));
+  const createdAt = run.messageCreatedAt ?? run.finishedAt;
+  const children = [reuseChild(article, "label", String(createdAt), () => messageLabel("Alice", createdAt))];
   let toolIndex = 0;
   for (const part of displayRunContent(run.content)) {
     if (part.type === "text") {

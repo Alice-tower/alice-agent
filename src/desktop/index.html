@@ -374,22 +374,35 @@
     <div id="scheduled-run-detail" class="scheduled-run-detail"></div>
     <div class="dialog-actions"><button id="close-scheduled-run" class="settings-secondary" type="button">关闭</button></div>
   </dialog>
-  <dialog id="request-record-dialog" class="detail-dialog detail-dialog-wide" aria-labelledby="request-record-dialog-title">
+  <dialog id="request-record-dialog" class="detail-dialog request-viewer" aria-labelledby="request-record-dialog-title">
     <header class="detail-header">
-      <h2 id="request-record-dialog-title" aria-live="polite">请求详情</h2>
+      <h2 id="request-record-dialog-title">请求详情</h2>
+      <span id="request-input-preview"></span>
       <div class="detail-actions">
-        <div id="request-record-round-actions" class="detail-actions">
-          <button id="request-record-previous" class="settings-secondary" type="button">上一条</button>
-          <button id="request-record-next" class="settings-secondary" type="button">下一条</button>
-        </div>
-        <form method="dialog"><button class="settings-secondary" type="submit" autofocus>关闭</button></form>
+        <button id="request-maximize" type="button" aria-label="最大化" title="最大化">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 8V3h5m4 0h5v5m0 4v5h-5m-4 0H3v-5"/></svg>
+        </button>
+        <form method="dialog">
+          <button type="submit" aria-label="关闭" title="关闭" autofocus>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 4 12 12M4 16 16 4"/></svg>
+          </button>
+        </form>
       </div>
     </header>
-    <div class="detail-layout">
-      <div id="request-record-sections" class="detail-nav" role="tablist" aria-label="请求详情栏目" aria-orientation="vertical"></div>
-      <div id="request-record-pane" class="detail-pane" role="tabpanel" tabindex="0">
-        <p id="request-record-feedback" class="detail-feedback" role="status" hidden></p>
-        <div id="request-record-dialog-content" class="request-record-content"></div>
+    <div class="request-layout">
+      <nav aria-label="请求轮次">
+        <h3 id="request-round-title">请求轮次</h3>
+        <div id="request-rounds"></div>
+      </nav>
+      <div class="request-main">
+        <div class="request-meta">
+          <strong id="request-model"></strong>
+          <time id="request-time"></time>
+          <button id="request-parameters" type="button" aria-expanded="false" aria-controls="request-facts">请求参数</button>
+        </div>
+        <div id="request-facts" hidden></div>
+        <div id="request-record-sections" role="tablist" aria-label="请求详情栏目"></div>
+        <div id="request-record-pane" class="request-record-content" role="tabpanel" tabindex="0"></div>
       </div>
     </div>
   </dialog>

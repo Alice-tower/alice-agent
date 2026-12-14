@@ -12,7 +12,11 @@ export function navigateDetailTabs(event: KeyboardEvent): void {
   const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="tab"]:not(:disabled)'));
   const index = tabs.findIndex(tab => tab === event.target);
   if (index < 0) return;
-  const offsets: Record<string, number> = { ArrowUp: -1, ArrowDown: 1, Home: -index, End: tabs.length - 1 - index };
+  const vertical = event.currentTarget.getAttribute("aria-orientation") === "vertical";
+  const offsets: Record<string, number> = {
+    [vertical ? "ArrowUp" : "ArrowLeft"]: -1, [vertical ? "ArrowDown" : "ArrowRight"]: 1,
+    Home: -index, End: tabs.length - 1 - index,
+  };
   const offset = offsets[event.key];
   if (typeof offset !== "number") return;
   event.preventDefault();
