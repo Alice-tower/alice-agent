@@ -10,11 +10,18 @@
 | `ConnectionSettings` | 读取后端连接设置，分阶段准备与提交加密设置，隔离取消或失效的连接尝试；见 [settings.ts](../../src/desktop/settings.ts) |
 | `DesktopBridge` | 定义隔离界面可调用的受限能力，由 [preload.ts](../../src/desktop/preload.ts) 接驳主进程；契约见 [bridge.ts](../../src/desktop/bridge.ts) |
 | 主进程入口 | 管理窗口、连接和任务跟踪，组装设置保存与界面接驳；见 [main.ts](../../src/desktop/main.ts) |
-| 界面入口 | 管理首次连接对话框、分类设置面板、对话展示和内存中的交互状态；见 [renderer.ts](../../src/desktop/renderer.ts) |
+| [界面入口](../../src/desktop/renderer.ts) | 组装桌面组件，负责工作区初始化与清理、模型策略就绪检查和跨区域联动 |
+| [ConnectionPanel](../../src/desktop/connection-panel.ts) | 管理首次连接与设置页共用的连接表单、占用接管和失联提示。通过 [RendererSession](../../src/desktop/renderer-session.ts) 与会话控制器共同隔离旧后端响应 |
+| [SettingsPanel](../../src/desktop/settings-panel.ts) | 管理分类导航、关闭与草稿丢弃，协调各设置页在后端切换和读写期间的状态。[DeveloperSettings](../../src/desktop/developer-settings.ts) 负责开发者选项表单 |
+| [ChatController](../../src/desktop/chat-controller.ts) | 管理普通会话与常驻对话的选择、历史合并、提交确认、取消和任务更新，向界面提供只读状态 |
+| [ConversationList](../../src/desktop/conversation-list.ts) 与 [Composer](../../src/desktop/composer.ts) | 左栏展示和选择对话。输入区管理草稿、键盘交互与发送和停止按钮 |
+| [MessageList](../../src/desktop/message-list.ts) | 协调消息节点的更新、滚动和展开状态。通过 [chat-message.ts](../../src/desktop/chat-message.ts) 与 [assistant-message.ts](../../src/desktop/assistant-message.ts) 展示用户消息、助手回复和工具活动 |
 | `renderMarkdown` | 统一渲染正文与思考内容，清理 HTML，提供代码复制、表格滚动和网页链接交互；见 [markdown.ts](../../src/desktop/markdown.ts) |
 | `ModelSettings` | 管理供应商列表、模型策略和功能使用，通过桌面接驳访问后端。见 [model-settings.ts](../../src/desktop/model-settings.ts) |
 | `WorkspaceSidebar` | 管理右侧工具栏的展开、切换与键盘关闭，将内容可见状态交给各视图。见 [workspace-sidebar.ts](../../src/desktop/workspace-sidebar.ts) |
 | `ContextSettings` | 按用途读取和保存右栏的组装规则，管理设置面板的目录编辑。见 [context-settings.ts](../../src/desktop/context-settings.ts) |
+| `CompressionSettings` | 读取和保存当前后端的压缩阈值，管理设置草稿并通知底栏更新。见 [compression-settings.ts](../../src/desktop/compression-settings.ts) |
+| `ContextStatus` | 跟随当前对话读取最近一次模型请求的用量，显示四段刻度、缓存命中率和明细。见 [context-status.ts](../../src/desktop/context-status.ts) |
 | `RequestRecords` | 按当前会话列出模型请求，按触发消息分组。见 [request-records.ts](../../src/desktop/request-records.ts) |
 | `RequestViewer` | 管理请求详情的轮次切换、消息比较、组装详情和 JSON 阅读状态。见 [request-viewer.ts](../../src/desktop/request-viewer.ts) |
 | 用量展示 | 在回复下方展示任务汇总，在请求记录里展示单次用量和相邻轮次的变化。见 [token-usage.ts](../../src/desktop/token-usage.ts) |
@@ -63,6 +70,14 @@ Markdown 使用打包在客户端内的 Marked 解析与 DOMPurify 清理，不�
 
 关闭客户端或断线不等于取消后端任务；取消需要明确操作，结果以后端状态为准。桌面与后端可以独立运行，不通过共享本地数据库耦合。客户端的开发与验证遵循 [客户端使用范围](../architecture.md#客户端使用范围)，同一后端只允许一个客户端在线。建连遇到占用时弹出“踢掉并连接 / 取消连接”；占用方变化后需重新确认。凭证失效或达到当前使用的超时值仍未收到心跳确认后，清理业务展示、草稿与任务跟踪，弹出“重新连接 / 关闭”；重新连接走初始化流程，再次占用时仍由用户选择。只有任务状态查询短暂失败时自动恢复查询，不自动重新申请或接管客户端会话。正常关闭窗口、退出或切换后端时主动释放原连接，异常退出由超时兜底。连接协作机制见 [单客户端连接](backend/client-sessions.md)。
 
+## 上下文用量
+
+输入框下方的底栏跟随当前普通会话或常驻对话。每次模型请求结束后更新，生成期间保留上一轮的数值。一个任务调用模型多次时，底栏取最近一次，回复下方仍显示整个任务的汇总。切换对话时收起明细，丢弃旧对话和旧后端的延迟响应。
+
+底栏优先取供应商上报的总 Token，缺失时用完整的输入与输出相加。思考用量和缓存输入无需另行加减。缓存命中率取同一次请求的缓存输入除以输入。尚无已完成请求时用量为 0K，缺失或无法计算的指标显示「—」。这些数字反映上次请求，下一次实际发送的内容可能变化。
+
+每段占压缩阈值的 25%，按用量依次填充。达到阈值时四段变红，超过阈值后用量与百分比继续增长。点击底栏可查看精确的输入、输出、总量、缓存输入以及距阈值或超出阈值的 Token 数。
+
 ## 右侧工具栏
 
 窗口最右侧竖排三个入口，鼠标悬停或键盘聚焦时显示名称。点击入口打开相应内容，再点击当前入口收起。顶端按钮在当前连接内恢复上次使用的入口，首次展开显示「组装规则」。焦点位于工具栏或面板内时可按 Escape 收起。宽窗下内容与聊天并排，窄窗下从右侧覆盖聊天区。工具栏在内容收起后仍可使用。
@@ -98,6 +113,8 @@ Markdown 使用打包在客户端内的 Marked 解析与 DOMPurify 清理，不�
 
 面板采用左侧分类导航、右侧配置内容的布局，内容区独立滚动。「后端连接」展示已连接地址、实时连接状态、地址与令牌配置以及数据归属说明。连接验证并保存成功后才切换后端。关闭按钮或 Escape 关闭面板并丢弃未提交草稿，连接验证或保存设置期间须等待请求完成。首次连接和主界面设置共用连接表单及提交逻辑。
 
+「压缩」提供同步的滑动条与数字输入框。当前后端所有对话共用一个阈值，默认 128K，可设置 1–1024K 的整数，1K 为 1,000 Token。保存成功后底栏立即更新，保存失败时保留草稿和原阈值。读取失败时可重新读取。阈值仅用于显示，不改变请求、阻止发送或触发自动压缩。
+
 “模型服务”分为三个页签：
 
 | 页签 | 当前能力 |
@@ -131,7 +148,7 @@ Vertex 表单接收多行服务账号 JSON。保存后展示从凭据读取的�
 | 记忆 | 长期记忆查看、管理与使用范围 |
 | 平台接入 | 聊天平台连接配置与状态 |
 
-面板分类与内容位于 [index.html](../../src/desktop/index.html)，分类导航和连接状态由 [renderer.ts](../../src/desktop/renderer.ts) 管理。三层模型配置由 `ModelSettings` 管理，[ContextDirectory](../../src/desktop/context-directory.ts) 管理目录页签和条目，由 [ContextDirectorySort](../../src/desktop/context-directory-sort.ts) 处理拖动和键盘排序，[SystemPromptDialog](../../src/desktop/system-prompt-dialog.ts) 处理系统提示词的编辑与删除确认。模型配置保存在当前后端。切换后端时丢弃编辑状态并重新加载当前后端的数据。
+面板分类与内容位于 [index.html](../../src/desktop/index.html)，分类导航由 `SettingsPanel` 管理，连接状态由 `ConnectionPanel` 展示。三层模型配置由 `ModelSettings` 管理，[ContextDirectory](../../src/desktop/context-directory.ts) 管理目录页签和条目，由 [ContextDirectorySort](../../src/desktop/context-directory-sort.ts) 处理拖动和键盘排序，[SystemPromptDialog](../../src/desktop/system-prompt-dialog.ts) 处理系统提示词的编辑与删除确认。模型配置保存在当前后端。切换后端时丢弃编辑状态并重新加载当前后端的数据。
 
 ## 开发者选项
 

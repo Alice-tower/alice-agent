@@ -10,7 +10,7 @@ import { verifyRequestViewer } from "./request-viewer.ts";
 import { ProviderRegistry, ProviderError, type LlmProvider, type CompletionRequest, type RequestOptions, type CompletionResult, type ProviderEvent } from "../../src/provider/index.ts";
 import { createPiRuntime } from "../../src/runtime/index.ts";
 import { createBackendTimeTool } from "../../src/tools/index.ts";
-import { openSqliteStorage } from "../../src/storage/index.ts";
+import { FileCompressionSettingsStore, openSqliteStorage } from "../../src/storage/index.ts";
 import { RunService } from "../../src/runs/index.ts";
 import { PersistentChatService } from "../../src/persistent-chat/index.ts";
 import { memoryModelConfiguration, configureChat } from "../backend/model-fixture.ts";
@@ -159,7 +159,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   schedulerClock += 2_000;
   scheduledTasks.start();
   const token = randomUUID() + randomUUID();
-  const server = createBackendServer({ token, service, persistentChat, models, context, scheduledTasks });
+  const compressionSettings = new FileCompressionSettingsStore(resolve(temp, "compression-settings.json"));
+  const server = createBackendServer({ token, service, persistentChat, models, context, scheduledTasks, compressionSettings });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   assert.ok(address && typeof address === "object");
@@ -196,6 +197,13 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await mkdir(resolve("tmp/screenshots"), { recursive: true });
   await page.screenshot({ path: resolve("tmp/screenshots/alice-setup.png") });
   await connect();
+  const statusBar = () => page.getByTestId("context-status");
+  const checkUsage = async (count: string, rate: string) => {
+    await page.getByTestId("context-count").filter({ hasText: count }).waitFor();
+    assert.equal(await page.getByTestId("context-cache-rate").innerText(), rate);
+  };
+  await checkUsage("0K / 128K", "—");
+  assert.equal(await page.locator(".footer-note").count(), 0);
   assert.ok(!await page.getByTestId("connection-dialog").isVisible());
   const saved = await readFile(resolve(temp, "desktop/connection.json"), "utf8");
   assert.ok(!saved.includes(token));
@@ -479,6 +487,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
     Array.from(article.children).flatMap(child => child.classList.contains("reasoning") ? ["reasoning"]
       : child.classList.contains("tool-section") ? ["tool"] : child.classList.contains("message-body") ? ["text"] : []));
   await page.locator(".tool-card.running").waitFor({ state: "visible" });
+  await checkUsage("1.1K / 128K", "0%");
   const runUsage = () => page.locator(".message.assistant > .run-usage");
   assert.equal(await runUsage().count(), 0);
   await assertMessageTime(page, "user", timedRun.createdAt);
@@ -502,6 +511,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.deepEqual(readingState, { table: 120, code: 120 });
   toolGate.resolve();
   await answerStarted.promise;
+  await checkUsage("2.2K / 128K", "50%");
   await page.getByTestId("run-status").filter({ hasText: "思考中" }).waitFor();
   assert.equal(await page.getByTestId("messages").getByText("后端时间已读取，", { exact: true }).count(), 0);
   assert.deepEqual(await contentOrder(), ["reasoning", "text", "tool", "reasoning", "tool"]);
@@ -540,6 +550,12 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.keyboard.press("Escape");
   await sidebarButton("收起侧栏").click();
   await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
+  await checkUsage("3.3K / 128K", "66.7%");
+  assert.equal(await page.getByTestId("context-percent").innerText(), "2.6%");
+  await statusBar().locator("summary").press("Enter");
+  assert.deepEqual(await statusBar().locator(".context-status-detail span").allTextContents(),
+    ["上次请求（Token）", "输入 3,000", "输出 300", "总计 3,300", "缓存输入 2,000", "距阈值 124,700"]);
+  await statusBar().locator("summary").press("Enter");
   assert.equal(await runUsage().count(), 1);
   const usageSummary = runUsage().locator("summary");
   assert.equal(await runUsage().getAttribute("open"), null);
@@ -629,6 +645,22 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.ok(!await page.getByTestId("connection-dialog").isVisible());
   assert.equal(await page.getByTestId("settings-current-url").innerText(), env.ALICE_E2E_URL);
   const settingsNav = page.getByRole("navigation", { name: "设置分类" });
+  await settingsNav.getByRole("button", { name: "压缩", exact: true }).click();
+  await page.getByTestId("compression-threshold").fill("3");
+  await checkUsage("3.3K / 128K", "66.7%");
+  await page.getByTestId("save-compression-settings").click();
+  await page.getByTestId("compression-feedback").filter({ hasText: "已保存" }).waitFor();
+  await page.getByTestId("close-settings").click();
+  await checkUsage("3.3K / 3K", "66.7%");
+  assert.equal(await page.getByTestId("context-percent").innerText(), "110%");
+  assert.ok(await statusBar().evaluate(bar => bar.classList.contains("at-limit")));
+  assert.deepEqual(await statusBar().locator(".context-meter i").evaluateAll(parts =>
+    parts.map(part => getComputedStyle(part).getPropertyValue("--fill"))), Array(4).fill("100%"));
+  await statusBar().locator("summary").click();
+  await statusBar().getByText("超出阈值 300").waitFor();
+  await page.locator(".composer-area").screenshot({ path: resolve("tmp/screenshots/alice-context-status.png") });
+  await statusBar().locator("summary").click();
+  await page.getByTestId("open-settings").click();
   assert.equal(await settingsNav.getByRole("button", { name: /工具与权限/ }).count(), 0);
   assert.equal(await settingsNav.getByRole("button", { name: "记忆", exact: true }).count(), 0);
   await settingsNav.getByText("待开放", { exact: true }).click();
@@ -803,6 +835,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   const pin = () => page.getByTestId("persistent-chat");
   await pin().click();
   await page.getByRole("heading", { name: "常驻对话", exact: true }).waitFor();
+  await checkUsage("0K / 3K", "—");
   assert.equal(await pin().getAttribute("aria-current"), "true");
   assert.equal(await page.getByTestId("conversation-list").getByText("常驻对话", { exact: true }).count(), 0);
   assert.equal(await page.getByTestId("messages").locator(".message.user").count(), 0);
@@ -820,6 +853,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.getByTestId("send").click();
   await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
   const persistentRun = persistentChat.detail().entries[0]!.run;
+  await checkUsage("3.3K / 3K", "66.7%");
   assert.deepEqual(await runUsage().locator(".usage-inline span").allTextContents(), ["↑ ≥ 5,000", "↓ ≥ 500"]);
   await runUsage().locator("summary").click();
   assert.equal(await runUsage().locator("dd").nth(5).innerText(), "—");
@@ -930,6 +964,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.getByTestId("workspace").waitFor({ state: "visible" });
   assert.ok(!await page.getByTestId("connection-dialog").isVisible());
   assert.equal(await page.evaluate(() => localStorage.getItem("temporary-probe")), null);
+  await checkUsage("3.3K / 3K", "66.7%");
   await page.getByTestId("messages").getByText("后端时间已读取，今天剩余时间已计算。", { exact: true }).waitFor();
   assert.equal(await page.getByText("在常驻对话中读取时间", { exact: true }).count(), 0);
   await assertMessageTime(page, "user", conversationRun.createdAt);
@@ -947,11 +982,13 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.getByTestId("send").click();
   await page.getByTestId("cancel").waitFor({ state: "visible" });
   await slowStarted.promise;
+  await checkUsage("3.3K / 3K", "66.7%");
   assert.deepEqual(userPrompts.at(-1)?.map(message => message.split("\n\n【输入内容】\n").at(-1)), ["请慢慢回答"]);
   await page.getByTestId("run-status").filter({ hasText: "思考中" }).waitFor();
   assert.equal(await page.locator(".message.assistant").last().locator(".message-body").count(), 0);
   await page.getByTestId("cancel").click();
   await page.getByTestId("run-status").filter({ hasText: "已停止" }).waitFor();
+  await checkUsage("3.3K / 3K", "66.7%");
   assert.match(await runUsage().last().locator("summary").innerText(), /用量未记录/);
   assert.deepEqual(await contentOrder(), ["text"]);
   assert.match(await page.locator(".message.assistant").last().locator(":scope > .run-notice").innerText(), /已停止/);
@@ -1021,8 +1058,9 @@ test("Electron discovers scheduled chats and updates open rule cards without reo
     action: { kind: "llm", text: newSessionInput, target: { kind: "new-session" } } });
   scheduledTasks.start();
   const token = randomUUID() + randomUUID();
-  const server = createBackendServer({ token, service, persistentChat, models, context, scheduledTasks });
   const directory = resolve("tmp/e2e", randomUUID());
+  const compressionSettings = new FileCompressionSettingsStore(resolve(directory, "compression-settings.json"));
+  const server = createBackendServer({ token, service, persistentChat, models, context, scheduledTasks, compressionSettings });
   await mkdir(directory, { recursive: true });
   let application: Awaited<ReturnType<typeof _electron.launch>> | undefined;
   t.after(async () => {
@@ -1126,6 +1164,10 @@ test("Electron keeps the unknown-tool warning visible and identifies a skipped t
         response.end(JSON.stringify({ status: "connected", credential: "a".repeat(64), timeoutSeconds: 30 })); break;
       case `/api/v${API_VERSION}/info`:
         response.end(JSON.stringify({ version: API_VERSION, chatPolicy: null, persistentChatPolicy: null, tools: [] })); break;
+      case `/api/v${API_VERSION}/compression-settings`:
+        response.end(JSON.stringify({ thresholdTokens: 128000 })); break;
+      case `/api/v${API_VERSION}/conversations/${conversationId}/request-records/latest-usage`:
+        response.end("null"); break;
       case `/api/v${API_VERSION}/conversations`:
         response.end(JSON.stringify([detail.conversation])); break;
       case `/api/v${API_VERSION}/conversations/${conversationId}`:

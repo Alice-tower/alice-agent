@@ -66,6 +66,7 @@ export class PersistentChatService {
     return { ...this.#execution.start(run, context, resolved), ...(userPrefix && { userPrefix }) };
   }
 
+  latestRequestUsage() { return this.#store.latestRequestUsage(); }
   requestRecords() { return this.#store.requestRecords(); }
   requestRecord(id: string) {
     const record = this.#store.requestRecord(id);

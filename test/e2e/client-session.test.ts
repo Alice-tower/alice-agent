@@ -9,7 +9,7 @@ import { API_VERSION } from "../../src/api/contracts.ts";
 import { createBackendServer } from "../../src/backend/index.ts";
 import { RunService } from "../../src/runs/index.ts";
 import { PersistentChatService } from "../../src/persistent-chat/index.ts";
-import { openSqliteStorage } from "../../src/storage/index.ts";
+import { FileCompressionSettingsStore, openSqliteStorage } from "../../src/storage/index.ts";
 import { ProviderRegistry } from "../../src/provider/index.ts";
 import { memoryModelConfiguration, configureChat } from "../backend/model-fixture.ts";
 import { mockContext } from "../backend/context-fixture.ts";
@@ -41,7 +41,8 @@ test("two desktops explicitly take over, clean disconnected views, reconnect thr
   const service = new RunService({ store: storage.chat, models, runtime, context });
   const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, context });
   const token = randomUUID() + randomUUID();
-  const server = createBackendServer({ token, service, persistentChat, models, context });
+  const compressionSettings = new FileCompressionSettingsStore(resolve(directory, "compression-settings.json"));
+  const server = createBackendServer({ token, service, persistentChat, models, context, compressionSettings });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
   t.after(async () => { gate.resolve(); await Promise.all([service.stop(), persistentChat.stop()]); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); storage.close(); });
@@ -108,6 +109,7 @@ test("an idle desktop uses its negotiated 20s timeout, clears its view, and reco
       response.end(JSON.stringify(blockHeartbeat ? { error: { code: "unavailable", message: "Temporary failure" } } : {}));
     } else if (request.method === "DELETE") response.end("{}");
     else if (path === `${apiPath}/info`) response.end(JSON.stringify({ version: API_VERSION, chatPolicy: null, persistentChatPolicy: null, tools: [] }));
+    else if (path === `${apiPath}/compression-settings`) response.end(JSON.stringify({ thresholdTokens: 128000 }));
     else if (path === `${apiPath}/conversations`) response.end(JSON.stringify([conversation]));
     else if (path === `${apiPath}/conversations/${id}`) response.end(JSON.stringify({ conversation, messages: [{ id: randomUUID(), role: "user", text: "断开后必须清理的消息", createdAt: 0, runId }], runs: [] }));
     else { response.statusCode = 404; response.end("{}"); }

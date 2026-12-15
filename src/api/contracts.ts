@@ -4,12 +4,19 @@ import { ScheduledTaskSourceSchema } from "./scheduled-tasks.ts";
 
 export { MAX_MESSAGE_TEXT_BYTES, MessageTextSchema } from "./message-text.ts";
 
-export const API_VERSION = 23;
+export const API_VERSION = 24;
 export const API_VERSION_MISMATCH = "version-mismatch";
 export const CLIENT_HEARTBEAT_INTERVAL_MS = 10_000;
 export const DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS = 30;
 export const DeveloperSettingsSchema = z.strictObject({ clientSessionTimeoutSeconds: z.number().int().min(20).max(300) });
 export type DeveloperSettings = z.infer<typeof DeveloperSettingsSchema>;
+export const TOKENS_PER_K = 1_000;
+export const DEFAULT_COMPRESSION_THRESHOLD = 128 * TOKENS_PER_K;
+export const MAX_COMPRESSION_K = 1024;
+export const CompressionSettingsSchema = z.strictObject({
+  thresholdTokens: z.number().int().min(TOKENS_PER_K).max(MAX_COMPRESSION_K * TOKENS_PER_K).multipleOf(TOKENS_PER_K),
+});
+export type CompressionSettings = z.infer<typeof CompressionSettingsSchema>;
 export const ContextUsageSchema = z.enum(["session-chat", "persistent-chat", "scheduled-task"]);
 export const ContextItemIdSchema = z.string().max(128).regex(/^[a-z][a-z0-9.-]*$/);
 export const ContextCatalogKindSchema = z.enum(["system-prompt", "conversation-history", "user-prefix", "tool"]);

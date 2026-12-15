@@ -2,7 +2,7 @@ import { z } from "zod";
 import { RunIdSchema } from "../api/contracts.ts";
 import type { DeveloperSettings, ModelSettings, ModelPolicyInput, ModelPolicy, ModelUsage, ModelUsageInput, Conversation, ConversationDetail, ExecutionSnapshot, PersistentChatDetail, PersistentChatSubmission, ProviderDetails, ProviderInput, ProviderTestInput, RunSubmission, ServerInfo, SubmitMessage } from "../api/contracts.ts";
 import type { SystemPromptInput, ContextCatalogEdit, ContextCatalogItem, ContextPreview, ContextPreviewInput, ContextProfile, ContextSelection, ContextUsage } from "../api/contracts.ts";
-import type { ModelRequestDetail, ModelRequestGroup, ModelRequestScope } from "../api/contracts.ts";
+import type { CompressionSettings, ModelRequestDetail, ModelRequestGroup, ModelRequestScope, TokenCounts } from "../api/contracts.ts";
 import type { ScheduledTaskPlan, ScheduledTaskPlanInput, ScheduledTaskPlanPage, ScheduledTaskPlanQuery, ScheduledTaskRun, ScheduledTaskRunPage, ScheduledTaskRunQuery, ScheduledTaskSummary, ScheduledTaskUpcoming } from "../api/scheduled-tasks.ts";
 
 export interface ConnectionInput { baseUrl: string; token: string }
@@ -27,6 +27,8 @@ export interface DesktopBridge {
   info(): Promise<BridgeResult<ServerInfo>>;
   developerSettings(): Promise<BridgeResult<DeveloperSettings>>;
   saveDeveloperSettings(input: DeveloperSettings): Promise<BridgeResult<DeveloperSettings>>;
+  compressionSettings(): Promise<BridgeResult<CompressionSettings>>;
+  saveCompressionSettings(input: CompressionSettings): Promise<BridgeResult<CompressionSettings>>;
   contextCatalog(): Promise<BridgeResult<ContextCatalogItem[]>>;
   createSystemPrompt(input: SystemPromptInput): Promise<BridgeResult<ContextCatalogItem>>;
   deleteSystemPrompt(id: string): Promise<BridgeResult<Record<string, never>>>;
@@ -46,6 +48,7 @@ export interface DesktopBridge {
   conversations(): Promise<BridgeResult<Conversation[]>>;
   createConversation(): Promise<BridgeResult<Conversation>>;
   conversation(id: string): Promise<BridgeResult<ConversationDetail>>;
+  latestRequestUsage(scope: ModelRequestScope): Promise<BridgeResult<TokenCounts | null>>;
   requestRecords(scope: ModelRequestScope): Promise<BridgeResult<ModelRequestGroup[]>>;
   requestRecord(scope: ModelRequestScope, id: string): Promise<BridgeResult<ModelRequestDetail>>;
   scheduledTaskSummary(): Promise<BridgeResult<ScheduledTaskSummary>>;

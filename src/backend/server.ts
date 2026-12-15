@@ -3,13 +3,14 @@ import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { ApplicationError } from "../api/application-error.ts";
 import { SystemPromptInputSchema, ContextCatalogEditSchema, ContextCatalogKindSchema, ContextCatalogOrderSchema, ContextItemIdSchema, ContextPreviewInputSchema, ContextSelectionSchema, ContextUsageSchema, ConversationSchema, RunIdSchema } from "../api/contracts.ts";
-import { API_VERSION, API_VERSION_MISMATCH, CLIENT_SESSION_HEADER, ClientSessionInputSchema, DeveloperSettingsSchema, MAX_MESSAGE_TEXT_BYTES, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
+import { API_VERSION, API_VERSION_MISMATCH, CLIENT_SESSION_HEADER, ClientSessionInputSchema, CompressionSettingsSchema, DeveloperSettingsSchema, MAX_MESSAGE_TEXT_BYTES, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
 import { ContextConfigurationError, type ContextService } from "../context/index.ts";
 import { ClientSessions, ClientSessionError } from "./client-sessions.ts";
 import { ProviderError, ModelConfigurationError, type ModelConfiguration } from "../provider/index.ts";
 import type { PersistentChatService } from "../persistent-chat/index.ts";
 import type { RunService } from "../runs/index.ts";
 import type { ScheduledTaskService } from "../scheduled-tasks/index.ts";
+import type { CompressionSettingsStore } from "../storage/index.ts";
 import { scheduledTaskRoute } from "./scheduled-task-routes.ts";
 import { previewContext } from "./context-preview.ts";
 
@@ -42,6 +43,7 @@ async function body(request: IncomingMessage, limit = bodyLimits.standard): Prom
 export function createBackendServer(options: {
   token: string; service: RunService; persistentChat: PersistentChatService; models: ModelConfiguration; context: ContextService; sessions?: ClientSessions;
   scheduledTasks?: ScheduledTaskService;
+  compressionSettings?: CompressionSettingsStore;
 }) {
   if (options.token.length < 24) throw new Error("Backend token must contain at least 24 characters");
   const { service, persistentChat, models, context } = options;
@@ -89,6 +91,14 @@ export function createBackendServer(options: {
       if (parts.length === 3 && parts[2] === "developer-settings") {
         if (method === "GET") return json(200, sessions.developerSettings());
         if (method === "PUT") return json(200, await sessions.saveDeveloperSettings(DeveloperSettingsSchema.parse(await readBody())));
+      }
+      if (parts.length === 3 && parts[2] === "compression-settings" && options.compressionSettings) {
+        if (method === "GET") return json(200, await options.compressionSettings.load());
+        if (method === "PUT") {
+          const settings = CompressionSettingsSchema.parse(await readBody());
+          await options.compressionSettings.save(settings);
+          return json(200, settings);
+        }
       }
       if (method === "GET" && parts.length === 3 && parts[2] === "info") {
         const chat = models.effectivePolicy("chat");
@@ -166,6 +176,7 @@ export function createBackendServer(options: {
         if (parts[4] === "request-records" && method === "GET") {
           const id = ConversationSchema.shape.id.parse(parts[3]);
           if (parts.length === 5) return json(200, service.requestRecords(id));
+          if (parts.length === 6 && parts[5] === "latest-usage") return json(200, service.latestRequestUsage(id));
           if (parts.length === 6) return json(200, service.requestRecord(id, RunIdSchema.parse(parts[5])));
         }
       }
@@ -177,6 +188,7 @@ export function createBackendServer(options: {
         }
         if (parts[3] === "request-records" && method === "GET") {
           if (parts.length === 4) return json(200, persistentChat.requestRecords());
+          if (parts.length === 5 && parts[4] === "latest-usage") return json(200, persistentChat.latestRequestUsage());
           if (parts.length === 5) return json(200, persistentChat.requestRecord(RunIdSchema.parse(parts[4])));
         }
       }

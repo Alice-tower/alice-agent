@@ -1,10 +1,15 @@
-import type { Conversation, ConversationDetail, ModelRequestDetail, ModelRequestGroup, PersistentChatDetail, RunSnapshot, SubmitMessage, UserMessagePrefix } from "../api/contracts.ts";
+import type { CompressionSettings, Conversation, ConversationDetail, ModelRequestDetail, ModelRequestGroup, PersistentChatDetail, RunSnapshot, SubmitMessage, TokenCounts, UserMessagePrefix } from "../api/contracts.ts";
 import type { ContextHistory } from "../context/index.ts";
 import type { ProviderMessage } from "../provider/index.ts";
 import type { ExecutionRecord, RunPersistence } from "../run-execution/index.ts";
 
 export type RunRecord = ExecutionRecord<RunSnapshot>;
 type ChatRunStatus = "idle" | "running" | "cancelling";
+
+export interface CompressionSettingsStore {
+  load(): Promise<CompressionSettings>;
+  save(settings: CompressionSettings): Promise<void>;
+}
 
 export interface ChatStore extends RunPersistence<RunSnapshot> {
   createConversation(): Conversation;
@@ -13,6 +18,7 @@ export interface ChatStore extends RunPersistence<RunSnapshot> {
   history(id: string): ProviderMessage[];
   contextHistory(id: string): ContextHistory;
   latestInputAt(id: string): number | undefined;
+  latestRequestUsage(id: string): TokenCounts | null;
   requestRecords(id: string): ModelRequestGroup[];
   requestRecord(id: string, recordId: string): ModelRequestDetail | undefined;
   runStatus(conversationId: string): ChatRunStatus | undefined;
@@ -26,6 +32,7 @@ export interface PersistentChatStore extends RunPersistence {
   history(): ProviderMessage[];
   contextHistory(): ContextHistory;
   latestInputAt(): number | undefined;
+  latestRequestUsage(): TokenCounts | null;
   requestRecords(): ModelRequestGroup[];
   requestRecord(recordId: string): ModelRequestDetail | undefined;
   runStatus(): ChatRunStatus | undefined;

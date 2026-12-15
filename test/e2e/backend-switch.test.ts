@@ -29,15 +29,24 @@ test("a delayed request from the previous backend cannot overwrite the current w
     let backend='A',lists=0,holdConnect=false;ipcRenderer.on('test:hold-connect',()=>{holdConnect=true});
     const ok=value=>({ok:true,value});
     const conversation=id=>({id,title:'Backend-'+id,createdAt:0,updatedAt:0});
+    const run={id:'1',requestId:'test',providerId:'mock',model:'mock',status:'completed',turns:1,createdAt:1,updatedAt:2,finishedAt:2,content:[]};
+    const releaseA=()=>new Promise(resolve=>ipcRenderer.once('test:release',resolve));
     const info={version:${API_VERSION},chatPolicy:{id:'00000000-0000-4000-8000-000000000001',name:'Test policy'},persistentChatPolicy:null,tools:[]};
     contextBridge.exposeInMainWorld('alice',{
       settings:async()=>ok({baseUrl:'http://localhost:4001',configured:true}),restore:async()=>ok({status:'connected',info}),
       connect:async()=>{backend='B';if(holdConnect){holdConnect=false;await new Promise(resolve=>ipcRenderer.once('test:release',resolve))}return ok({status:'connected',info})},models:async()=>ok([{id:'model',name:'model'}]),
       conversations:async()=>{const captured=backend;if(++lists===2)await new Promise(resolve=>ipcRenderer.once('test:release',resolve));return ok([conversation(captured)])},
-      conversation:async id=>id===backend?ok({conversation:conversation(backend),messages:[],runs:[]}):{ok:false,error:'not found'},
+      conversation:async id=>id===backend?ok({conversation:conversation(backend),messages:[],runs:[{...run,conversationId:id}]}):{ok:false,error:'not found'},
+      compressionSettings:async()=>{const id=backend;if(id==='A')await releaseA();return ok({thresholdTokens:id==='A'?128000:64000})},
+      latestRequestUsage:async id=>{
+        if(id==='A')await releaseA();
+        return ok({inputTokens:40000,outputTokens:1600,totalTokens:null,cachedInputTokens:id==='A'?0:34400,reasoningTokens:null});
+      },
       createConversation:async()=>ok(conversation('new-A')),watch:async()=>ok(),onRun:()=>()=>{},onConnection:handler=>{const listener=(_event,value)=>handler(value);ipcRenderer.on('test:connection',listener);return()=>ipcRenderer.removeListener('test:connection',listener)}
     });`);
   await page.getByTestId("conversation-list").getByText("Backend-A", { exact: true }).waitFor();
+  await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
+  assert.equal(await page.getByTestId("context-count").innerText(), "— / —");
   await page.getByTestId("new-conversation").click();
   await page.getByTestId("open-settings").click();
   await page.getByTestId("settings-dialog").waitFor({ state: "visible" });
@@ -46,8 +55,20 @@ test("a delayed request from the previous backend cannot overwrite the current w
   await page.getByTestId("access-token").fill("test-token");
   await page.getByTestId("connect").click();
   await page.getByTestId("conversation-list").getByText("Backend-B", { exact: true }).waitFor();
+  await page.getByTestId("context-count").filter({ hasText: "41.6K / 64K" }).waitFor();
   await app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0]!.webContents.send("test:release"); });
   await page.waitForTimeout(100);
+  assert.equal(await page.getByTestId("context-count").innerText(), "41.6K / 64K");
+  assert.equal(await page.getByTestId("context-percent").innerText(), "65%");
+  assert.equal(await page.getByTestId("context-cache-rate").innerText(), "86%");
+  const statusBar = page.getByTestId("context-status");
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setSize(840, 620));
+  await statusBar.locator("summary").click();
+  await statusBar.getByText("距阈值 22,400").waitFor();
+  assert.ok(await statusBar.evaluate(node => node.scrollWidth <= node.clientWidth && node.getBoundingClientRect().bottom <= innerHeight));
+  assert.deepEqual(await statusBar.locator(".context-meter i").evaluateAll(parts =>
+    parts.map(part => getComputedStyle(part).getPropertyValue("--fill"))), ["100%", "100%", "60%", "0%"]);
+  await page.locator(".composer-area").screenshot({ path: resolve("tmp/screenshots/alice-context-compact.png") });
   const sidebar = await page.getByTestId("conversation-list").innerText();
   assert.match(sidebar, /Backend-B/);
   assert.doesNotMatch(sidebar, /Backend-A/);
@@ -65,6 +86,7 @@ test("a delayed request from the previous backend cannot overwrite the current w
   await page.waitForTimeout(100);
   assert.equal(await page.locator("dialog[open]").count(), 1);
   assert.ok(!await page.getByTestId("workspace").isVisible());
+  assert.equal(await statusBar.evaluate(node => node.hasAttribute("open")), false);
   assert.equal(await page.getByTestId("conversation-list").locator("button").count(), 0);
 });
 
@@ -78,6 +100,8 @@ test("desktop retries unconfirmed submissions and clears confirmed retry IDs", {
     const snapshot = { id: '1', requestId: 'ordinary', conversationId: ordinary.id, providerId: 'mock', model: 'mock', turns: 0, createdAt: 1, updatedAt: 1, content: [] };
     let ordinaryRun = { ...snapshot, status: 'running' };
     let lists = 0;
+    let holdUsage = true;
+    ipcRenderer.once('test:release-list', () => { holdUsage = false; });
     const submitted = [];
     const accepted = new Map();
     contextBridge.exposeInMainWorld('submissionTest', { submitted: () => submitted, listCount: () => lists });
@@ -92,6 +116,12 @@ test("desktop retries unconfirmed submissions and clears confirmed retry IDs", {
         return ok([ordinary]);
       },
       conversation: async () => ok({ conversation: ordinary, messages: [], runs: [ordinaryRun] }),
+      compressionSettings: async () => ok({ thresholdTokens: 128000 }),
+      latestRequestUsage: async scope => {
+        if (scope === 'persistent-chat') return ok({ inputTokens: null, outputTokens: null, totalTokens: null, cachedInputTokens: null, reasoningTokens: null });
+        if (holdUsage) await waitFor('test:release-list');
+        return ok({ inputTokens: 600, outputTokens: 400, totalTokens: 1000, cachedInputTokens: 0, reasoningTokens: null });
+      },
       persistentChat: async () => ok({ entries: [...accepted.values()] }),
       submitPersistentChat: async input => {
         const attempt = submitted.push(input);
@@ -134,18 +164,30 @@ test("desktop retries unconfirmed submissions and clears confirmed retry IDs", {
   await page.waitForFunction(() => (window as unknown as { submissionTest: { listCount(): number } }).submissionTest.listCount() === 2);
   await pin.click();
   await page.getByRole("heading", { name: "常驻对话", exact: true }).waitFor();
+  const example = messages.locator(".example");
+  await example.click();
+  assert.equal(await editor.inputValue(), await example.innerText());
+  assert.ok(await editor.evaluate(input => input === document.activeElement));
+  await editor.fill("第一行");
+  await editor.press("Shift+Enter");
+  assert.equal(await editor.inputValue(), "第一行\n");
   await editor.fill("执行一次");
-  await send.click();
+  await editor.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+  assert.deepEqual(await requests(), []);
+  await editor.press("Enter");
   await waitForSubmit(1);
   await sendSignal("test:release-list");
   const refreshedOrdinary = sidebar.getByRole("button", { name: /已刷新普通会话/ });
   await refreshedOrdinary.waitFor();
   assert.ok(await refreshedOrdinary.isDisabled());
+  assert.equal(await page.getByTestId("context-count").innerText(), "0K / 128K");
   await sendSignal("test:release-submit");
   await lost.waitFor();
 
   await refreshedOrdinary.click();
   await page.getByRole("heading", { name: "普通会话", exact: true }).waitFor();
+  await page.getByTestId("context-count").filter({ hasText: "1K / 128K" }).waitFor();
+  assert.equal(await page.getByTestId("context-cache-rate").innerText(), "0%");
   await pin.click();
   await page.getByRole("heading", { name: "常驻对话", exact: true }).waitFor();
   assert.equal(await editor.inputValue(), "执行一次");
@@ -154,6 +196,8 @@ test("desktop retries unconfirmed submissions and clears confirmed retry IDs", {
   await waitForSubmit(2);
   await sendSignal("test:release-submit");
   await messages.getByText("执行一次", { exact: true }).waitFor();
+  await page.getByTestId("context-count").filter({ hasText: "— / 128K" }).waitFor();
+  assert.equal(await page.getByTestId("context-cache-rate").innerText(), "—");
   const submitted = await requests();
   assert.deepEqual(submitted, [submitted[0], submitted[0]]);
   assert.equal(await messages.locator(".message.user").count(), 1);
@@ -202,6 +246,8 @@ test("desktop tracks an accepted run while its history refresh is pending or fai
       settings: async () => ok({ baseUrl: 'http://localhost:4001', configured: true }),
       restore: async () => ok({ status: 'connected', info }),
       conversations: async () => ok([conversation]),
+      compressionSettings: async () => ok({ thresholdTokens: 128000 }),
+      latestRequestUsage: async () => ok(null),
       conversation: async () => {
         if (!run) return ok({ conversation, messages: [], runs: [] });
         if (run.status === 'running') { historyRequested = true; return history; }

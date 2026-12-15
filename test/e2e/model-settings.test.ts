@@ -59,6 +59,7 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   const backend = await startBackend();
   // Inject read/write failures between the real desktop and backend, without mocking the bridge.
   let failSettingsRefresh = false;
+  let failCompressionRead = true;
   let failInfoRefresh = false;
   let failMutation = false;
   let infoRequests = 0;
@@ -70,7 +71,7 @@ test("desktop manages backend developer options, suppliers, reusable model polic
     { id: "gemini-4-argon", name: "Gemini 4 Argon" },
   ];
   const apiPath = `/api/v${API_VERSION}`;
-  const settingsMutation = new RegExp(`^${apiPath}/(providers|model-policies|model-usages|developer-settings)(?:/|$)`);
+  const settingsMutation = new RegExp(`^${apiPath}/(providers|model-policies|model-usages|developer-settings|compression-settings)(?:/|$)`);
   const proxy = createServer((request, response) => {
     if (mockVertexDiscovery && request.method === "POST" && (request.url === `${apiPath}/providers/test` ||
       request.url === `${apiPath}/providers/${vertexProviderId}/test`)) {
@@ -85,11 +86,14 @@ test("desktop manages backend developer options, suppliers, reusable model polic
       return;
     }
     const settingsRead = request.method === "GET" && request.url === `${apiPath}/model-settings`;
+    const compressionRead = request.method === "GET" && request.url === `${apiPath}/compression-settings`;
     const infoRead = request.method === "GET" && request.url === `${apiPath}/info`;
     const mutation = request.method !== "GET" && settingsMutation.test(request.url ?? "");
     if (infoRead) infoRequests++;
-    if ((settingsRead && failSettingsRefresh) || (infoRead && failInfoRefresh) || (mutation && failMutation)) {
+    if ((settingsRead && failSettingsRefresh) || (compressionRead && failCompressionRead)
+      || (infoRead && failInfoRefresh) || (mutation && failMutation)) {
       if (settingsRead) failSettingsRefresh = false;
+      if (compressionRead) failCompressionRead = false;
       if (infoRead) failInfoRefresh = false;
       if (mutation) failMutation = false;
       request.resume();
@@ -151,6 +155,43 @@ test("desktop manages backend developer options, suppliers, reusable model polic
     await page.getByTestId("save-provider").click(); await page.getByTestId("provider-form").waitFor({ state: "hidden" }); await idle();
   };
   await page.getByTestId("open-settings").click();
+  const compressionTab = page.getByRole("navigation", { name: "设置分类" }).getByRole("button", { name: "压缩", exact: true });
+  await compressionTab.click();
+  const threshold = page.getByTestId("compression-threshold");
+  const slider = page.getByTestId("compression-slider");
+  const saveCompression = page.getByTestId("save-compression-settings");
+  await page.getByTestId("compression-feedback").filter({ hasText: "503" }).waitFor();
+  assert.ok(await threshold.isDisabled());
+  assert.ok(await saveCompression.isDisabled());
+  assert.equal(await page.getByTestId("context-count").textContent(), "0K / —");
+  await page.getByRole("button", { name: "重新读取", exact: true }).click();
+  await page.waitForFunction(() => !document.querySelector<HTMLInputElement>("#compression-threshold")?.disabled);
+  assert.equal(await page.getByTestId("context-count").textContent(), "0K / 128K");
+  assert.equal(await threshold.inputValue(), "128");
+  await slider.press("ArrowRight");
+  assert.equal(await threshold.inputValue(), "129");
+  for (const value of ["", "0", "2.5", "1025"]) {
+    await threshold.fill(value);
+    assert.equal(await threshold.evaluate(input => (input as HTMLInputElement).checkValidity()), false);
+  }
+  await threshold.fill("256");
+  assert.equal(await slider.inputValue(), "256");
+  failMutation = true;
+  await saveCompression.click(); await idle();
+  assert.match(await page.getByTestId("compression-feedback").innerText(), /503/);
+  assert.equal(await threshold.inputValue(), "256");
+  assert.equal(await page.getByTestId("context-count").textContent(), "0K / 128K");
+  await assert.rejects(() => readFile(resolve(directory, "compression-settings.json"), "utf8"), { code: "ENOENT" });
+  await saveCompression.click(); await idle();
+  assert.match(await page.getByTestId("compression-feedback").innerText(), /已保存/);
+  assert.equal(await page.getByTestId("context-count").textContent(), "0K / 256K");
+  assert.deepEqual(JSON.parse(await readFile(resolve(directory, "compression-settings.json"), "utf8")), { thresholdTokens: 256000 });
+  await page.screenshot({ path: resolve(directory, "compression-settings.png") });
+  await threshold.fill("64");
+  await page.getByTestId("close-settings").click(); await page.getByTestId("open-settings").click();
+  await compressionTab.click();
+  assert.equal(await threshold.inputValue(), "256");
+  assert.equal(await slider.inputValue(), "256");
   const openDeveloper = async () => {
     await page.getByRole("navigation", { name: "设置分类" }).getByRole("button", { name: "开发者选项", exact: true }).click();
     await page.waitForFunction(() => !document.querySelector<HTMLInputElement>("#client-session-timeout")?.disabled);
@@ -698,6 +739,7 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   t.after(() => restoredClient.close());
   assert.equal((await restoredClient.connect()).status, "connected");
   assert.deepEqual(await restoredClient.developerSettings(), { clientSessionTimeoutSeconds: 45 });
+  assert.deepEqual(await restoredClient.compressionSettings(), { thresholdTokens: 256000 });
   const restored = await restoredClient.modelSettings();
   assert.equal(restored.providers.length, 3); assert.equal(restored.policies.length, 3);
   assert.deepEqual(restored.providers.find(provider => provider.id === vertex.id), vertex);

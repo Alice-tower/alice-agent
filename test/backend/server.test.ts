@@ -757,6 +757,8 @@ test("all business endpoints require a live client session, and a second connect
   });
   for (const [path, method, body] of [
     ["/info", "GET"], ["/model-settings", "GET"], ["/providers", "POST", {}],
+    ["/compression-settings", "GET"], ["/compression-settings", "PUT", { thresholdTokens: 64000 }],
+    ["/persistent-chat/request-records/latest-usage", "GET"], [`/conversations/${randomUUID()}/request-records/latest-usage`, "GET"],
     ["/conversations", "POST", {}], [`/runs/${randomUUID()}`, "GET"], [`/runs/${randomUUID()}/cancel`, "POST", {}],
     ["/persistent-chat", "GET"], ["/persistent-chat/messages", "POST", {}],
     [`/persistent-chat/runs/${randomUUID()}`, "GET"], [`/persistent-chat/runs/${randomUUID()}/cancel`, "POST", {}],

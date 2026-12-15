@@ -63,6 +63,7 @@ export class SqliteChatStore implements ChatStore {
     return this.#events(id).latestInputAt();
   }
 
+  latestRequestUsage(id: string) { return this.#events(id).latestRequestUsage(); }
   requestRecords(id: string) { return this.#events(id).requestRecords(); }
   requestRecord(id: string, recordId: string) { return this.#events(id).requestRecord(recordId); }
   saveModelRequest(run: RunRecord, record: ModelRequestRecord) { return this.#events(run.conversationId).saveModelRequest(run, record); }

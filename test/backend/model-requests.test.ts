@@ -67,6 +67,9 @@ test("request records correlate real payloads and assembly decisions with the sc
   assert.equal((await client.connect()).status, "connected");
   const conversation = await client.createConversation();
   const other = await client.createConversation();
+  assert.equal(await client.latestRequestUsage(conversation.id), null);
+  assert.equal(await client.latestRequestUsage("persistent-chat"), null);
+  await assert.rejects(client.latestRequestUsage(randomUUID()), /内容已不存在/);
   const input = { requestId: randomUUID(), text: "查时钟" };
   const ordinary = await client.submit(conversation.id, input);
   let liveUsage: RunUsage | undefined;
@@ -89,6 +92,10 @@ test("request records correlate real payloads and assembly decisions with the sc
   assert.equal(persistentChat.run(persistent.id).status, "completed");
   assert.equal(ordinary.id, persistent.id);
   assert.deepEqual((await client.persistentChat()).entries[0]?.run.usage, { ...missingCounts, requestCount: 1, partial: [] });
+  const lastUsage = { inputTokens: 1200, outputTokens: 100, totalTokens: 1300, cachedInputTokens: 0, reasoningTokens: 30 };
+  assert.deepEqual(await client.latestRequestUsage(conversation.id), lastUsage);
+  assert.deepEqual(await client.latestRequestUsage("persistent-chat"), missingCounts);
+  assert.equal(await client.latestRequestUsage(other.id), null);
 
   context.editCatalogItem("rule.message-time", { displayName: "修改后的名称" });
   await context.saveProfile("session-chat", { items: { "rule.history": true, "rule.message-time": 4 } });
@@ -143,6 +150,7 @@ test("request records correlate real payloads and assembly decisions with the sc
   assert.ok(failedRequest);
   const savedFailure = await client.requestRecord(conversation.id, failedRequest.id);
   assert.equal(savedFailure.status, "failed");
+  assert.deepEqual(await client.latestRequestUsage(conversation.id), lastUsage);
   assert.deepEqual(service.run(rejected.id).usage, { ...missingCounts, requestCount: 1, partial: [] });
   assert.equal(savedFailure.runId, rejected.id);
   assert.equal(savedFailure.request.body, modelRequests()[3]?.rawBody);
@@ -204,6 +212,7 @@ test("each model send stores its own reported counters and terminal status", { t
     const first = input();
     const run = service.submit(id, first);
     assert.equal(await waitForRun(service, run.id), "completed");
+    assert.deepEqual(service.latestRequestUsage(id), { ...missingCounts, inputTokens: 32, outputTokens: 2, cachedInputTokens: 0 });
     assert.deepEqual(service.run(run.id).usage, {
       requestCount: 2, inputTokens: 52, outputTokens: 8, totalTokens: 26, cachedInputTokens: 8, reasoningTokens: 3,
       partial: ["totalTokens", "reasoningTokens"],
@@ -211,13 +220,17 @@ test("each model send stores its own reported counters and terminal status", { t
     assert.equal(service.submit(id, first).id, run.id);
     assert.equal(await waitForRun(persistent, persistent.submit(input()).id), "completed");
     assert.equal(await waitForRun(service, service.submit(id, input()).id), "limited");
+    const limited = { ...missingCounts, inputTokens: 3, outputTokens: 4, totalTokens: 7 };
+    assert.deepEqual(service.latestRequestUsage(id), limited);
     assert.equal(await waitForRun(service, service.submit(id, input()).id), "failed");
     const cancelled = service.submit(id, input());
     await pending.promise;
+    assert.deepEqual(service.latestRequestUsage(id), limited);
     assert.equal(service.requestRecords(id)[0]?.requests[0]?.status, "running");
     assert.equal(service.run(cancelled.id).usage, undefined);
     service.cancel(cancelled.id);
     assert.equal(await waitForRun(service, cancelled.id), "cancelled");
+    assert.deepEqual(service.latestRequestUsage(id), limited);
     assert.equal(service.requestRecords(id)[0]?.requests[0]?.status, "cancelled");
     assert.equal(service.conversation(id).runs.find(run => run.status === "failed")?.usage?.totalTokens, 3);
     persistent.submit(input());
@@ -275,6 +288,7 @@ test("unsafe token counts and sums do not block task history or request details"
     const result = chat.finishRun({ ...run, status: "completed", finishedAt: 30, updatedAt: 30 });
     assert.deepEqual(result.usage, { ...missingCounts, requestCount: 2, outputTokens: 2, cachedInputTokens: 0, partial: [] });
     assert.deepEqual(chat.entries()[0]?.run.usage, result.usage);
+    assert.deepEqual(chat.latestRequestUsage(), { ...missingCounts, inputTokens: 2, outputTokens: 1, totalTokens: 3, cachedInputTokens: 0 });
     const requests = chat.requestRecords()[0]?.requests;
     assert.deepEqual(requests?.map(r => [r.inputTokens, r.totalTokens]), [[Number.MAX_SAFE_INTEGER, null], [2, 3]]);
     const first = requests?.[0];
@@ -308,6 +322,7 @@ test("v12 migration keeps request IDs, payloads and policy references without in
       id: "57", runId: run.id, ...record, ...missingCounts, status: "unknown", finishedAt: null,
     });
     assert.equal(upgraded.persistentChat.requestRecords()[0]?.inputPreview, "旧对话");
+    assert.deepEqual(upgraded.persistentChat.latestRequestUsage(), missingCounts);
     const finish = upgraded.persistentChat.saveModelRequest(run, record);
     finish({ status: "completed", finishedAt: 50, usage: { totalTokens: 42 } });
     assert.deepEqual(upgraded.persistentChat.run(run.id)?.usage, {
@@ -357,6 +372,7 @@ test("SQLite upgrades v8 and retains all sends but only the newest 200 details a
     assert.deepEqual(storage.chat.requestRecords(conversation.id), []);
     assert.equal(storage.chat.requestRecord(conversation.id, oldest.id), undefined);
     assert.equal(storage.persistentChat.requestRecords()[0]?.requests.length, 200);
+    assert.deepEqual(storage.persistentChat.latestRequestUsage(), { ...missingCounts, totalTokens: 198 });
     finishOldest({ status: "completed", finishedAt: 30, usage: { totalTokens: 999 } });
     finishOldest({ status: "failed", finishedAt: 40 });
     assert.deepEqual(storage.chat.history(conversation.id), [{ role: "user", content: "普通消息" }]);
@@ -364,6 +380,8 @@ test("SQLite upgrades v8 and retains all sends but only the newest 200 details a
 
   const reopened = openSqliteStorage(path);
   try {
+    assert.deepEqual(reopened.chat.latestRequestUsage(conversation.id), { ...missingCounts, totalTokens: 999 });
+    assert.deepEqual(reopened.persistentChat.latestRequestUsage(), { ...missingCounts, totalTokens: 198 });
     assert.deepEqual(reopened.chat.conversation(conversation.id)?.runs[0]?.usage, {
       ...missingCounts, requestCount: 1, totalTokens: 999, partial: [],
     });

@@ -272,6 +272,7 @@ export class SqliteChatEvents {
     return row && z.number().int().parse(row.created_at);
   }
 
+  latestRequestUsage() { return this.#modelRequests.latestUsage(); }
   requestRecords() { return this.#modelRequests.list(); }
   requestRecord(id: string) { return this.#modelRequests.detail(id); }
   saveModelRequest(run: ExecutionRecord, record: ModelRequestRecord) { return this.#modelRequests.save(run.id, record); }

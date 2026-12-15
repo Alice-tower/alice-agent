@@ -12,12 +12,13 @@ const tokenColumns: Record<keyof TokenCounts, string> = {
   cachedInputTokens: "cached_input_tokens", reasoningTokens: "reasoning_tokens",
 };
 const tokenKeys = TokenCountsSchema.keyof().options;
+const tokenFields = tokenKeys.map(key => {
+  const column = `record.${tokenColumns[key]}`;
+  return `CASE WHEN ${column} <= ${Number.MAX_SAFE_INTEGER} THEN ${column} END AS ${key}`;
+}).join(", ");
 const summaryFields = `CAST(record.id AS TEXT) AS id, CAST(record.run_id AS TEXT) AS runId,
   record.turn, record.created_at AS createdAt, record.model, record.status, record.finished_at AS finishedAt,
-  ${tokenKeys.map(key => {
-    const column = `record.${tokenColumns[key]}`;
-    return `CASE WHEN ${column} <= ${Number.MAX_SAFE_INTEGER} THEN ${column} END AS ${key}`;
-  }).join(", ")}`;
+  ${tokenFields}`;
 const usageFields = tokenKeys.map(key => {
   const column = tokenColumns[key];
   // Even safe individual counts can overflow node:sqlite's integer reader when added.
@@ -128,6 +129,16 @@ export class SqliteModelRequests {
       usages.set(id, { ...usage, partial });
     }
     return usages;
+  }
+
+  latestUsage(): TokenCounts | null {
+    // A scope runs serially. Use the (scope, run_id, turn) index, breaking retry ties by send ID.
+    const row = this.#db.prepare(`
+      SELECT ${tokenFields} FROM model_request_records AS record
+      WHERE scope=? AND status IN ('completed', 'limited', 'unknown')
+      ORDER BY run_id DESC, turn DESC, id DESC LIMIT 1
+    `).get(this.#scope);
+    return row ? TokenCountsSchema.parse(row) : null;
   }
 
   list(): ModelRequestGroup[] {

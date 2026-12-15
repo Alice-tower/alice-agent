@@ -35,8 +35,13 @@ export class RunService {
     return conversation;
   }
 
+  latestRequestUsage(id: string) {
+    if (!this.hasConversation(id)) throw new ApplicationError(404, "not-found", "对话不存在。");
+    return this.#store.latestRequestUsage(id);
+  }
+
   requestRecords(id: string) {
-    if (this.#store.runStatus(id) === undefined) throw new ApplicationError(404, "not-found", "对话不存在。");
+    if (!this.hasConversation(id)) throw new ApplicationError(404, "not-found", "对话不存在。");
     return this.#store.requestRecords(id);
   }
 

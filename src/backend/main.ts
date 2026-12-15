@@ -5,7 +5,7 @@ import { ContextService } from "../context/index.ts";
 import { ProviderRegistry, ModelConfiguration } from "../provider/index.ts";
 import { createPiRuntime } from "../runtime/index.ts";
 import { registerBackendTimeTool } from "../tools/index.ts";
-import { openSqliteStorage, FileContextProfileStore, FileModelConfigurationStore, FileDeveloperSettingsStore } from "../storage/index.ts";
+import { openSqliteStorage, FileCompressionSettingsStore, FileContextProfileStore, FileModelConfigurationStore, FileDeveloperSettingsStore } from "../storage/index.ts";
 import { ClientSessions } from "./client-sessions.ts";
 import { RunService } from "../runs/index.ts";
 import { PersistentChatService } from "../persistent-chat/index.ts";
@@ -46,7 +46,8 @@ const persistentChat = new PersistentChatService({ store: storage.persistentChat
 const scheduledTasks = new ScheduledTaskService({ store: storage.scheduledTasks, chats: scheduledChatAdapter(service, persistentChat) });
 const sessions = new ClientSessions(() => performance.now(), new FileDeveloperSettingsStore(resolve(dataDir, "developer-settings.json")));
 await sessions.initialize();
-const server = createBackendServer({ token, service, persistentChat, models, sessions, context, scheduledTasks });
+const compressionSettings = new FileCompressionSettingsStore(resolve(dataDir, "compression-settings.json"));
+const server = createBackendServer({ token, service, persistentChat, models, sessions, context, scheduledTasks, compressionSettings });
 let stopping = false;
 const stop = () => {
   if (stopping) return;

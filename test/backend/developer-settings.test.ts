@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { ClientSessions, ClientSessionError, type DeveloperSettingsStore } from "../../src/backend/client-sessions.ts";
-import { FileDeveloperSettingsStore, openSqliteStorage } from "../../src/storage/index.ts";
+import { FileCompressionSettingsStore, FileDeveloperSettingsStore, openSqliteStorage } from "../../src/storage/index.ts";
 import { createBackendServer } from "../../src/backend/index.ts";
 import { RunService } from "../../src/runs/index.ts";
 import { PersistentChatService } from "../../src/persistent-chat/index.ts";
@@ -17,7 +17,7 @@ import { memoryModelConfiguration } from "./model-fixture.ts";
 
 const token = "developer-settings-test-token-0123456789";
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, resource = "developer-settings") {
   const directory = resolve("tmp/developer-settings-tests", randomUUID()); await mkdir(directory, { recursive: true });
   const path = resolve(directory, "developer-settings.json"); let now = 0;
   const sessions = new ClientSessions(() => now, new FileDeveloperSettingsStore(path)); await sessions.initialize();
@@ -27,19 +27,44 @@ async function fixture(t: TestContext) {
   const runtime: AgentRuntime = { async *run() { yield { type: "done", result: { status: "completed", messages: [], turns: 0 } }; } };
   const service = new RunService({ store: storage.chat, models, context, runtime });
   const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, context, runtime });
-  const server = createBackendServer({ token, sessions, service, persistentChat, models, context });
+  const compressionSettings = new FileCompressionSettingsStore(resolve(directory, "compression-settings.json"));
+  const server = createBackendServer({ token, sessions, service, persistentChat, models, context, compressionSettings });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address(); assert.ok(address && typeof address !== "string");
   const baseUrl = `http://127.0.0.1:${address.port}`;
   const client = new BackendClient({ baseUrl, token }); const connected = await client.connect();
   assert.equal(connected.status, "connected"); if (connected.status !== "connected") throw new Error("Expected connection");
   t.after(async () => { await client.close(); await Promise.all([service.stop(), persistentChat.stop()]); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); storage.close(); });
-  const request = (method: string, body?: unknown, credential: string | undefined = connected.credential, key = token) => fetch(`${baseUrl}/api/v${API_VERSION}/developer-settings`, {
+  const request = (method: string, body?: unknown, credential: string | undefined = connected.credential, key = token) => fetch(`${baseUrl}/api/v${API_VERSION}/${resource}`, {
     method, headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json", ...(credential ? { [CLIENT_SESSION_HEADER]: credential } : {}) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  return { directory, path, sessions, client, request, credential: connected.credential, setTime: (value: number) => { now = value; } };
+  return { directory, path, sessions, client, request, compressionSettings, credential: connected.credential, setTime: (value: number) => { now = value; } };
 }
+
+test("compression thresholds use whole decimal K, persist only on success and remain separate from client settings", async t => {
+  const api = await fixture(t, "compression-settings");
+  const path = resolve(api.directory, "compression-settings.json");
+  assert.deepEqual(await api.client.compressionSettings(), { thresholdTokens: 128000 });
+  assert.equal((await api.request("GET", undefined, undefined, "wrong-token")).status, 401);
+  assert.equal((await api.request("PUT", { thresholdTokens: 4000 }, "")).status, 410);
+  for (const input of [{}, ...[0, 999, 1500, 1025000, "64000"].map(thresholdTokens => ({ thresholdTokens })), { thresholdTokens: 1000, extra: 1 }]) {
+    assert.equal((await api.request("PUT", input)).status, 400);
+  }
+  await assert.rejects(() => readFile(path), { code: "ENOENT" });
+  for (const thresholdTokens of [1000, 1024000]) {
+    assert.deepEqual(await api.client.saveCompressionSettings({ thresholdTokens }), { thresholdTokens });
+    assert.deepEqual(await new FileCompressionSettingsStore(path).load(), { thresholdTokens });
+  }
+  t.mock.method(api.compressionSettings, "save", async () => { throw new Error("disk full"); }, { times: 1 });
+  await assert.rejects(api.client.saveCompressionSettings({ thresholdTokens: 5000 }), /500/);
+  assert.deepEqual(await api.client.compressionSettings(), { thresholdTokens: 1024000 });
+  assert.deepEqual(await api.client.developerSettings(), { clientSessionTimeoutSeconds: 30 });
+  const invalid = '{"thresholdTokens":0}';
+  await writeFile(path, invalid);
+  await assert.rejects(api.client.compressionSettings(), /500/);
+  assert.equal(await readFile(path, "utf8"), invalid);
+});
 
 test("developer settings are authenticated, validated, saved on the backend, and restored after restart", async t => {
   const api = await fixture(t);

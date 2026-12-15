@@ -114,7 +114,7 @@ export class ContextSettings {
     this.#saves.clear();
     this.#profileVisible = false;
     this.#clearProfile();
-    this.discardDirectory();
+    this.discardDraft();
   }
 
   setConversationUsage(usage: ContextUsage, conversationId?: string): void {
@@ -268,6 +268,7 @@ export class ContextSettings {
     }
   }
 
-  discardDirectory() { this.#directory.discard(); }
-  loadDirectory() { return this.#directory.load(); }
+  // The settings dialog owns only the directory draft. The sidebar has a separate lifetime.
+  discardDraft() { this.#directory.discard(); }
+  load() { return this.#directory.load(); }
 }

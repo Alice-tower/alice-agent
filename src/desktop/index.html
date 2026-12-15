@@ -45,6 +45,7 @@
         <button type="button" data-section="backend" aria-controls="settings-backend" aria-current="page">后端连接</button>
         <button type="button" data-section="models" aria-controls="settings-models">模型服务</button>
         <button type="button" data-section="context" aria-controls="settings-context">上下文目录</button>
+        <button type="button" data-section="compression" aria-controls="settings-compression">压缩</button>
         <button type="button" data-section="developer" aria-controls="settings-developer">开发者选项</button>
         <details class="settings-planned-nav">
           <summary>待开放</summary>
@@ -175,6 +176,23 @@
             <span id="context-sort-status" class="context-sort-status" role="status"></span>
           </fieldset>
         </section>
+        <section id="settings-compression" aria-labelledby="settings-compression-title" hidden>
+          <div class="settings-section-heading"><h2 id="settings-compression-title" tabindex="-1">压缩</h2><p>当前后端的所有对话共用一个阈值。</p></div>
+          <form id="compression-form" class="settings-card">
+            <label for="compression-threshold">压缩阈值</label>
+            <div class="compression-controls">
+              <input id="compression-slider" data-testid="compression-slider" type="range" aria-label="压缩阈值滑动条（K）" aria-describedby="compression-hint" disabled>
+              <input id="compression-threshold" data-testid="compression-threshold" type="number" inputmode="numeric" required aria-describedby="compression-hint" disabled>
+              <span>K</span>
+            </div>
+            <p id="compression-hint" class="settings-card-description">可设置 1–1024K，1K = 1,000 Token。当前仅用于底栏显示，达到阈值后仍可发送消息，暂不自动压缩。</p>
+            <div class="dialog-actions">
+              <span id="compression-feedback" data-testid="compression-feedback" role="status"></span>
+              <button id="reload-compression-settings" class="settings-secondary" type="button" hidden>重新读取</button>
+              <button id="save-compression-settings" data-testid="save-compression-settings" class="settings-primary" type="submit" disabled>保存</button>
+            </div>
+          </form>
+        </section>
         <section id="settings-memory" aria-labelledby="settings-memory-title" hidden>
           <div class="settings-section-heading"><h2 id="settings-memory-title" tabindex="-1">记忆</h2><p>管理 Alice 长期记住的信息。</p></div>
           <div class="settings-card settings-planned"><span class="planned-badge">待开放</span><h3>让记忆可查看、可管理</h3><p>计划支持查看和管理长期记忆，并配置记忆的使用范围。</p><p>长期记忆功能尚未接入；已有会话历史由后端保存。</p></div>
@@ -220,7 +238,16 @@
         <textarea id="message-input" data-testid="message-input" rows="3" placeholder="告诉 Alice，你想做些什么…" aria-label="输入消息" disabled></textarea>
         <div class="composer-bottom"><span>Enter 发送 · Shift + Enter 换行</span><div><button id="cancel" data-testid="cancel" type="button" class="cancel-button" hidden>停止</button><button id="send" data-testid="send" type="submit" class="send-button" disabled>发送 <span>↑</span></button></div></div>
       </form>
-      <p class="footer-note">工具默认操作后端所在的机器。关闭窗口不会停止后端任务。</p>
+      <details id="context-status" class="context-status" data-testid="context-status">
+        <summary title="上次模型请求的用量，按压缩阈值计算占比">
+          <span>上下文</span>
+          <span class="context-meter" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+          <span id="context-count" data-testid="context-count"></span>
+          <span id="context-percent" data-testid="context-percent"></span>
+          <span class="context-cache">缓存命中 <span id="context-cache-rate" data-testid="context-cache-rate"></span></span>
+        </summary>
+        <div id="context-status-detail" class="context-status-detail"></div>
+      </details>
     </footer>
   </main>
   <nav id="workspace-tools" class="workspace-tools" aria-label="右侧工具">

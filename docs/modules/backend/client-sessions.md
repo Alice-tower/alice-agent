@@ -38,6 +38,6 @@
 - [开发者选项存储](../../../src/storage/developer-settings.ts)：校验并原子保存后端配置。
 - [后端接入](../../../src/backend/server.ts)：认证、请求边界与失效等待请求清理。
 - [BackendClient](../../../src/desktop/backend-client.ts)：建连重试、心跳、凭证与网络请求生命周期。
-- [桌面主进程](../../../src/desktop/main.ts) 与 [界面](../../../src/desktop/renderer.ts)：连接切换、占用选择、失效清理和重新初始化。
+- [桌面主进程](../../../src/desktop/main.ts) 负责连接切换，[连接面板](../../../src/desktop/connection-panel.ts) 处理占用选择与重新连接，[界面入口](../../../src/desktop/renderer.ts) 清理和初始化工作区。
 
 验证见 [会话测试](../../../test/backend/client-sessions.test.ts)、[后端接入测试](../../../test/backend/server.test.ts)、[客户端测试](../../../test/desktop/backend-client.test.ts) 和 [双客户端桌面测试](../../../test/e2e/client-session.test.ts)。

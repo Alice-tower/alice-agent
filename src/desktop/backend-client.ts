@@ -4,12 +4,12 @@ import {
   ConversationDetailSchema, ConversationSchema, ConversationsSchema, ErrorResponseSchema, ExecutionSnapshotSchema, isRunActive, PersistentChatDetailSchema,
   ModelsSchema, ModelSettingsSchema, ModelPolicyInputSchema, ModelPolicySchema, ModelUsageInputSchema, ProviderInputSchema, ProviderTestInputSchema, ProviderDetailsSchema, ProviderListSchema, RunSchema, ServerInfoSchema, SubmitMessageSchema,
   SystemPromptInputSchema, ContextCatalogEditSchema, ContextCatalogItemSchema, ContextCatalogKindSchema, ContextCatalogOrderSchema, ContextPreviewInputSchema, ContextPreviewSchema, ContextProfileSchema, ContextSelectionSchema,
-  ModelRequestDetailSchema, ModelRequestGroupsSchema,
+  CompressionSettingsSchema, ModelRequestDetailSchema, ModelRequestGroupsSchema, TokenCountsSchema,
   PersistentChatSubmissionSchema, RunSubmissionSchema,
 } from "../api/contracts.ts";
 import type { ClientSessionResult, DeveloperSettings, ExecutionSnapshot, ModelPolicyInput, ModelUsage, ModelUsageInput, ProviderInput, ProviderTestInput, SubmitMessage } from "../api/contracts.ts";
 import type { SystemPromptInput, ContextCatalogEdit, ContextCatalogItem, ContextPreviewInput, ContextSelection, ContextUsage } from "../api/contracts.ts";
-import type { ModelRequestScope } from "../api/contracts.ts";
+import type { CompressionSettings, ModelRequestScope } from "../api/contracts.ts";
 import { ScheduledTaskPlanPageSchema, ScheduledTaskPlanSchema, ScheduledTaskRunPageSchema, ScheduledTaskRunSchema, ScheduledTaskSummarySchema, ScheduledTaskUpcomingSchema } from "../api/scheduled-tasks.ts";
 import type { ScheduledTaskPlanInput, ScheduledTaskPlanQuery, ScheduledTaskRunQuery } from "../api/scheduled-tasks.ts";
 import type { ConnectionInput, RunReference } from "./bridge.ts";
@@ -234,6 +234,10 @@ export class BackendClient {
     this.#rememberTimeout(settings);
     return settings;
   }
+  compressionSettings() { return this.#request("/compression-settings", CompressionSettingsSchema); }
+  saveCompressionSettings(input: CompressionSettings) {
+    return this.#request("/compression-settings", CompressionSettingsSchema, "PUT", CompressionSettingsSchema.parse(input));
+  }
   contextCatalog() { return this.#request("/context/catalog", z.array(ContextCatalogItemSchema)); }
   createSystemPrompt(input: SystemPromptInput) {
     return this.#request("/context/catalog/system-prompts", ContextCatalogItemSchema, "POST", SystemPromptInputSchema.parse(input));
@@ -278,6 +282,9 @@ export class BackendClient {
   conversations() { return this.#request("/conversations", ConversationsSchema); }
   createConversation() { return this.#request("/conversations", ConversationSchema, "POST", {}); }
   conversation(id: string) { return this.#request(`/conversations/${encodeURIComponent(id)}`, ConversationDetailSchema); }
+  latestRequestUsage(scope: ModelRequestScope) {
+    return this.#request(`${requestRecordsPath(scope)}/latest-usage`, TokenCountsSchema.nullable());
+  }
   requestRecords(scope: ModelRequestScope) { return this.#request(requestRecordsPath(scope), ModelRequestGroupsSchema); }
   requestRecord(scope: ModelRequestScope, id: string) {
     return this.#request(`${requestRecordsPath(scope)}/${encodeURIComponent(id)}`, ModelRequestDetailSchema);
