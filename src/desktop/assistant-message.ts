@@ -11,7 +11,7 @@ const statusLabels: Record<ExecutionSnapshot["status"], string> = {
 
 function toolName(name: string) { return name === "get_backend_time" ? "读取后端时间" : name; }
 
-export function runStatus(run: ExecutionSnapshot) {
+function runStatus(run: ExecutionSnapshot) {
   if (run.status !== "running") return statusLabels[run.status];
   if (run.activity?.type === "thinking") return "思考中…";
   if (run.activity?.type === "tool") return `正在使用工具：${toolName(run.activity.name)}…`;

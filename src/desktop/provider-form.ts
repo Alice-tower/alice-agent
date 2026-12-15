@@ -29,7 +29,7 @@ export class ProviderForm {
     replaceKey: element<HTMLButtonElement>("replace-provider-key"), removeKey: element<HTMLButtonElement>("remove-provider-key"),
     undoKey: element<HTMLButtonElement>("undo-provider-key"), keyHint: element<HTMLElement>("provider-key-hint"),
     tokenField: element<HTMLSelectElement>("provider-token-field"), save: element<HTMLButtonElement>("save-provider"),
-    testFeedback: element<HTMLElement>("provider-test-feedback"), testScope: element<HTMLElement>("provider-test-scope"),
+    testFeedback: element<HTMLElement>("provider-test-feedback"),
   };
   #editing: ProviderDetails | undefined;
   #protocolLocked = false;
@@ -193,25 +193,18 @@ export class ProviderForm {
     ui.undoKey.hidden = this.#mode === "keep" || (!canKeep && this.#mode === "replace");
     ui.keyLabel.textContent = saved && !vertex ? "新的 API 密钥" : "API 密钥";
     ui.key.required = !vertex && (saved || deepSeek) && this.#mode === "replace";
-    ui.key.placeholder = saved ? "输入新的 API 密钥" : deepSeek ? "填写 DeepSeek API 密钥" : "可选；留空即不使用密钥";
-    ui.testScope.textContent = vertex ? "仅验证服务账号和模型列表，无需填写供应商名称。"
-      : "仅验证连接和模型列表，不验证生成及输出长度参数；无需填写供应商名称，不会保存配置。";
+    ui.key.placeholder = ui.key.required ? "必填" : "可选";
     this.#renderCredentialHint();
     this.#enableFields();
   }
 
   #renderCredentialHint() {
     const ui = this.#ui;
-    if (this.#isVertex) {
-      ui.keyHint.textContent = this.#mode === "keep" ? "凭据已保存在后端。" : "粘贴平台提供的完整服务账号 JSON，项目 ID 从凭据读取。";
-      return;
-    }
     const saved = this.#savedChat;
     const changedAddress = this.#mode === "keep" && saved && ui.url.value.trim().replace(/\/+$/, "") !== saved.baseUrl;
-    ui.keyHint.textContent = changedAddress ? "API 地址已更改，请更换或移除已保存的密钥。"
-      : this.#mode === "remove" ? "保存供应商后移除密钥，当前配置暂不改变。"
-      : this.#mode === "keep" ? "密钥已安全保存，不会回显。更换或移除后点击保存才生效。"
-      : ui.protocol.value === "deepseek" ? "DeepSeek 需要 API 密钥；密钥仅保存在后端，保存后不会回显。" : "密钥仅保存在后端，保存后不会回显。";
+    ui.keyHint.hidden = !changedAddress;
+    ui.keyHint.textContent = !changedAddress ? "" : saved.protocol === "deepseek"
+      ? "API 地址已更改，请更换密钥。" : "API 地址已更改，请更换或移除密钥。";
   }
 
   #enableFields() {

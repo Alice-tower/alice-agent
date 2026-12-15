@@ -19,15 +19,9 @@ export class ConversationList {
     for (const button of this.#list.querySelectorAll<HTMLButtonElement>("button")) button.disabled = !enabled;
   }
 
-  render(conversations: readonly Conversation[], selected: ModelRequestScope | undefined, connected: boolean) {
+  render(conversations: readonly Conversation[], selected: ModelRequestScope | undefined) {
     this.#persistent.classList.toggle("selected", selected === "persistent-chat");
     this.#persistent.setAttribute("aria-current", String(selected === "persistent-chat"));
-    if (!conversations.length) {
-      const empty = document.createElement("p"); empty.className = "list-empty"; empty.textContent = connected ? "开始第一段对话" : "连接后查看你的会话";
-      this.#list.replaceChildren(empty);
-      return;
-    }
-
     const focused = document.activeElement;
     const existing = new Map(Array.from(this.#list.querySelectorAll<HTMLButtonElement>("button[data-conversation-id]"),
       button => [button.dataset.conversationId, button] as const));

@@ -40,6 +40,7 @@ export class ConnectionPanel {
     this.#session = session;
     this.#settings = settings;
     this.#workspace = workspace;
+    this.#url.addEventListener("input", () => this.#updateTokenHint());
     this.#form.addEventListener("submit", event => { event.preventDefault(); void this.#connect(); });
     element("open-settings").addEventListener("click", () => { this.discardDraft(); this.#open(); });
     this.#setup.addEventListener("cancel", event => event.preventDefault());
@@ -66,13 +67,18 @@ export class ConnectionPanel {
     this.#takeover.disabled = this.#cancel.disabled = this.#connecting;
     this.#closeSetup.hidden = this.#entered;
     this.#url.disabled = this.#token.disabled = this.#connecting;
-    this.#submit.textContent = this.#connecting ? "连接中…" : this.#entered ? "保存并连接" : "连接并进入";
+    this.#submit.textContent = this.#connecting ? "连接中…" : this.#entered ? "保存并连接" : "连接";
     this.#settings.updateControls(this.#connecting);
+  }
+
+  #updateTokenHint() {
+    const sameBackend = this.#url.value.trim().replace(/\/+$/, "") === this.#savedUrl;
+    this.#token.placeholder = this.#configured && sameBackend ? "留空使用已保存的令牌" : "";
   }
 
   #open() {
     this.#token.value = "";
-    this.#token.placeholder = this.#configured ? "留空使用此后端已保存的令牌" : "输入后端访问令牌";
+    this.#updateTokenHint();
     if (this.#entered) {
       element("settings-connection-slot").append(this.#form);
       this.#settings.open();
@@ -193,12 +199,12 @@ export class ConnectionPanel {
       element("disconnected-message").textContent = connection.message ?? "无法连接后端，请重新连接。";
       if (!this.#disconnected.open) this.#disconnected.showModal();
     }
-    for (const id of ["connection-status", "settings-connection-status"]) {
-      const status = element(id);
-      status.textContent = connection.state === "connected" ? "已连接" : this.#connected ? "重连中" : "未连接";
-      status.dataset.state = connection.state;
-    }
-    element("connection-description").textContent = connection.message ?? (connection.state === "connected" ? "执行与数据保留在后端" : "连接你自己的 Agent 后端");
+    const status = element("settings-connection-status");
+    status.textContent = connection.state === "connected" ? "已连接" : this.#connected ? "重连中" : "未连接";
+    status.dataset.state = connection.state;
+    const notice = element("connection-description");
+    notice.hidden = connection.state !== "reconnecting";
+    notice.textContent = notice.hidden ? "" : connection.message ?? "重连中…";
     this.updateControls();
     this.#workspace.updateControls();
   }

@@ -103,7 +103,7 @@ export class CompressionSettings {
       this.#saved = result.value.thresholdTokens;
       this.#onThreshold(this.#saved);
       this.discardDraft();
-      this.#message("已保存，底栏已更新。");
+      this.#message("已保存。");
     } catch (error) {
       if (generation === this.#generation) this.#message(error instanceof Error ? error.message : "保存压缩设置失败。", true);
     } finally {

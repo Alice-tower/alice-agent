@@ -206,7 +206,7 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   assert.equal(await page.getByTestId("client-session-timeout").inputValue(), "45");
   await assert.rejects(() => readFile(resolve(directory, "developer-settings.json"), "utf8"), { code: "ENOENT" });
   await page.getByTestId("save-developer-settings").click(); await idle();
-  assert.match(await page.getByTestId("developer-feedback").innerText(), /已保存.*立即生效/);
+  assert.match(await page.getByTestId("developer-feedback").innerText(), /已保存/);
   assert.deepEqual(JSON.parse(await readFile(resolve(directory, "developer-settings.json"), "utf8")), { clientSessionTimeoutSeconds: 45 });
   assert.deepEqual(Object.keys(JSON.parse(await readFile(resolve(directory, "desktop/connection.json"), "utf8"))), ["baseUrl", "encryptedToken"]);
   await page.screenshot({ path: resolve(directory, "developer-options.png") });
@@ -222,6 +222,7 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await application.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0]!.setContentSize(840, 620); });
   await page.getByTestId("provider-url").fill(remote.baseUrl);
   await page.getByTestId("provider-key").fill("model-secret-e2e");
+  assert.equal(await page.locator("#provider-test-scope").innerText(), "仅测试连接和模型列表");
   const testButton = page.getByTestId("test-provider");
   const testFeedback = page.getByTestId("provider-test-feedback");
   const inView = () => testFeedback.evaluate(element => {
@@ -247,7 +248,6 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   assert.equal((await state()).providers.length, 0);
   assert.equal(await page.getByTestId("provider-name").inputValue(), "");
   assert.ok(!await page.getByTestId("provider-name").evaluate(input => (input as HTMLInputElement).checkValidity()));
-  assert.match(await page.locator("#provider-test-scope").innerText(), /不验证生成及输出长度参数/);
 
   await page.getByTestId("provider-key").fill("wrong-key");
   assert.ok(!await testFeedback.isVisible(), "editing configuration invalidates the old result");
@@ -292,6 +292,12 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await page.getByTestId("provider-list").getByRole("button", { name: "编辑 主要服务", exact: true }).click();
   assert.equal(await page.getByTestId("provider-token-field").inputValue(), "both");
   assert.equal(await page.getByTestId("provider-key-state").innerText(), "已配置密钥");
+  const addressHint = page.locator("#provider-key-hint");
+  assert.ok(!await addressHint.isVisible());
+  await page.getByTestId("provider-url").fill(cheap.baseUrl);
+  assert.match(await addressHint.innerText(), /请更换或移除密钥/);
+  await page.getByTestId("provider-url").fill(remote.baseUrl);
+  assert.ok(!await addressHint.isVisible());
   assert.ok(!await page.getByTestId("provider-key").isVisible());
   await page.getByTestId("replace-provider-key").click(); await page.getByTestId("provider-key").fill("replacement-secret");
   await page.getByTestId("undo-provider-key").click();
@@ -339,6 +345,9 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   for (const field of ["policy-thinking-enabled", "policy-reasoning-effort", "policy-thinking-budget", "policy-verbosity"]) {
     assert.equal(await page.getByTestId(field).inputValue(), "");
   }
+  assert.ok(!await page.locator("#policy-model-hint").isVisible());
+  const defaultEffort = page.getByTestId("policy-reasoning-effort").locator('option[value=""]');
+  assert.equal(await defaultEffort.textContent(), "跟随服务");
   assert.equal(await page.locator("#policy-temperature, #policy-top-p").count(), 0);
   await page.getByTestId("policy-max-tokens").fill("64");
   await page.getByTestId("policy-thinking-enabled").selectOption("false");
@@ -350,6 +359,7 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   assert.match(await page.getByTestId("model-feedback").innerText(), /关闭思考时.*必须留空/);
   assert.equal((await state()).policies.length, 0);
   await page.getByTestId("policy-thinking-enabled").selectOption("true");
+  assert.equal(await defaultEffort.textContent(), "默认（medium）");
   await page.getByTestId("policy-model").selectOption("analysis-model");
   assert.equal(await page.getByTestId("policy-max-tokens").inputValue(), "64");
   assert.equal(await page.getByTestId("policy-reasoning-effort").inputValue(), "high");
@@ -407,8 +417,8 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   const saveChat = page.getByTestId("save-usage-chat");
   const savePersistent = page.getByTestId("save-usage-persistent-chat");
   assert.deepEqual(await usages.getByRole("heading").allTextContents(), ["普通会话", "常驻对话"]);
-  assert.ok(await page.locator("#fallback-chat").isDisabled());
-  assert.ok(await usages.getByText("后续开发", { exact: true }).first().isVisible());
+  assert.equal(await usages.getByRole("combobox").count(), 2);
+  assert.equal(await usages.getByText("后续开发").count(), 0);
   assert.equal(await chatSelect.inputValue(), "");
   assert.equal(await persistentSelect.inputValue(), "");
   await persistentSelect.selectOption(lightweight.id);
@@ -431,15 +441,18 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await page.screenshot({ path: resolve("tmp/screenshots/alice-model-usages.png") });
   await application.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0]!.setContentSize(840, 620); });
   const primaryBounds = await chatSelect.boundingBox();
-  const fallbackBounds = await page.locator("#fallback-chat").boundingBox();
-  assert.ok(primaryBounds && fallbackBounds && Math.abs(primaryBounds.y - fallbackBounds.y) < 1 && primaryBounds.x + primaryBounds.width <= fallbackBounds.x);
+  const saveBounds = await saveChat.boundingBox();
+  assert.ok(primaryBounds && saveBounds && primaryBounds.x + primaryBounds.width <= saveBounds.x);
+  assert.ok(Math.abs(primaryBounds.y + primaryBounds.height / 2 - saveBounds.y - saveBounds.height / 2) < 1);
   assert.ok(await usages.evaluate(element => element.scrollWidth <= element.clientWidth));
   await page.screenshot({ path: resolve("tmp/screenshots/alice-model-usages-compact.png") });
   await application.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0]!.setContentSize(1180, 820); });
   await page.getByTestId("close-settings").click();
   assert.ok(!await page.getByTestId("error").isVisible());
   await page.getByTestId("message-input").fill("你好"); await page.getByTestId("send").click();
-  await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
+  await page.getByTestId("messages").getByText("首选策略已生效。", { exact: true }).waitFor();
+  await page.getByTestId("cancel").waitFor({ state: "hidden" });
+  assert.equal(await page.locator(".message.assistant").last().locator(".run-notice").count(), 0);
   const call = remote.requests.find(request => request.path.endsWith("/chat/completions"));
   assert.equal(call?.headers.authorization, "Bearer model-secret-e2e");
   assert.equal(call?.body.model, "chat-model");
@@ -492,7 +505,8 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await page.getByRole("heading", { name: "常驻对话", exact: true }).waitFor();
   await page.getByTestId("message-input").fill("常驻对话发起任务"); await page.getByTestId("send").click();
   await page.getByTestId("messages").getByText("轻量策略已生效。", { exact: true }).waitFor();
-  await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
+  await page.getByTestId("cancel").waitFor({ state: "hidden" });
+  assert.equal(await page.locator(".message.assistant").last().locator(".run-notice").count(), 0);
   assert.equal(cheap.requests.at(-1)?.headers.authorization, undefined);
   assert.equal(cheap.requests.at(-1)?.body.model, "cheap-model");
   for (const field of ["max_tokens", "max_completion_tokens", "reasoning_effort", "thinking_token_budget", "verbosity"]) assert.equal(cheap.requests.at(-1)?.body[field], undefined);
@@ -556,6 +570,7 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await page.getByTestId("policy-provider").selectOption(deepProvider.id); await idle();
   await page.getByTestId("policy-model").selectOption("deepseek-flash");
   await page.getByTestId("policy-thinking-enabled").selectOption("true");
+  assert.equal(await defaultEffort.textContent(), "跟随服务");
   await page.getByTestId("policy-reasoning-effort").selectOption("max");
   await page.getByTestId("policy-max-tokens").fill("128");
   await page.getByTestId("policy-name").fill("DeepSeek 推理");
@@ -569,7 +584,8 @@ test("desktop manages backend developer options, suppliers, reusable model polic
   await page.getByTestId("close-settings").click();
   await page.getByTestId("message-input").fill("使用 DeepSeek"); await page.getByTestId("send").click();
   await page.getByTestId("messages").getByText("DeepSeek 策略已生效。", { exact: true }).waitFor();
-  await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
+  await page.getByTestId("cancel").waitFor({ state: "hidden" });
+  assert.equal(await page.locator(".message.assistant").last().locator(".run-notice").count(), 0);
   const deepCall = deepSeek.requests.find(request => request.path.endsWith("/chat/completions"));
   assert.deepEqual(deepCall?.body.thinking, { type: "enabled" });
   assert.equal(deepCall?.body.reasoning_effort, "max");

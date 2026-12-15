@@ -33,7 +33,6 @@ export class ModelSettings {
     thinkingBudget: element<HTMLInputElement>("policy-thinking-budget"), verbosity: element<HTMLSelectElement>("policy-verbosity"),
     thinkingEnabledField: element<HTMLElement>("policy-thinking-enabled-field"), budgetField: element<HTMLElement>("policy-thinking-budget-field"),
     verbosityField: element<HTMLElement>("policy-verbosity-field"),
-    parametersHint: element<HTMLElement>("policy-parameters-hint"), thinkingHint: element<HTMLElement>("policy-thinking-hint"),
     addPolicy: element<HTMLButtonElement>("add-policy"), cancelPolicy: element<HTMLButtonElement>("cancel-policy"),
     savePolicy: element<HTMLButtonElement>("save-policy"), refreshModels: element<HTMLButtonElement>("refresh-policy-models"),
     feedback: element<HTMLElement>("model-feedback"),
@@ -74,8 +73,8 @@ export class ModelSettings {
       void this.#perform(async current => {
         const models = await unwrap(bridge.testProvider(providerForm.testInput(), providerForm.editingId));
         if (!current()) return;
-        providerForm.testFeedback(models.length ? `连接成功，获取到 ${models.length} 个模型。本次测试未保存配置。`
-          : "连接成功，但未返回可用模型，请在供应商服务中检查模型是否可用。本次测试未保存配置。");
+        providerForm.testFeedback(models.length ? `连接成功，获取到 ${models.length} 个模型。`
+          : "连接成功，但未返回可用模型。");
       }, true);
     });
     ui.confirmDelete.addEventListener("click", () => {
@@ -100,6 +99,7 @@ export class ModelSettings {
       this.#vertexSafetyForm.restore();
       void this.#discoverModels();
     });
+    ui.thinkingEnabled.addEventListener("change", () => this.#controls());
     ui.policyModel.addEventListener("change", () => { this.#feedback(); this.#controls(); });
     ui.policyForm.addEventListener("submit", event => {
       event.preventDefault();
@@ -176,7 +176,7 @@ export class ModelSettings {
     ui.list.replaceChildren();
     if (!this.#state.providers.length) {
       const empty = document.createElement("p"); empty.className = "provider-empty";
-      empty.textContent = "还没有供应商。添加一个模型服务，即可开始使用模型。";
+      empty.textContent = "暂无供应商";
       ui.list.append(empty);
     }
     for (const provider of this.#state.providers) {
@@ -266,8 +266,8 @@ export class ModelSettings {
       const option = document.createElement("option"); option.value = model.id; option.textContent = model.name; ui.policyModel.append(option);
     }
     if (models.some(model => model.id === preferred)) ui.policyModel.value = preferred;
-    ui.policyHint.textContent = models.length ? `已获取 ${models.length} 个模型。请选择本策略使用的模型。`
-      : ui.policyProvider.value ? "供应商未返回可用模型，可刷新列表重试。" : "先选择供应商，自动获取可用模型。";
+    ui.policyHint.hidden = models.length > 0;
+    ui.policyHint.textContent = models.length ? "" : "供应商未返回可用模型。";
   }
   async #discoverModels(preferred = "") {
     const id = this.#ui.policyProvider.value;
@@ -283,14 +283,13 @@ export class ModelSettings {
       }
       if (!current()) return;
       this.#modelOptions(models, preferred);
-      if (!models.length) this.#feedback("供应商没有返回可用模型，请先在供应商服务中准备模型。", true);
-      else if (preferred && !models.some(model => model.id === preferred)) this.#feedback("原模型已不在供应商列表中，请重新选择。", true);
+      if (models.length && preferred && !models.some(model => model.id === preferred)) this.#feedback("原模型已不在供应商列表中，请重新选择。", true);
     });
   }
   #renderPolicies() {
     const ui = this.#ui; ui.policyList.replaceChildren();
     if (!this.#state.policies.length) {
-      const empty = document.createElement("p"); empty.className = "provider-empty"; empty.textContent = this.#state.providers.length ? "还没有模型策略。选择供应商和模型，为它保存一套参数。" : "先添加供应商，再创建模型策略。"; ui.policyList.append(empty);
+      const empty = document.createElement("p"); empty.className = "provider-empty"; empty.textContent = this.#state.providers.length ? "暂无模型策略" : "请先添加供应商。"; ui.policyList.append(empty);
     }
     for (const policy of this.#state.policies) {
       const card = document.createElement("article"); card.className = "provider-item";
@@ -314,14 +313,11 @@ export class ModelSettings {
     const ui = this.#ui; ui.usages.replaceChildren();
     for (const usage of ModelUsageSchema.options) {
       const form = document.createElement("form"); form.className = "settings-card provider-form usage-card";
-      const header = document.createElement("div"); header.className = "usage-header";
       const heading = document.createElement("h3"); heading.textContent = usageNames[usage];
       const save = document.createElement("button"); save.type = "submit"; save.className = "settings-primary"; save.textContent = "保存"; save.dataset.testid = `save-usage-${usage}`;
-      save.setAttribute("aria-label", `保存${usageNames[usage]}配置`); header.append(heading, save);
-      const selectors = document.createElement("div"); selectors.className = "usage-selectors";
-      const primary = document.createElement("div"); primary.className = "usage-field";
-      const label = document.createElement("label"); label.htmlFor = `usage-${usage}`; label.textContent = "首选策略";
-      const select = document.createElement("select"); select.id = label.htmlFor; select.dataset.testid = `usage-${usage}`;
+      save.setAttribute("aria-label", `保存${usageNames[usage]}配置`);
+      const select = document.createElement("select"); select.id = select.dataset.testid = `usage-${usage}`;
+      select.setAttribute("aria-label", `${usageNames[usage]}首选策略`);
       const empty = document.createElement("option"); empty.value = ""; empty.textContent = "未配置";
       select.append(empty);
       for (const policy of this.#state.policies) {
@@ -334,16 +330,7 @@ export class ModelSettings {
         if (value === saved) this.#usageDrafts.delete(usage);
         else this.#usageDrafts.set(usage, value);
       });
-      primary.append(label, select);
-      const fallback = document.createElement("div"); fallback.className = "usage-field usage-fallback";
-      const fallbackHeading = document.createElement("div"); fallbackHeading.className = "usage-field-heading";
-      const fallbackLabel = document.createElement("label"); fallbackLabel.htmlFor = `fallback-${usage}`; fallbackLabel.textContent = "备用策略";
-      const badge = document.createElement("span"); badge.className = "planned-badge"; badge.textContent = "后续开发";
-      fallbackHeading.append(fallbackLabel, badge);
-      const disabled = document.createElement("select"); disabled.id = fallbackLabel.htmlFor; disabled.disabled = true; disabled.dataset.fallback = "true";
-      const placeholder = document.createElement("option"); placeholder.textContent = "尚未启用"; disabled.append(placeholder);
-      fallback.append(fallbackHeading, disabled); selectors.append(primary, fallback);
-      form.append(header, selectors);
+      form.append(heading, select, save);
       form.addEventListener("submit", event => {
         event.preventDefault(); void this.#perform(async current => {
           const input = { primaryPolicyId: select.value || null };
@@ -351,7 +338,7 @@ export class ModelSettings {
           if (!current()) return;
           this.#state.usages = [...this.#state.usages.filter(item => item.usage !== usage), { usage, ...input }];
           this.#usageDrafts.delete(usage);
-          await this.#afterCommit(current, "功能使用配置已保存，仅影响后续任务。");
+          await this.#afterCommit(current, "功能使用配置已保存。");
         });
       });
       ui.usages.append(form);
@@ -366,7 +353,7 @@ export class ModelSettings {
     this.#ui.policyModelSection.hidden = !this.#ui.policyProvider.value;
     this.#ui.policyConfiguration.hidden = !hasModel;
     for (const control of this.#ui.policyConfiguration.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input,select")) control.disabled = this.busy || !hasModel;
-    this.#ui.thinkingEnabledField.hidden = this.#ui.thinkingHint.hidden = vertex;
+    this.#ui.thinkingEnabledField.hidden = vertex;
     this.#ui.thinkingEnabled.disabled = this.busy || !hasModel || vertex;
     this.#ui.includeThoughtsField.hidden = !vertex;
     this.#ui.includeThoughts.disabled = this.busy || !hasModel || !vertex;
@@ -376,15 +363,14 @@ export class ModelSettings {
     const efforts = deepSeek ? ["low", "high", "max"]
       : vertex ? vertexThinkingEfforts(this.#ui.policyModel.value) : undefined;
     for (const option of this.#ui.reasoningEffort.options) {
-      if (!option.value) option.textContent = vertex ? "跟随模型" : "未指定";
+      if (!option.value) {
+        const thinking = this.#ui.thinkingEnabled.value;
+        option.textContent = vertex ? "跟随模型" : thinking === "false" ? "未指定"
+          : !deepSeek && thinking === "true" ? "默认（medium）" : "跟随服务";
+      }
       option.hidden = option.disabled = !!option.value && efforts?.every(effort => effort !== option.value) === true;
     }
     if (vertex && hasModel && this.#ui.reasoningEffort.selectedOptions[0]?.disabled) this.#ui.reasoningEffort.value = "";
-    this.#ui.parametersHint.textContent = deepSeek ? "DeepSeek 参数；留空跟随服务默认值，填写后才发送。"
-      : vertex ? "生成参数留空时使用 Gemini 默认值。"
-      : "当前 OpenAI 兼容接口的模型均显示以下参数；留空使用服务默认值，填写后才发送。";
-    this.#ui.thinkingHint.textContent = deepSeek ? "通过 thinking.type 开关思考；开启但未指定强度时跟随服务默认值。关闭思考时请将强度留空。"
-      : "通过 reasoning_effort 控制思考；开启但未指定强度时使用 medium，关闭时发送 none。关闭思考时，请将强度和预算留空。可用档位由模型决定。";
     this.#ui.savePolicy.hidden = !hasModel;
     this.#ui.savePolicy.disabled = this.busy || !hasModel;
     this.#providerForm.controls(this.busy, this.#testing);
@@ -392,7 +378,6 @@ export class ModelSettings {
     this.#ui.refreshModels.disabled = this.busy || !this.#ui.policyProvider.value;
     this.#ui.policyModel.disabled = this.busy || this.#ui.policyModel.options.length <= 1;
     this.#ui.addPolicy.disabled = this.busy || !this.#state.providers.length;
-    for (const select of this.#ui.usages.querySelectorAll<HTMLSelectElement>("select[data-fallback]")) select.disabled = true;
     this.#onBusyChanged();
   }
   async #perform(action: (current: () => boolean) => Promise<void>, testing = false) {

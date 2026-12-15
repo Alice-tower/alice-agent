@@ -65,7 +65,7 @@ export class DeveloperSettings {
       if (!result.ok) throw new Error(result.error);
       this.#saved = result.value;
       this.discardDraft();
-      if (input) this.#message("已保存，连接超时立即生效。");
+      if (input) this.#message("已保存。");
     } catch (error) {
       if (generation !== this.#generation) return;
       const fallback = input ? "无法保存开发者选项。" : "无法读取开发者选项。";

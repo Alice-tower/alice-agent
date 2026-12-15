@@ -30,7 +30,7 @@ const composer = new Composer(
   (text, revision) => { void chat.send(text, revision); },
   () => { void chat.cancel(); },
 );
-const messages = new MessageList(bridge, text => composer.prefill(text));
+const messages = new MessageList(bridge);
 const conversations = new ConversationList(
   () => { void chat.create().catch(showError); },
   scope => { void chat.select(scope).catch(showError); },
@@ -112,10 +112,10 @@ function renderChat(state: ChatState, previous?: ChatState) {
   const { selected, detail, currentRun } = state;
   const changed = !previous || previous.selected !== selected;
   if (changed || previous.conversations !== state.conversations) {
-    conversations.render(state.conversations, selected, connection.connected);
+    conversations.render(state.conversations, selected);
   }
   if (changed || previous.detail !== detail || previous.currentRun !== currentRun) {
-    messages.render(selected, detail, currentRun, connection.connected);
+    messages.render(selected, detail, currentRun);
     contextStatus.sync(selected, currentRun);
   }
   updateChatControls();

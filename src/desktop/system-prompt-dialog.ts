@@ -32,8 +32,8 @@ export class SystemPromptDialog {
 
   edit(prompt: SystemPromptInput | undefined, save: (input: SystemPromptInput) => void) {
     this.#title.textContent = prompt ? "编辑系统提示词" : "新增系统提示词";
-    this.#note.textContent = prompt ? "保存后，所有启用此提示词的用途都会在后续任务中使用新正文。"
-      : "新增提示词默认关闭。保存后可在右侧「组装规则」中按用途启用。";
+    this.#note.textContent = prompt ? "修改将同步到所有已启用的用途。"
+      : "默认关闭，可在「组装规则」中启用。";
     this.#fields.hidden = false;
     this.#name.value = prompt?.displayName ?? "";
     this.#content.value = prompt?.content ?? "";

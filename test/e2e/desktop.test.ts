@@ -183,7 +183,6 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   const connect = async () => {
     await page.getByTestId("access-token").fill(token);
     await page.getByTestId("connect").click();
-    await page.getByTestId("connection-status").filter({ hasText: "已连接" }).waitFor();
     await page.getByTestId("workspace").waitFor({ state: "visible" });
   };
   await page.getByTestId("connection-dialog").waitFor({ state: "visible" });
@@ -203,7 +202,13 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
     assert.equal(await page.getByTestId("context-cache-rate").innerText(), rate);
   };
   await checkUsage("0K / 128K", "—");
-  assert.equal(await page.locator(".footer-note").count(), 0);
+  assert.equal(await page.locator("#conversation-title").innerText(), "新对话");
+  assert.equal(await page.getByTestId("messages").innerText(), "✳");
+  assert.equal(await page.getByTestId("message-input").getAttribute("placeholder"), "输入消息…");
+  assert.ok(await page.getByRole("button", { name: "设置", exact: true }).isVisible());
+  assert.ok(!await page.locator("#connection-description").isVisible());
+  assert.equal(await page.locator(".composer-top, .eyebrow, #run-status").count(), 0);
+  await page.screenshot({ path: resolve("tmp/screenshots/alice-new-chat.png") });
   assert.ok(!await page.getByTestId("connection-dialog").isVisible());
   const saved = await readFile(resolve(temp, "desktop/connection.json"), "utf8");
   assert.ok(!saved.includes(token));
@@ -304,9 +309,11 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
     await page.getByTestId("context-profile-feedback").filter({ hasText: "已保存" }).waitFor();
   };
   await sidebarButton("组装规则").click();
-  assert.deepEqual(await rulesUsage().locator("option").allTextContents(), ["普通对话", "常驻对话", "定时任务"]);
+  assert.deepEqual(await rulesUsage().locator("option").allTextContents(), ["所有普通对话", "常驻对话", "定时任务（LLM 对话）"]);
   assert.equal(await rulesUsage().inputValue(), "session-chat");
-  assert.equal(await page.getByTestId("context-scope").innerText(), "适用于所有普通对话");
+  const headerHeights = await page.locator(".main-header, .workspace-tools-heading, #context-pane > header")
+    .evaluateAll(headers => headers.map(header => header.getBoundingClientRect().height));
+  assert.deepEqual(headerHeights, [64, 64, 64]);
   assert.ok(!await automaticTip.isVisible());
   await automaticHelp.hover();
   assert.equal(await automaticTip.locator("p").innerText(), "本次输入。调用工具后，续轮会带上本次任务的工具请求和结果。");
@@ -320,10 +327,11 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.ok(await automaticTip.isVisible());
   await page.keyboard.press("Shift+Tab");
   assert.ok(!await automaticTip.isVisible());
-  assert.ok(await contextDrawer().getByText(/设置 → 模型服务/).isVisible());
+  assert.equal(await contextDrawer().getByText(/设置 → 模型服务/).count(), 0);
   await contextOption("基础系统提示").waitFor();
   assert.deepEqual(await contextDrawer().locator("legend").allTextContents(), contextGroups);
   assert.deepEqual(await systemPromptOrder(), ["rule.system-prompt"]);
+  await page.screenshot({ path: resolve("tmp/screenshots/alice-context-sidebar.png") });
   assert.equal(await contextDrawer().locator("#context-choices label small").count(), 0);
   assert.equal(await inputSource().inputValue(), "rule.input-source");
   assert.ok(await inputSource().isChecked());
@@ -365,7 +373,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await rulesUsage().selectOption("scheduled-task");
   await contextOption("基础系统提示").waitFor();
   assert.equal(await contextChoices(), sharedContextChoices);
-  assert.equal(await page.getByTestId("context-scope").innerText(), "适用于定时触发的 LLM 对话");
+  assert.equal(await rulesUsage().inputValue(), "scheduled-task");
   assert.ok(await automaticHelp.isVisible());
   assert.ok(await inputSource().isChecked());
   assert.ok(!await contextOption("查询时间").isChecked());
@@ -493,7 +501,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await assertMessageTime(page, "user", timedRun.createdAt);
   await assertMessageTime(page, "assistant", service.conversation(timedRun.conversationId).runs[0]!.messageCreatedAt);
   assert.deepEqual(await contentOrder(), ["reasoning", "text", "tool"]);
-  assert.match(await page.getByTestId("run-status").innerText(), /正在使用工具：读取后端时间/);
+  assert.match(await page.locator(".message.assistant > .run-progress").innerText(), /正在使用工具：读取后端时间/);
   assert.ok(!await page.getByTestId("messages").getByText("正在准备回答…", { exact: true }).isVisible());
   await page.locator(".message.assistant .reasoning summary").first().click();
   await page.locator(".message.assistant .tool-section summary").first().click();
@@ -512,7 +520,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   toolGate.resolve();
   await answerStarted.promise;
   await checkUsage("2.2K / 128K", "50%");
-  await page.getByTestId("run-status").filter({ hasText: "思考中" }).waitFor();
+  await page.locator(".message.assistant > .run-progress").filter({ hasText: "思考中" }).waitFor();
   assert.equal(await page.getByTestId("messages").getByText("后端时间已读取，", { exact: true }).count(), 0);
   assert.deepEqual(await contentOrder(), ["reasoning", "text", "tool", "reasoning", "tool"]);
   assert.deepEqual(await preservedBody.evaluate(body => ({
@@ -549,7 +557,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.ok(await inputLink.evaluate(el => document.activeElement === el));
   await page.keyboard.press("Escape");
   await sidebarButton("收起侧栏").click();
-  await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
+  await runUsage().waitFor();
+  assert.equal(await page.locator(".message.assistant > :is(.run-progress, .run-notice)").count(), 0);
   await checkUsage("3.3K / 128K", "66.7%");
   assert.equal(await page.getByTestId("context-percent").innerText(), "2.6%");
   await statusBar().locator("summary").press("Enter");
@@ -644,6 +653,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await settingsDialog.waitFor({ state: "visible" });
   assert.ok(!await page.getByTestId("connection-dialog").isVisible());
   assert.equal(await page.getByTestId("settings-current-url").innerText(), env.ALICE_E2E_URL);
+  assert.equal(await page.locator("#settings-connection-status").innerText(), "已连接");
+  assert.equal(await page.getByTestId("access-token").getAttribute("placeholder"), "留空使用已保存的令牌");
   const settingsNav = page.getByRole("navigation", { name: "设置分类" });
   await settingsNav.getByRole("button", { name: "压缩", exact: true }).click();
   await page.getByTestId("compression-threshold").fill("3");
@@ -661,15 +672,11 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.locator(".composer-area").screenshot({ path: resolve("tmp/screenshots/alice-context-status.png") });
   await statusBar().locator("summary").click();
   await page.getByTestId("open-settings").click();
-  assert.equal(await settingsNav.getByRole("button", { name: /工具与权限/ }).count(), 0);
-  assert.equal(await settingsNav.getByRole("button", { name: "记忆", exact: true }).count(), 0);
-  await settingsNav.getByText("待开放", { exact: true }).click();
-  for (const name of ["模型服务", "记忆", "平台接入"]) {
-    await settingsNav.getByRole("button", { name: new RegExp(name) }).click();
-    assert.ok(await settingsDialog.getByRole("heading", { name, exact: true }).isVisible());
-    assert.ok(!await page.getByTestId("backend-url").isVisible());
-  }
-  await settingsNav.getByText("待开放", { exact: true }).click();
+  assert.deepEqual(await settingsNav.getByRole("button").allTextContents(), ["后端连接", "模型服务", "上下文目录", "压缩", "开发者选项"]);
+  assert.equal(await settingsNav.getByText("待开放").count(), 0);
+  await settingsNav.getByRole("button", { name: "模型服务", exact: true }).click();
+  assert.ok(await settingsDialog.getByRole("heading", { name: "模型服务", exact: true }).isVisible());
+  assert.ok(!await page.getByTestId("backend-url").isVisible());
   assert.deepEqual(systemPrompts, ["", "", ""]);
   const firstRun = service.conversation(service.listConversations()[0]!.id).runs[0]!;
   const prefixedUser = `【系统注入】\n${JSON.stringify({ timestamp: new Date(firstRun.createdAt).toISOString() })}\n\n【输入内容】\n读取后端当前时间，计算今天还剩多久`;
@@ -800,7 +807,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
     const bounds = dialog.getBoundingClientRect();
     return bounds.left >= 0 && bounds.top >= 0 && bounds.right <= innerWidth && bounds.bottom <= innerHeight;
   }));
-  await page.getByTestId("connect").scrollIntoViewIfNeeded();
+  assert.ok(await settingsDialog.locator(".settings-content").evaluate(panel => panel.scrollHeight <= panel.clientHeight));
   assert.ok(await page.getByTestId("connect").evaluate(button => {
     const bounds = button.getBoundingClientRect();
     return bounds.top >= 0 && bounds.bottom <= innerHeight;
@@ -808,6 +815,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await page.screenshot({ path: resolve("tmp/screenshots/alice-settings-compact.png") });
   await application.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0]!.setContentSize(1180, 820); });
   await page.getByTestId("backend-url").fill("http://localhost:4999");
+  assert.equal(await page.getByTestId("access-token").getAttribute("placeholder"), "");
   await page.getByTestId("access-token").fill("unsaved-token");
   await page.keyboard.press("Escape");
   assert.ok(!await settingsDialog.isVisible());
@@ -851,7 +859,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await sidebarButton("收起侧栏").click();
   await page.getByTestId("message-input").fill("在常驻对话中读取时间");
   await page.getByTestId("send").click();
-  await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
+  await runUsage().waitFor();
+  assert.equal(await page.locator(".message.assistant > :is(.run-progress, .run-notice)").count(), 0);
   const persistentRun = persistentChat.detail().entries[0]!.run;
   await checkUsage("3.3K / 3K", "66.7%");
   assert.deepEqual(await runUsage().locator(".usage-inline span").allTextContents(), ["↑ ≥ 5,000", "↓ ≥ 500"]);
@@ -880,7 +889,6 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.ok(!await ordinaryArticle.evaluate(article => article.isConnected));
   await sidebarButton("组装规则").click();
   assert.equal(await rulesUsage().inputValue(), "persistent-chat");
-  assert.equal(await page.getByTestId("context-scope").innerText(), "适用于常驻对话");
   await rulesUsage().selectOption("session-chat");
   await contextOption("助手基础提示").waitFor();
   assert.ok(!await contextOption("助手基础提示").isChecked());
@@ -911,7 +919,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.equal(context.profile("persistent-chat").items["rule.input-source"], false);
   assert.equal(context.profile("persistent-chat").items["rule.message-time"], 4);
   await page.getByTestId("conversation-item").first().click();
-  await page.getByTestId("context-scope").filter({ hasText: "所有普通对话" }).waitFor();
+  await page.getByTestId("conversation-item").first().and(page.locator(".selected")).waitFor();
   assert.equal(await rulesUsage().inputValue(), "session-chat");
   await contextOption("助手基础提示").waitFor();
   assert.ok(!await contextOption("助手基础提示").isChecked());
@@ -984,10 +992,10 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await slowStarted.promise;
   await checkUsage("3.3K / 3K", "66.7%");
   assert.deepEqual(userPrompts.at(-1)?.map(message => message.split("\n\n【输入内容】\n").at(-1)), ["请慢慢回答"]);
-  await page.getByTestId("run-status").filter({ hasText: "思考中" }).waitFor();
+  await page.locator(".message.assistant > .run-progress").filter({ hasText: "思考中" }).waitFor();
   assert.equal(await page.locator(".message.assistant").last().locator(".message-body").count(), 0);
   await page.getByTestId("cancel").click();
-  await page.getByTestId("run-status").filter({ hasText: "已停止" }).waitFor();
+  await page.locator(".message.assistant").last().locator(":scope > .run-notice").filter({ hasText: "已停止" }).waitFor();
   await checkUsage("3.3K / 3K", "66.7%");
   assert.match(await runUsage().last().locator("summary").innerText(), /用量未记录/);
   assert.deepEqual(await contentOrder(), ["text"]);
@@ -1112,7 +1120,7 @@ test("Electron discovers scheduled chats and updates open rule cards without reo
     scheduledTask: { planName: "定时长回复", scheduledAt: new Date(now).toISOString(), retry: false },
   });
   await page.getByTestId("cancel").click();
-  await page.getByTestId("run-status").filter({ hasText: "已停止" }).waitFor();
+  await page.locator(".message.assistant").last().locator(":scope > .run-notice").filter({ hasText: "已停止" }).waitFor();
   assert.equal(persistentChat.detail().entries.at(-1)?.run.status, "cancelled");
 
   await originalConversation.click();

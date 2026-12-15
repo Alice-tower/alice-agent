@@ -1,5 +1,5 @@
-import { isRunActive, type ExecutionSnapshot, type ModelRequestScope } from "../api/contracts.ts";
-import { assistantMessage, runStatus } from "./assistant-message.ts";
+import type { ExecutionSnapshot, ModelRequestScope } from "../api/contracts.ts";
+import { assistantMessage } from "./assistant-message.ts";
 import type { DesktopBridge } from "./bridge.ts";
 import type { ChatView } from "./chat-controller.ts";
 import { userMessage } from "./chat-message.ts";
@@ -9,17 +9,14 @@ import { element } from "./request-ui.ts";
 export class MessageList {
   readonly #messages = element("messages");
   readonly #title = element("conversation-title");
-  readonly #status = element("run-status");
   readonly #bridge: DesktopBridge;
-  readonly #onExample: (text: string) => void;
   #scope: ModelRequestScope | undefined;
 
-  constructor(bridge: DesktopBridge, onExample: (text: string) => void) {
+  constructor(bridge: DesktopBridge) {
     this.#bridge = bridge;
-    this.#onExample = onExample;
   }
 
-  render(scope: ModelRequestScope | undefined, detail: ChatView | undefined, currentRun: ExecutionSnapshot | undefined, connected: boolean) {
+  render(scope: ModelRequestScope | undefined, detail: ChatView | undefined, currentRun: ExecutionSnapshot | undefined) {
     const messages = this.#messages;
     // Run IDs can overlap between ordinary and persistent chats. Reuse nodes only within a chat.
     const changed = this.#scope !== scope;
@@ -32,16 +29,13 @@ export class MessageList {
       if (key !== undefined && details.dataset.userOpen !== undefined) disclosureStates.set(key, details.dataset.userOpen === "true");
     }
     const children: HTMLElement[] = [];
-    this.#title.textContent = detail?.title ?? "新的灵感，从这里开始";
+    this.#title.textContent = detail?.title ?? "新对话";
     if (!detail?.messages.length && !currentRun) {
-      const welcome = document.createElement("div"); welcome.className = "welcome";
-      const symbol = document.createElement("div"); symbol.className = "welcome-symbol"; symbol.textContent = "✳";
-      const heading = document.createElement("h1"); heading.textContent = "有什么想一起完成的？";
-      const body = document.createElement("p"); body.textContent = connected ? "开始一段对话，Alice 会在你的后端上思考与执行。" : "连接你的后端，让 Alice 开始工作。";
-      const example = document.createElement("button"); example.className = "example"; example.textContent = "读取后端当前时间，计算今天还剩多久";
-      example.disabled = !connected;
-      example.addEventListener("click", () => this.#onExample(example.textContent ?? ""));
-      welcome.append(symbol, heading, body, example); children.push(welcome);
+      const symbol = document.createElement("div");
+      symbol.className = "welcome-symbol";
+      symbol.setAttribute("aria-hidden", "true");
+      symbol.textContent = "✳";
+      children.push(symbol);
     }
     const runs = new Map(detail?.runs.map(run => [run.id, run]));
     if (currentRun) runs.set(currentRun.id, currentRun);
@@ -63,8 +57,6 @@ export class MessageList {
       const open = disclosureStates.get(details.dataset.disclosureKey ?? "");
       if (open !== undefined) { details.open = open; details.dataset.userOpen = String(open); }
     }
-    this.#status.textContent = currentRun ? runStatus(currentRun) : "";
-    this.#status.className = isRunActive(currentRun?.status) ? "run-status active" : "run-status";
     if (changed || nearBottom) messages.scrollTop = messages.scrollHeight;
   }
 }

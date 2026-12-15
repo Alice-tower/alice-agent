@@ -33,12 +33,6 @@ export class Composer {
 
   focus() { this.#input.focus(); }
 
-  prefill(text: string) {
-    this.#input.value = text;
-    this.#edited();
-    this.focus();
-  }
-
   reset() {
     this.#input.value = "";
     this.#edited();

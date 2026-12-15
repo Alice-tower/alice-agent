@@ -64,8 +64,9 @@ test("Electron talks to an independent backend process and local Ollama", { skip
   await page.getByTestId("workspace").waitFor({ state: "visible" });
   await page.getByTestId("message-input").fill("请务必先调用 get_backend_time 工具，再简短报告工具返回的当前本地时间。/no_think");
   await page.getByTestId("send").click();
-  await page.getByTestId("run-status").filter({ hasText: /已完成|执行失败|执行上限/ }).waitFor({ timeout: 200_000 });
-  assert.equal(await page.getByTestId("run-status").textContent(), "已完成");
+  const response = page.locator('.message[data-role="assistant"]');
+  await response.locator(":scope > :is(.run-usage, .run-notice)").first().waitFor({ timeout: 200_000 });
+  assert.equal(await response.locator(".run-notice").count(), 0, await response.innerText());
   assert.match(await page.getByTestId("messages").innerText(), /工具活动/);
   const text = await page.locator('.message[data-role="assistant"] .message-body').last().innerText();
   assert.ok(text.trim());

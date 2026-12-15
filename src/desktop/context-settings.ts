@@ -8,10 +8,10 @@ const prefixModes = [
   [0, "关"], [1, "临时"], [2, "永久"],
   [3, "间隔超过 30 分钟时临时注入"], [4, "间隔超过 30 分钟时永久注入"],
 ] as const;
-const profileUsages: Record<ContextUsage, { label: string; scope: string }> = {
-  "session-chat": { label: "普通对话", scope: "适用于所有普通对话" },
-  "persistent-chat": { label: "常驻对话", scope: "适用于常驻对话" },
-  "scheduled-task": { label: "定时任务", scope: "适用于定时触发的 LLM 对话" },
+const profileUsages: Record<ContextUsage, string> = {
+  "session-chat": "所有普通对话",
+  "persistent-chat": "常驻对话",
+  "scheduled-task": "定时任务（LLM 对话）",
 };
 
 function element<T extends HTMLElement>(id: string): T {
@@ -59,7 +59,6 @@ function profileControl(item: ContextCatalogItem, value: ContextConfigValue | un
 
 export class ContextSettings {
   readonly #usageSelect = element<HTMLSelectElement>("context-profile-usage");
-  readonly #scope = element<HTMLElement>("context-scope");
   readonly #profileForm = element<HTMLFormElement>("context-profile-form");
   readonly #choices = element<HTMLElement>("context-choices");
   readonly #profileFeedback = element<HTMLElement>("context-profile-feedback");
@@ -90,7 +89,7 @@ export class ContextSettings {
         this.#renderChoices(selection);
       } else if (this.#profileVisible) void this.#loadProfile();
     });
-    for (const usage of ContextUsageSchema.options) this.#usageSelect.add(new Option(profileUsages[usage].label, usage));
+    for (const usage of ContextUsageSchema.options) this.#usageSelect.add(new Option(profileUsages[usage], usage));
     this.#usageSelect.addEventListener("change", () => {
       const choice = ContextUsageSchema.safeParse(this.#usageSelect.value);
       if (!choice.success) {
@@ -154,7 +153,6 @@ export class ContextSettings {
     const generation = this.#profileGeneration;
     const usage = this.#usage;
     this.#usageSelect.value = usage;
-    this.#scope.textContent = profileUsages[usage].scope;
     feedback(this.#profileFeedback, "正在读取组装规则…");
     try {
       const saving = this.#saves.get(usage);
@@ -259,7 +257,7 @@ export class ContextSettings {
       if (generation !== this.#profileGeneration) return;
       this.#profile = profile;
       visible = profile;
-      feedback(this.#profileFeedback, `已保存，${profileUsages[usage].label}的后续任务将使用此配置。`);
+      feedback(this.#profileFeedback, "已保存。");
     } catch (error) {
       if (generation === this.#profileGeneration) feedback(this.#profileFeedback, error instanceof Error ? error.message : "无法保存组装规则。", true);
     } finally {

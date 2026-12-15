@@ -45,7 +45,7 @@ test("a delayed request from the previous backend cannot overwrite the current w
       createConversation:async()=>ok(conversation('new-A')),watch:async()=>ok(),onRun:()=>()=>{},onConnection:handler=>{const listener=(_event,value)=>handler(value);ipcRenderer.on('test:connection',listener);return()=>ipcRenderer.removeListener('test:connection',listener)}
     });`);
   await page.getByTestId("conversation-list").getByText("Backend-A", { exact: true }).waitFor();
-  await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
+  await page.getByRole("heading", { name: "Backend-A", exact: true }).waitFor();
   assert.equal(await page.getByTestId("context-count").innerText(), "— / —");
   await page.getByTestId("new-conversation").click();
   await page.getByTestId("open-settings").click();
@@ -73,6 +73,11 @@ test("a delayed request from the previous backend cannot overwrite the current w
   assert.match(sidebar, /Backend-B/);
   assert.doesNotMatch(sidebar, /Backend-A/);
   assert.ok(!await page.getByTestId("error").isVisible());
+  const notice = page.locator("#connection-description");
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.webContents.send("test:connection", { state: "reconnecting", message: "恢复任务状态中" }));
+  await notice.filter({ hasText: "恢复任务状态中" }).waitFor();
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.webContents.send("test:connection", { state: "connected" }));
+  await notice.waitFor({ state: "hidden" });
   // A late connection response after invalidation must not reopen setup above
   // the reconnect/close dialog or restore any cleared business data.
   await page.getByTestId("open-settings").click();
@@ -159,15 +164,14 @@ test("desktop retries unconfirmed submissions and clears confirmed retry IDs", {
   const messages = page.getByTestId("messages");
   const lost = page.getByTestId("error").filter({ hasText: "提交响应丢失" });
   await page.getByRole("heading", { name: "普通会话", exact: true }).waitFor();
+  await page.getByTestId("cancel").waitFor();
   await sendSignal("test:complete-ordinary");
-  await page.getByTestId("run-status").filter({ hasText: "已完成" }).waitFor();
+  await page.getByTestId("cancel").waitFor({ state: "hidden" });
   await page.waitForFunction(() => (window as unknown as { submissionTest: { listCount(): number } }).submissionTest.listCount() === 2);
   await pin.click();
   await page.getByRole("heading", { name: "常驻对话", exact: true }).waitFor();
-  const example = messages.locator(".example");
-  await example.click();
-  assert.equal(await editor.inputValue(), await example.innerText());
-  assert.ok(await editor.evaluate(input => input === document.activeElement));
+  assert.equal(await messages.innerText(), "✳");
+  assert.equal(await editor.inputValue(), "");
   await editor.fill("第一行");
   await editor.press("Shift+Enter");
   assert.equal(await editor.inputValue(), "第一行\n");
@@ -276,7 +280,7 @@ test("desktop tracks an accepted run while its history refresh is pending or fai
   } };
   const state = () => page.evaluate(() => (window as unknown as TrackingWindow).trackingTest.state());
   const cancel = page.getByTestId("cancel");
-  const status = page.getByTestId("run-status");
+  const response = page.locator(".message.assistant");
   const message = page.getByTestId("messages").getByText("已提交的消息", { exact: true });
   await page.getByRole("heading", { name: "普通会话", exact: true }).waitFor();
   await page.getByTestId("message-input").fill("已提交的消息");
@@ -292,10 +296,10 @@ test("desktop tracks an accepted run while its history refresh is pending or fai
   await page.evaluate(() => (window as unknown as TrackingWindow).trackingTest.failHistory());
   await page.getByTestId("error").filter({ hasText: "暂时无法刷新历史" }).waitFor();
   await cancel.click();
-  await status.filter({ hasText: "正在停止" }).waitFor();
+  await response.locator(".run-progress").filter({ hasText: "正在停止" }).waitFor();
   assert.deepEqual((await state()).cancelled, { scope: "conversation", id: "1" });
   await page.evaluate(() => (window as unknown as TrackingWindow).trackingTest.finishCancellation());
-  await status.filter({ hasText: "已停止" }).waitFor();
+  await response.locator(".run-notice").filter({ hasText: "已停止" }).waitFor();
   assert.equal(await message.count(), 1);
   assert.ok(await prefix.locator("pre").isVisible());
 });
