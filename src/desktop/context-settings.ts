@@ -1,6 +1,7 @@
 import { ContextUsageSchema, MessageTextSchema } from "../api/contracts.ts";
 import type { ContextCatalogItem, ContextConfigValue, ContextProfile, ContextSelection, ContextUsage } from "../api/contracts.ts";
 import type { BridgeResult, DesktopBridge } from "./bridge.ts";
+import { historyControls } from "./history-settings.ts";
 import { ContextDirectory, contextGroups } from "./context-directory.ts";
 import { ContextPreviewDialog } from "./context-preview.ts";
 
@@ -66,7 +67,8 @@ export class ContextSettings {
   readonly #previewSelection = element<HTMLButtonElement>("open-context-preview");
   readonly #directory: ContextDirectory;
   readonly #preview: ContextPreviewDialog;
-  readonly #readDraft: () => string;
+  readonly #readDraft: () => { text: string; files: File[] };
+  #readHistory?: () => ContextProfile["history"];
   readonly #bridge: DesktopBridge;
   readonly #saves = new Map<ContextUsage, Promise<BridgeResult<ContextProfile>>>();
   readonly #readers = new Map<string, () => ContextConfigValue>();
@@ -78,7 +80,7 @@ export class ContextSettings {
   #profileItems: ContextCatalogItem[] = [];
   #profile: ContextProfile | undefined;
 
-  constructor(bridge: DesktopBridge, onBusyChanged: () => void, readDraft: () => string) {
+  constructor(bridge: DesktopBridge, onBusyChanged: () => void, readDraft: () => { text: string; files: File[] }) {
     this.#bridge = bridge;
     this.#readDraft = readDraft;
     this.#preview = new ContextPreviewDialog(bridge);
@@ -172,6 +174,7 @@ export class ContextSettings {
   #renderChoices(selection: ContextSelection) {
     const saving = this.#saves.has(this.#usage);
     this.#readers.clear();
+    this.#readHistory = undefined;
     this.#choices.replaceChildren(...contextGroups.map(group => {
       const fieldset = document.createElement("fieldset");
       fieldset.className = "context-choice-group";
@@ -184,8 +187,9 @@ export class ContextSettings {
         const row = document.createElement("div");
         row.className = "context-choice-row";
         const label = document.createElement("label");
-        const { input, read } = profileControl(item, selection.items[item.id]);
-        this.#readers.set(item.id, read);
+        const history = item.kind === "conversation-history" ? selection.history : undefined;
+        const { input, read } = profileControl(item, history?.enabled ?? selection.items[item.id]);
+        if (!history) this.#readers.set(item.id, read);
         const title = document.createElement("span");
         title.className = "context-choice-content";
         title.id = `context-choice-${item.id}`;
@@ -204,6 +208,11 @@ export class ContextSettings {
         preview.addEventListener("click", () => this.#openPreview(item));
         row.append(label, preview);
         fieldset.append(row);
+        if (history && input instanceof HTMLInputElement) {
+          const controls = historyControls(input, history);
+          this.#readHistory = controls.read;
+          fieldset.append(controls.group);
+        }
       }
       if (!items.length) {
         const empty = document.createElement("p"); empty.textContent = group.empty; fieldset.append(empty);
@@ -215,19 +224,19 @@ export class ContextSettings {
   }
 
   #selectedItems(): ContextSelection {
-    return { items: Object.fromEntries(Array.from(this.#readers, ([id, read]) => [id, read()])) };
+    return { history: this.#readHistory?.(), items: Object.fromEntries(Array.from(this.#readers, ([id, read]) => [id, read()])) };
   }
 
   #openPreview(item?: ContextCatalogItem) {
     const profile = this.#profile;
     const usage = this.#usage;
     if (!profile || this.#saves.has(usage) || !this.#profileForm.reportValidity()) return;
-    const { items } = this.#selectedItems();
-    const unsaved = Object.entries(items).some(([id, value]) => value !== (profile.items[id] ?? false));
+    const { items, history } = this.#selectedItems();
+    const unsaved = JSON.stringify(history) !== JSON.stringify(profile.history) || Object.entries(items).some(([id, value]) => value !== (profile.items[id] ?? false));
     const needsConversation = !item || item.kind === "conversation-history" || item.kind === "user-prefix";
     const input = {
       usage,
-      items,
+      items, history,
       conversationId: needsConversation && usage === "session-chat" ? this.#conversationId : undefined,
     };
     if (item) {
@@ -235,11 +244,11 @@ export class ContextSettings {
       return;
     }
 
-    const draft = usage === this.#conversationUsage ? this.#readDraft() : "";
+    const { text: draft, files } = usage === this.#conversationUsage ? this.#readDraft() : { text: "", files: [] };
     const message = draft ? MessageTextSchema.safeParse(draft) : undefined;
     const draftFeedback = message?.success === false
       ? `草稿超出了发送上限。${message.error.issues[0]?.message ?? ""}` : undefined;
-    this.#preview.open({ ...input, userMessage: message?.data }, "整体预览", unsaved, draftFeedback);
+    this.#preview.open({ ...input, userMessage: message?.data }, "整体预览", unsaved, draftFeedback, files);
   }
 
   async #saveProfile() {

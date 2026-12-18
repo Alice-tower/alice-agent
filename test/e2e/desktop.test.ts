@@ -398,7 +398,7 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   await contextOption("查询时间").check();
   await saveContext();
   assert.deepEqual(context.profile("scheduled-task").items, {
-    "rule.system-prompt": false, "rule.history": false,
+    "rule.system-prompt": false,
     "rule.input-source": false, "rule.message-time": 2, "tool.backend-time": true,
   });
   await rulesUsage().selectOption("session-chat");
@@ -473,8 +473,8 @@ test("Electron connects, chats through a Pi tool loop, cancels, and restores his
   assert.equal(calls, 0);
   await saveContext();
   assert.deepEqual(context.profile("session-chat"), {
-    usage: "session-chat",
-    items: { "rule.system-prompt": false, "rule.history": false,
+    usage: "session-chat", history: { enabled: false, userImages: 3, toolImages: 1 },
+    items: { "rule.system-prompt": false,
       "rule.input-source": true, "rule.message-time": 1, "tool.backend-time": true },
   });
   await sidebarButton("收起侧栏").click();

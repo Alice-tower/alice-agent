@@ -1,7 +1,19 @@
-import type { AssistantMessage, CompletionRequest, JsonObject, LlmProvider, ModelHttpRequest, ProviderMessage, TokenUsage, ToolDefinition } from "../provider/index.ts";
+import { z } from "zod";
+import type { AssistantMessage, CompletionRequest, InputPart, JsonObject, LlmProvider, ModelHttpRequest, ProviderMessage, TokenUsage, ToolDefinition } from "../provider/index.ts";
+
+// References stay on the tool event. Only content is passed to Pi and the provider.
+export const ToolImageSchema = z.strictObject({
+  id: z.string().min(1), width: z.int().positive(), height: z.int().positive(),
+  byteSize: z.int().positive(), mimeType: z.literal("image/webp"),
+});
+
+export interface RuntimeToolResult {
+  content: InputPart[];
+  image?: z.infer<typeof ToolImageSchema>;
+}
 
 export interface RuntimeTool extends ToolDefinition {
-  execute(args: JsonObject, signal: AbortSignal): Promise<string>;
+  execute(args: JsonObject, signal: AbortSignal, context?: { hasImage(data: string): boolean }): Promise<RuntimeToolResult>;
 }
 
 export interface RuntimeRequest {
@@ -56,7 +68,7 @@ export type RuntimeEvent =
   | { type: "assistant-message"; message: AssistantMessage; turn: number; incomplete?: true }
   | (ToolInvocation & { type: "tool-register"; signal: AbortSignal; acknowledge(registeredAt?: number): void })
   | (ToolInvocation & { type: "tool-start"; arguments: JsonObject; startedAt?: number; registeredAt?: number; skipped?: true })
-  | (ToolInvocation & { type: "tool-end"; content: string; isError: boolean })
+  | (ToolInvocation & RuntimeToolResult & { type: "tool-end"; isError: boolean })
   | (ToolInvocation & { type: "tool-skipped"; arguments: JsonObject; registeredAt: number; finishedAt: number })
   | { type: "done"; result: RuntimeResult };
 

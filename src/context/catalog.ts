@@ -38,6 +38,9 @@ export class ContextCatalog {
 
   initialize(tools: readonly ContextToolRegistration[]) {
     const definitions = new Map<string, { item: RegisteredItem; defaultValue: ContextConfigValue }>();
+    definitions.set("rule.history", {
+      item: { id: "rule.history", kind: "conversation-history", displayName: "会话历史", configType: "boolean" }, defaultValue: true,
+    });
     for (const { id, displayName, sortOrder, kind, defaultValue } of runContextRules) {
       const configType = typeof defaultValue === "number" ? "integer" : "boolean";
       definitions.set(id, { item: { id, displayName, sortOrder, kind, configType }, defaultValue });
@@ -62,7 +65,7 @@ export class ContextCatalog {
   }
 
   defaults(usage: ContextUsage) {
-    return [...this.#entries.values()].map(({ item, defaultValue }) =>
+    return [...this.#entries.values()].filter(({ item }) => item.kind !== "conversation-history").map(({ item, defaultValue }) =>
       [item.id, usage === "scheduled-task" && item.kind === "tool" ? false : defaultValue] as const);
   }
 
@@ -70,7 +73,7 @@ export class ContextCatalog {
 
   list(): ContextCatalogItem[] {
     return [...this.#entries.values()].map(({ item }) => ({ ...item }))
-      .sort((a, b) => kindOrder[a.kind] - kindOrder[b.kind] || a.sortOrder - b.sortOrder || a.id.localeCompare(b.id, "en"));
+      .sort((a, b) => kindOrder[a.kind] - kindOrder[b.kind] || (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.id.localeCompare(b.id, "en"));
   }
 
   createPrompt({ displayName, content }: SystemPromptInput): SystemPrompt {
@@ -94,7 +97,11 @@ export class ContextCatalog {
   edit(id: string, edit: ContextCatalogEdit): ContextCatalogItem {
     const entry = this.#entries.get(id);
     if (!entry) throw new ContextConfigurationError(404, "上下文目录项不存在。");
-    const next = { ...entry.item, displayName: edit.displayName, sortOrder: edit.sortOrder ?? entry.item.sortOrder };
+    const next = { ...entry.item, displayName: edit.displayName };
+    if (edit.sortOrder !== undefined) {
+      if (next.kind === "conversation-history") throw new ContextConfigurationError(400, "会话历史位置固定。");
+      next.sortOrder = edit.sortOrder;
+    }
     if (edit.content !== undefined) {
       if (next.kind !== "system-prompt") throw new ContextConfigurationError(400, "只有系统提示词可以编辑正文。");
       next.content = edit.content;
@@ -105,6 +112,7 @@ export class ContextCatalog {
   }
 
   reorder(kind: ContextCatalogItem["kind"], itemIds: readonly string[]): ContextCatalogItem[] {
+    if (kind === "conversation-history") throw new ContextConfigurationError(400, "会话历史位置固定。");
     const catalog = this.list();
     const group = catalog.filter(item => item.kind === kind);
     const invalidOrder = "排序必须包含同一分组的全部目录项，每项只能出现一次。";

@@ -70,7 +70,7 @@ test("v11 prompts migrate once, preserve per-usage choices and can all be delete
     const expected = usage === "scheduled-task" ? edited.content + "\n\n" + added.content : edited.content;
     assert.deepEqual(run.messages.filter(message => message.role === "system"),
       usage === "session-chat" ? [] : [{ role: "system", content: expected }]);
-    const preview = second.context.preview({ ...input, usage, items: {}, itemId: added.id });
+    const preview = await second.context.preview({ ...input, usage, items: {}, itemId: added.id });
     assert.equal(preview.sections[0]?.text, usage === "scheduled-task" ? added.content : undefined);
   }
   second.context.deleteSystemPrompt(baseId);
@@ -87,7 +87,7 @@ test("v11 prompts migrate once, preserve per-usage choices and can all be delete
       assert.ok(!run.assembly.rules.some(item => item.kind === "system-prompt"));
     }
     const saved = await profiles.load();
-    assert.ok(saved?.every(profile => profile.version === 2 && [baseId, added.id, oldInstructions].every(id => !Object.hasOwn(profile.items, id))));
+    assert.ok(saved?.every(profile => profile.version === 3 && [baseId, added.id, oldInstructions].every(id => !Object.hasOwn(profile.items, id))));
     const recreated = third.context.createSystemPrompt(edited);
     assert.notEqual(recreated.id, baseId);
     for (const usage of usages) assert.equal(third.context.profile(usage).items[recreated.id], false);

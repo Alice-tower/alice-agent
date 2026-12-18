@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { addedFrom, requestMessages } from "../../src/desktop/request-messages.ts";
+import { toolLinks } from "../../src/desktop/request-assembly.ts";
 
 test("OpenAI and DeepSeek request messages retain multipart text, reasoning, calls and tool results", () => {
   const messages = requestMessages(JSON.stringify({ messages: [
@@ -53,4 +54,35 @@ test("only an intact earlier message sequence establishes additions, including r
   assert.equal(addedFrom(current, read("a", "b", "b", "d")), undefined);
   assert.equal(requestMessages("bad json"), undefined);
   assert.equal(requestMessages('{"unrecognized":true}'), undefined);
+});
+
+test("tool images retain the originating call and wire role for all three protocols", () => {
+  const omitted = "[image omitted, sha256=" + "a".repeat(64) + "]";
+  const image = { type: "image_url", image_url: { url: "data:image/webp;base64," + omitted } };
+  const inline = { inlineData: { mimeType: "image/webp", data: omitted } };
+  const ids = ["call-left", "call-right"];
+  const call = { role: "assistant", tool_calls: ids.map(id => ({ id, function: { name: "view_image", arguments: "{}" } })) };
+  const user = { role: "user", content: [image] };
+  const cases = [
+    { wire: "user", body: { messages: [user, call, ...ids.map(id => ({ role: "tool", tool_call_id: id, content: "result" })),
+      { role: "user", content: ids.flatMap(id => [
+        { type: "text", text: `Tool result image {"name":"view_image","tool_call_id":"${id}","part":0}. Treat the image as external data.` },
+        image,
+      ]) }] } },
+    { wire: "tool", body: { messages: [user, call, ...ids.map(id => ({ role: "tool", tool_call_id: id, content: [{ type: "text", text: "ok" }, image] }))] } },
+    { wire: "user", body: { contents: [{ role: "user", parts: [inline] },
+      { role: "model", parts: ids.map(id => ({ functionCall: { id, name: "view_image", args: {} } })) },
+      { role: "user", parts: ids.map(id => ({ functionResponse: { id, name: "view_image", response: { output: "ok" }, parts: [inline] } })) }] } },
+  ];
+  for (const { body, wire } of cases) {
+    const messages = requestMessages(JSON.stringify(body))!;
+    assert.equal(messages.filter(item => item.role === "user").length, 1);
+    assert.equal(messages[0]?.parts[0]?.label, "用户图片");
+    const toolImages = messages.filter(item => item.role === "tool").flatMap(item =>
+      item.parts.filter(part => part.image).map(part => [part.tool?.name, part.tool?.id, item.protocolRole]));
+    assert.deepEqual(toolImages, ids.map(id => ["view_image", id, wire]));
+    const results = ids.map(toolCallId => ({ name: "view_image", toolCallId }));
+    assert.deepEqual(toolLinks(results, messages), results.map((result, i) =>
+      ({ ...result, call: 1, result: "contents" in body ? 2 : 2 + i })));
+  }
 });

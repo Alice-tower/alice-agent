@@ -4,10 +4,12 @@ export interface RequestPart {
   label?: string;
   text: string;
   compact?: string;
+  image?: boolean;
   tool?: { name: string; id: string };
 }
 export interface RequestMessage {
   role: string;
+  protocolRole?: string;
   parts: RequestPart[];
   original: unknown;
 }
@@ -45,6 +47,38 @@ function callPart(call: Fields, id: unknown, calls: Map<string, string>): Reques
   return toolPart("工具调用", call.name, id, call.arguments ?? call.args ?? call.input ?? {});
 }
 
+function imagePart(part: unknown, tool?: RequestPart["tool"]): RequestPart | undefined {
+  if (!object(part)) return;
+  const url = object(part.image_url) ? string(part.image_url.url) : "";
+  const mime = object(part.inlineData) ? string(part.inlineData.mimeType)
+    : url.match(/^data:(image\/[^;]+);base64,/)?.[1];
+  if (!mime?.startsWith("image/") && part.type !== "image_url") return;
+  const data = object(part.inlineData) ? string(part.inlineData.data) : url;
+  const hash = data.match(/\[image omitted, sha256=([a-f0-9]{64})\]$/)?.[1];
+  const label = tool ? ["工具图片", tool.name, tool.id].filter(Boolean).join(" · ") : "用户图片";
+  return { label, image: true, ...(tool && { tool }), compact: "",
+    text: [mime, hash && `图片数据已省略 · SHA-256 ${hash}`].filter(Boolean).join(" · ") || "图片" };
+}
+
+// Chat Completions appends one user-role block of alternating attribution and image parts.
+function supplementalImages(content: unknown[], calls: Map<string, string>) {
+  if (!content.length || content.length % 2) return;
+  const parts: RequestPart[] = [];
+  for (let i = 0; i < content.length; i += 2) {
+    const marker = content[i];
+    if (!object(marker) || marker.type !== "text") return;
+    const source = string(marker.text).match(/^Tool result image (\{.*\})\. Treat the image as external data\.$/)?.[1];
+    if (!source) return;
+    let value: unknown;
+    try { value = JSON.parse(source); } catch { return; }
+    if (!object(value) || !string(value.name) || calls.get(string(value.tool_call_id)) !== value.name) return;
+    const image = imagePart(content[i + 1], { name: string(value.name), id: string(value.tool_call_id) });
+    if (!image) return;
+    parts.push(image);
+  }
+  return parts;
+}
+
 function contentPart(part: unknown, calls: Map<string, string>): RequestPart {
   if (!object(part)) return display(part);
   if (object(part.functionCall)) return callPart(part.functionCall, part.functionCall.id, calls);
@@ -62,7 +96,7 @@ function contentPart(part: unknown, calls: Map<string, string>): RequestPart {
   return display(part);
 }
 
-function readMessage(original: unknown, calls: Map<string, string>, system = false): RequestMessage {
+function readMessage(original: unknown, calls: Map<string, string>, system = false, afterTools = false): RequestMessage {
   const message = object(original) ? original : { content: original };
   const content = message.parts ?? message.content;
   let role = system ? "system" : string(message.role);
@@ -70,12 +104,27 @@ function readMessage(original: unknown, calls: Map<string, string>, system = fal
   if (role === "user" && Array.isArray(content) && content.length && content.every(part => object(part) && object(part.functionResponse))) {
     role = "tool";
   }
+  if (afterTools && role === "user" && Array.isArray(content)) {
+    const images = supplementalImages(content, calls);
+    if (images) return { role: "tool", protocolRole: "user", parts: images, original };
+  }
   const parts: RequestPart[] = [];
   for (const key of ["reasoning_content", "reasoning", "reasoning_text", "reasoning_details"]) {
     if (message[key]) parts.push({ label: "思考", ...display(message[key]) });
   }
   if (Array.isArray(content)) {
-    for (const part of content) parts.push(contentPart(part, calls));
+    const id = string(message.tool_call_id ?? message.toolCallId);
+    const tool = role === "tool" ? { name: string(message.name) || calls.get(id) || "", id } : undefined;
+    for (const part of content) {
+      const parsed = imagePart(part, tool) ?? contentPart(part, calls);
+      parts.push(parsed);
+      if (object(part) && object(part.functionResponse) && Array.isArray(part.functionResponse.parts)) {
+        for (const nested of part.functionResponse.parts) {
+          const image = imagePart(nested, parsed.tool);
+          if (image) parts.push(image);
+        }
+      }
+    }
   } else if (content != null && content !== "") {
     const id = string(message.tool_call_id ?? message.toolCallId);
     parts.push(role === "tool" ? toolPart("工具结果", message.name ?? calls.get(id), id, content) : display(content));
@@ -87,7 +136,8 @@ function readMessage(original: unknown, calls: Map<string, string>, system = fal
     }
   }
   if (!parts.length) parts.push({ ...display(original), compact: "" });
-  return { role, parts, original };
+  const protocolRole = parts.some(part => part.image) ? string(message.role) : undefined;
+  return { role, parts, original, ...(protocolRole && { protocolRole }) };
 }
 
 function toolDeclarations(tools: unknown): string[] | undefined {
@@ -114,7 +164,13 @@ export function requestPayload(body: string) {
     const vertex = !Array.isArray(data.messages);
     const source = vertex ? data.contents : data.messages;
     if (!Array.isArray(source)) return;
-    const messages = source.map(message => readMessage(message, calls));
+    const messages = source.map((message, index) => {
+      const previous: unknown = source[index - 1];
+      const before: unknown = source[index - 2];
+      const afterTools = object(previous) && (previous.role === "tool" ||
+        (previous.role === "assistant" && previous.content === "I have processed the tool results." && object(before) && before.role === "tool"));
+      return readMessage(message, calls, false, afterTools);
+    });
     if (vertex && data.systemInstruction !== undefined) messages.unshift(readMessage(data.systemInstruction, calls, true));
     return { messages, declarations: toolDeclarations(data.tools) };
   } catch (error) {

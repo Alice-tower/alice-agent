@@ -4,9 +4,25 @@ Provider 负责三层模型配置管理与模型服务接入，对上提供统�
 
 主要能力包括供应商与模型策略增删改查、功能首选策略配置、连接测试、服务连接与协议注册、模型发现、完整与流式生成、工具请求解析、取消和错误归一化。模型调用只完成单轮推理，不组装业务上下文、不执行工具，也不管理会话或任务。
 
-推理调用支持在 HTTP 发送前读取最终序列化的请求。回调返回方法、脱敏地址和原始 JSON 请求体，认证头和令牌交换留在发送链路。OpenAI 兼容与 DeepSeek 复用 Chat Completions 的 `fetch` 接驳，Vertex 使用 SDK 的请求级 `fetch`。 [Chat Completions](../../src/provider/openai-chat.ts) · [Vertex](../../src/provider/google-vertex.ts)
+推理调用支持在 HTTP 发送前读取最终序列化的请求。回调返回方法、脱敏地址和 JSON 请求体副本。副本中内联图片的 Base64 由省略标记和图片字节的 SHA-256 摘要替代，保留图片格式、位置和调用关联。实际发送的图片不变，认证头和令牌交换留在发送链路。OpenAI 兼容与 DeepSeek 复用 Chat Completions 的 `fetch` 接驳，Vertex 使用 SDK 的请求级 `fetch`。 [Chat Completions](../../src/provider/openai-chat.ts) · [Vertex](../../src/provider/google-vertex.ts)
 
 适配器从流式响应中校验并提取供应商报告的 Token 用量。用量回调只传已报告的计数，供运行时按次记录。完整推理结果可用输入和输出之和补齐缺失的总量，该推算值不写入请求记录。 [用量字段](backend/database.md#model_request_records)
+
+## 对话识图
+
+对话统一选用支持图片输入的模型。用户发图和工具读图都由当前对话模型直接理解，沿用现有模型策略，不增加视觉能力开关、纯文本模型降级或备用识图模型。各协议如何发送图片由 Provider 适配，图片处理和保存见 [后端图片约定](backend.md#对话图片)。
+
+Provider 和运行时已支持用户消息与工具结果中的图文内容。桌面支持[发图和回看](desktop.md#对话图片)，模型可用 [view_image](backend.md#查看图片工具) 查看后端图片。以下转换通过 [模拟 HTTP 测试](../../test/runtime/vision.test.ts) 验证，未调用真实视觉模型。
+
+| 协议 | 用户图片 | 工具图片 |
+| --- | --- | --- |
+| OpenAI Chat | `image_url` 数据 URL | 先发同批全部工具结果，再合并为一条 `user` 消息补发图片。每张图前标明工具名、调用 ID 和内容位置 |
+| DeepSeek Chat | `image_url` 数据 URL | 图文按原顺序放在对应 `tool` 消息中，保留 `tool_call_id` |
+| Vertex Gemini | `inlineData` | 图片放在对应的 `functionResponse.parts` 中，文字放在 `response` 中 |
+
+协议转换仅影响实际请求。工具结果仍归原调用，不新增用户消息。同一条助手消息内的工具调用 ID 必须唯一，结果配对完成后，后续轮次可复用相同 ID。跨模型转换 ID 的映射只在该轮生效。接驳入口见 [统一消息契约](../../src/provider/contracts.ts)、[Pi 消息转换](../../src/provider/pi-messages.ts) 和 [请求记录](../../src/provider/request-capture.ts)。
+
+三个适配器对含图请求统一执行 48 MiB 的本地上限。组装时按每次出现的图片累计 Base64 大小，记录和发送前再校验最终 JSON 的 UTF-8 字节数，包含正文、工具声明及协议字段。超限时返回 `image-request-too-large`，本轮不发送、不生成请求流水，也不自动删减图片。纯文本请求不受该上限影响。见 [ImageRequestSize](../../src/provider/image-request-size.ts)。
 
 ## 核心类与入口
 

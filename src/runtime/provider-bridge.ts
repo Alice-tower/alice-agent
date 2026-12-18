@@ -1,12 +1,12 @@
 import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 import type { AssistantMessage as PiAssistantMessage } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
-import { ProviderError, type TokenUsage } from "../provider/index.ts";
+import { ProviderError, type ProviderMessage, type TokenUsage } from "../provider/index.ts";
 import type { RequestCompletion, RequestContext, RuntimeRequest, RuntimeResult, RuntimeServices } from "./contracts.ts";
 import { abortable } from "./channel.ts";
 import { declaredTools, emptyUsage, fromPi, piAssistant } from "./messages.ts";
 
-export function providerBridge(request: RuntimeRequest, services: RuntimeServices, signal: AbortSignal, currentTurn: () => number, failed: (code: string, message: string) => void): StreamFn {
+export function providerBridge(request: RuntimeRequest, services: RuntimeServices, signal: AbortSignal, onInput: (messages: ProviderMessage[]) => void, currentTurn: () => number, failed: (code: string, message: string) => void): StreamFn {
   return (model, context) => {
     const turn = currentTurn();
     const stream = createAssistantMessageEventStream();
@@ -29,6 +29,7 @@ export function providerBridge(request: RuntimeRequest, services: RuntimeService
       try {
         const messages = context.messages.map(fromPi).filter(message => message.role !== "system" || message.content !== "");
         const input = services.prepareContext ? await abortable(services.prepareContext(messages, signal), signal) : messages;
+        onInput(input);
         const tools = declaredTools(getCurrentTools(context.messages));
         const observer = services.onModelRequest;
         const requestContext: RequestContext | undefined = observer && {

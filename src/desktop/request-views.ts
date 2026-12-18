@@ -31,6 +31,7 @@ function messageRow(bridge: DesktopBridge, message: RequestMessage, index: numbe
   const name = textElement("strong", roleLabel(message.role));
   const number = textElement("span", String(index + 1).padStart(2, "0"));
   summary.append(number, name);
+  if (message.protocolRole) summary.append(textElement("small", `协议角色 ${message.protocolRole}`));
   if (added) summary.append(textElement("small", "本轮新增"));
   details.append(summary);
   for (const part of message.parts) {

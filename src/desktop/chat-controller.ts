@@ -1,10 +1,10 @@
-import { isRunActive, MessageTextSchema } from "../api/contracts.ts";
-import type { ChatMessage, Conversation, ExecutionSnapshot, ModelRequestScope, UserMessagePrefix } from "../api/contracts.ts";
+import { isRunActive, MessageBodySchema } from "../api/contracts.ts";
+import type { ImageInfo, ChatMessage, Conversation, ExecutionSnapshot, ModelRequestScope, UserMessagePrefix } from "../api/contracts.ts";
 import type { DesktopBridge, RunReference, RunUpdate } from "./bridge.ts";
 import type { RendererSession } from "./renderer-session.ts";
 
 type ChatBridge = Pick<DesktopBridge, "conversations" | "conversation" | "createConversation" | "persistentChat"
-  | "submit" | "submitPersistentChat" | "watch" | "onRun" | "cancel">;
+  | "uploadImage" | "submit" | "submitPersistentChat" | "watch" | "onRun" | "cancel">;
 
 export interface ChatView {
   readonly title: string;
@@ -19,6 +19,7 @@ export interface ChatState {
   readonly currentRun?: ExecutionSnapshot;
   readonly loading: boolean;
   readonly sending: boolean;
+  readonly uploading?: boolean;
   readonly cancelPending: boolean;
 }
 
@@ -32,6 +33,7 @@ interface ChatEvents {
 }
 
 interface PendingSubmit {
+  text: string;
   requestId: string;
   revision: number;
 }
@@ -47,10 +49,10 @@ function assistantEntry(run: ExecutionSnapshot): ChatMessage {
   };
 }
 
-function userEntry(target: ModelRequestScope, run: ExecutionSnapshot, text: string, userPrefix?: UserMessagePrefix): ChatMessage {
+function userEntry(target: ModelRequestScope, run: ExecutionSnapshot, text: string, userPrefix?: UserMessagePrefix, images?: ImageInfo[]): ChatMessage {
   return {
     id: target === "persistent-chat" ? run.requestId : run.id, runId: run.id, role: "user", text, createdAt: run.createdAt,
-    ...(userPrefix && { userPrefix }),
+    ...(userPrefix && { userPrefix }), ...(images && { images }),
   };
 }
 
@@ -67,6 +69,7 @@ export class ChatController {
   readonly #events: ChatEvents;
   readonly #pendingSubmits = new Map<ModelRequestScope, Map<string, PendingSubmit>>();
   readonly #pendingCancels = new Set<string>();
+  #upload?: AbortController;
   #selectionGeneration = 0;
   #historyGeneration = 0;
   #listGeneration = 0;
@@ -111,11 +114,13 @@ export class ChatController {
   }
 
   startConnecting() {
-    this.#update({ sending: false });
+    this.#upload?.abort();
+    this.#update({ sending: false, uploading: false });
     this.#events.error();
   }
 
   reset() {
+    this.#upload?.abort();
     this.#selectionGeneration++;
     this.#historyGeneration++;
     this.#listGeneration++;
@@ -146,7 +151,7 @@ export class ChatController {
       return { title: conversation.title, messages, runs };
     }
     const { entries } = await this.#session.unwrap(this.#bridge.persistentChat());
-    const messages = entries.flatMap(({ text, run, userPrefix }) => [userEntry(target, run, text, userPrefix), assistantEntry(run)]);
+    const messages = entries.flatMap(({ text, run, userPrefix, images }) => [userEntry(target, run, text, userPrefix, images), assistantEntry(run)]);
     return { title: "常驻对话", messages, runs: entries.map(entry => entry.run) };
   }
 
@@ -228,34 +233,58 @@ export class ChatController {
 
   #confirm(target: ModelRequestScope, runs: readonly ExecutionSnapshot[]) {
     const drafts = this.#pendingSubmits.get(target);
-    if (!drafts) return;
+    if (!drafts || this.#state.selected !== target) return;
     const confirmed = new Set(runs.map(run => run.requestId));
-    for (const [text, { requestId, revision }] of drafts) {
+    for (const [key, { text, requestId, revision }] of drafts) {
       if (!confirmed.has(requestId)) continue;
-      drafts.delete(text);
-      if (this.#state.selected === target) this.#events.confirmed(text, revision);
+      drafts.delete(key);
+      this.#events.confirmed(text, revision);
     }
     if (!drafts.size) this.#pendingSubmits.delete(target);
   }
 
-  async send(text: string, revision: number) {
-    if (!text || !this.canSend) return;
-    const message = MessageTextSchema.safeParse(text);
+  async send(text: string, revision: number, files: readonly File[] = []) {
+    if ((!text && !files.length) || !this.canSend) return;
+    const message = MessageBodySchema.safeParse(text);
     if (!message.success) return this.#events.error(message.error.issues[0]?.message ?? "消息正文无效。");
     const generation = this.#session.generation;
     let target = this.#state.selected;
     this.#events.error();
+    const upload = files.length ? new AbortController() : undefined;
+    this.#upload = upload;
     this.#update({ sending: true });
     try {
       target ??= await this.create();
-      if (generation !== this.#session.generation || this.#state.selected !== target) return;
+      if (upload?.signal.aborted || generation !== this.#session.generation || this.#state.selected !== target) return;
       if (target === undefined) throw new Error("请先建立会话。");
       const selection = this.#selectionGeneration;
+      // The ordered IDs are only known after upload. A history refresh can confirm
+      // and remove the original submission while those uploads are in flight.
+      const pendingAtStart = upload && new Map(this.#pendingSubmits.get(target));
+      const imageIds: string[] = [];
+      if (upload) {
+        this.#update({ uploading: true });
+        const stale = () => upload.signal.aborted || generation !== this.#session.generation || selection !== this.#selectionGeneration;
+        for (const file of files) {
+          const bytes = await file.arrayBuffer();
+          if (stale()) return;
+          const info = await this.#session.unwrap(this.#bridge.uploadImage(bytes), generation);
+          if (stale()) return;
+          imageIds.push(info.id);
+        }
+        this.#update({ uploading: false });
+      }
       const drafts = this.#pendingSubmits.get(target) ?? new Map<string, PendingSubmit>();
-      const requestId = drafts.get(text)?.requestId ?? crypto.randomUUID();
-      drafts.set(text, { requestId, revision });
+      const key = JSON.stringify([message.data, ...imageIds]);
+      const retry = pendingAtStart?.get(key);
+      if (retry && !drafts.has(key)) {
+        if (retry.revision !== revision) this.#events.confirmed(text, revision);
+        return;
+      }
+      const requestId = drafts.get(key)?.requestId ?? crypto.randomUUID();
+      drafts.set(key, { requestId, text, revision });
       this.#pendingSubmits.set(target, drafts);
-      const input = { requestId, text: message.data };
+      const input = { requestId, text: message.data, ...(imageIds.length && { imageIds }) };
       const run = await this.#session.unwrap(target === "persistent-chat"
         ? this.#bridge.submitPersistentChat(input) : this.#bridge.submit(target, input), generation);
       if (run.requestId !== requestId) throw new Error("后端返回的提交结果与请求不匹配。");
@@ -263,16 +292,16 @@ export class ChatController {
       const { selected, detail } = this.#state;
       if (selection !== this.#selectionGeneration || selected !== target || !detail) return;
       const messages = [...detail.messages];
-      for (const item of [userEntry(target, run, text, run.userPrefix), assistantEntry(run)]) {
+      for (const item of [userEntry(target, run, text, run.userPrefix, run.images), assistantEntry(run)]) {
         if (!messages.some(existing => existing.runId === run.id && existing.role === item.role)) messages.push(item);
       }
       this.#update({ detail: { ...detail, messages }, currentRun: latestRun(this.#state.currentRun, run) });
       void this.#watch(target).catch(error => { if (selection === this.#selectionGeneration) this.#events.error(error); });
       void this.#refresh(target);
     } catch (error) {
-      if (generation === this.#session.generation && this.#state.selected === target) this.#events.error(error);
+      if (!upload?.signal.aborted && generation === this.#session.generation && this.#state.selected === target) this.#events.error(error);
     } finally {
-      if (generation === this.#session.generation) this.#update({ sending: false });
+      if (generation === this.#session.generation && !upload?.signal.aborted) this.#update({ sending: false, uploading: false });
     }
   }
 
@@ -281,6 +310,11 @@ export class ChatController {
   }
 
   async cancel() {
+    if (this.#state.uploading) {
+      this.#upload?.abort();
+      this.#update({ uploading: false, sending: false });
+      return;
+    }
     const { selected, currentRun } = this.#state;
     if (selected === undefined || !currentRun || !this.canCancel) return;
     const id = currentRun.id;

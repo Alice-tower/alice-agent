@@ -27,8 +27,8 @@ const errorBanner = element("error");
 let info: ServerInfo | undefined;
 
 const composer = new Composer(
-  (text, revision) => { void chat.send(text, revision); },
-  () => { void chat.cancel(); },
+  (text, revision, files) => { void chat.send(text, revision, files); },
+  () => { void chat.cancel(); }, showError,
 );
 const messages = new MessageList(bridge);
 const conversations = new ConversationList(
@@ -51,7 +51,7 @@ const chat = new ChatController(bridge, session, {
   error: showError,
 });
 
-const contextSettings = new ContextSettings(bridge, updateSettingsControls, () => composer.text);
+const contextSettings = new ContextSettings(bridge, updateSettingsControls, () => composer.draft);
 const settings = new SettingsPanel({
   models: new ModelSettings(bridge, refreshInfo, updateSettingsControls),
   context: contextSettings,
@@ -103,14 +103,15 @@ function updateChatControls() {
   const { connected } = connection;
   conversations.setEnabled(connected && !chat.state.sending);
   composer.updateControls({
-    connected, canSend: !policyHint() && chat.canSend,
-    active: isRunActive(chat.state.currentRun?.status), canCancel: chat.canCancel,
+    connected, canSend: !policyHint() && chat.canSend, sending: chat.state.sending,
+    active: isRunActive(chat.state.currentRun?.status), canCancel: chat.canCancel, uploading: !!chat.state.uploading,
   });
 }
 
 function renderChat(state: ChatState, previous?: ChatState) {
   const { selected, detail, currentRun } = state;
   const changed = !previous || previous.selected !== selected;
+  if (changed) composer.select(selected);
   if (changed || previous.conversations !== state.conversations) {
     conversations.render(state.conversations, selected);
   }

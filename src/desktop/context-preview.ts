@@ -1,11 +1,14 @@
 import type { ContextPreview, ContextPreviewInput } from "../api/contracts.ts";
 import type { BridgeResult, DesktopBridge } from "./bridge.ts";
+import { ChatImages, thumbnail } from "./chat-images.ts";
+import { historyCounts } from "./history-settings.ts";
 import { navigateDetailTabs, selectDetailTab } from "./detail-tabs.ts";
 
 interface PreviewSession {
   input: ContextPreviewInput;
   unsaved: boolean;
   draftFeedback?: string;
+  files: File[];
 }
 
 type PreviewSection = ContextPreview["sections"][number];
@@ -55,7 +58,7 @@ function previewBlock(id: string, name: string, content: string | undefined, not
 
 function ruleNote(section: PreviewSection, scheduled: boolean): string {
   switch (section.status) {
-    case "applied": return section.lifetime === "temporary" ? "临时注入，仅用于本次任务。"
+    case "applied": return section.imageCounts ? historyCounts(section.imageCounts) : section.lifetime === "temporary" ? "临时注入，仅用于本次任务。"
       : section.lifetime === "permanent" ? "永久注入，可随会话历史回放。" : "";
     case "disabled": return "当前配置已关闭。";
     case "no-content": return "当前条件下没有可加入的内容。";
@@ -75,12 +78,14 @@ export class ContextPreviewDialog {
   readonly #pane = element<HTMLElement>("context-preview-pane");
   readonly #feedback = element<HTMLElement>("context-preview-feedback");
   readonly #content = element<HTMLElement>("context-preview-content");
+  readonly #gallery: ChatImages;
   #session: PreviewSession | undefined;
   #selectedRuleId: string | undefined;
   #generation = 0;
 
   constructor(bridge: DesktopBridge) {
     this.#bridge = bridge;
+    this.#gallery = new ChatImages(bridge, this.#pane);
     element("close-context-preview").addEventListener("click", () => this.close());
     this.#dialog.addEventListener("cancel", event => { event.preventDefault(); this.close(); });
     this.#plan.addEventListener("change", () => {
@@ -90,8 +95,8 @@ export class ContextPreviewDialog {
     this.#rules.addEventListener("keydown", navigateDetailTabs);
   }
 
-  open(input: ContextPreviewInput, title: string, unsaved: boolean, draftFeedback?: string): void {
-    const session = { input, unsaved, draftFeedback };
+  open(input: ContextPreviewInput, title: string, unsaved: boolean, draftFeedback?: string, files: File[] = []): void {
+    const session = { input, unsaved, draftFeedback, files };
     this.#session = session;
     this.#selectedRuleId = undefined;
     const overall = input.itemId === undefined;
@@ -109,6 +114,7 @@ export class ContextPreviewDialog {
 
   close(): void {
     if (!this.#session) return;
+    this.#gallery.reset();
     this.#session = undefined;
     this.#generation++;
     this.#dialog.close();
@@ -213,18 +219,38 @@ export class ContextPreviewDialog {
   }
 
   #showRule(section: PreviewSection | undefined, scheduled: boolean, notes: readonly string[]): void {
+    this.#gallery.reset();
     const text = section?.text;
     const reason = section ? ruleNote(section, scheduled) : "";
-    this.#showContent(text ? [previewText(text)] : [], [...notes, reason || (text ? "" : "当前没有可预览的内容。")]);
+    const blocks: HTMLElement[] = text ? [previewText(text)] : [];
+    if (section?.images?.length) blocks.unshift(this.#gallery.row(section.images));
+    this.#showContent(blocks, [...notes, reason || (text ? "" : "当前没有可预览的内容。")]);
   }
 
   #showAssembly(preview: ContextPreview, scheduled: boolean, notes: readonly string[], draftFeedback?: string): void {
     const applied = preview.sections.filter(section => section.status === "applied");
-    const blocks = applied.map(section => previewBlock(`rule-${section.id}`, section.displayName, section.text, ruleNote(section, scheduled)));
+    this.#gallery.reset();
+    const blocks = applied.map(section => {
+      const block = previewBlock(`rule-${section.id}`, section.displayName, section.text, ruleNote(section, scheduled));
+      if (section.images?.length) block.querySelector("pre")?.before(this.#gallery.row(section.images));
+      return block;
+    });
     if (draftFeedback) return this.#showContent(blocks, [...notes, draftFeedback]);
     const toolsAt = applied.findIndex(section => section.kind === "tool");
-    const note = preview.userMessage === undefined ? (scheduled ? "请选择定时计划。" : "当前没有输入草稿。") : "";
-    blocks.splice(toolsAt < 0 ? blocks.length : toolsAt, 0, previewBlock("user-message", "用户消息", preview.userMessage, note));
+    const files = this.#session?.files ?? [];
+    const note = preview.userMessage === undefined && !files.length ? (scheduled ? "请选择定时计划。" : "当前没有输入草稿。") : "";
+    const user = previewBlock("user-message", "用户消息", preview.userMessage, note);
+    if (files.length) {
+      const tray = document.createElement("div");
+      tray.className = "chat-images";
+      for (const file of files) {
+        const slot = document.createElement("div");
+        slot.append(thumbnail(file, file.name));
+        tray.append(slot);
+      }
+      user.append(tray);
+    }
+    blocks.splice(toolsAt < 0 ? blocks.length : toolsAt, 0, user);
     this.#showContent(blocks, notes);
   }
 

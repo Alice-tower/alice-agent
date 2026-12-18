@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ModelRequestDetailSchema, ModelRequestSummarySchema, RunIdSchema, RunUsageSchema, TokenCountsSchema } from "../api/contracts.ts";
 import type { ModelRequestGroup, RunUsage, TokenCounts } from "../api/contracts.ts";
 import type { FinishModelRequest, ModelRequestRecord } from "../run-execution/index.ts";
+import { inputPreview } from "./chat-input.ts";
 import { SqliteTextSchema } from "./sqlite-text.ts";
 import { writeTransaction } from "./transaction.ts";
 
@@ -144,7 +145,7 @@ export class SqliteModelRequests {
   list(): ModelRequestGroup[] {
     // Start with the bounded detail table, even when a scope has years of requests.
     const rows = this.#db.prepare(`
-      SELECT ${summaryFields}, input.created_at AS inputCreatedAt, substr(CAST(input.text AS BLOB), 1, 480) AS inputPreview
+      SELECT ${summaryFields}, input.created_at AS inputCreatedAt, coalesce(substr(CAST(input.text AS BLOB), 1, 480), x'') AS inputPreview
       FROM model_request_details AS detail
       CROSS JOIN model_request_records AS record ON record.id=detail.request_id
       JOIN ${this.#inputTable} AS input ON input.id=record.run_id AND input.id=input.run_id${this.#sessionFilter}
@@ -152,11 +153,11 @@ export class SqliteModelRequests {
     `).all(this.#scope);
     const groups = new Map<string, ModelRequestGroup>();
     for (const row of rows) {
-      const { inputCreatedAt, inputPreview, ...summary } = listRowSchema.parse(row);
+      const { inputCreatedAt, inputPreview: text, ...summary } = listRowSchema.parse(row);
       const group = groups.get(summary.runId);
       if (group) group.requests.unshift(summary);
       else groups.set(summary.runId, {
-        runId: summary.runId, inputCreatedAt, inputPreview: inputPreview.slice(0, 120).toWellFormed(), requests: [summary],
+        runId: summary.runId, inputCreatedAt, inputPreview: inputPreview(text, 120), requests: [summary],
       });
     }
     return [...groups.values()];

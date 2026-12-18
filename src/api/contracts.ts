@@ -1,10 +1,13 @@
 import { z } from "zod";
-import { MAX_MESSAGE_TEXT_BYTES, MessageTextSchema } from "./message-text.ts";
+import { ImageInfoSchema, MessageImagesSchema, UserImageIdsSchema } from "./images.ts";
+import { MAX_MESSAGE_TEXT_BYTES, MessageBodySchema, MessageTextSchema } from "./message-text.ts";
 import { ScheduledTaskSourceSchema } from "./scheduled-tasks.ts";
 
-export { MAX_MESSAGE_TEXT_BYTES, MessageTextSchema } from "./message-text.ts";
+export { MAX_MESSAGE_TEXT_BYTES, MessageBodySchema, MessageTextSchema } from "./message-text.ts";
 
-export const API_VERSION = 24;
+export * from "./images.ts";
+
+export const API_VERSION = 27;
 export const API_VERSION_MISMATCH = "version-mismatch";
 export const CLIENT_HEARTBEAT_INTERVAL_MS = 10_000;
 export const DEFAULT_CLIENT_SESSION_TIMEOUT_SECONDS = 30;
@@ -41,11 +44,20 @@ export const ContextCatalogItemSchema = z.discriminatedUnion("kind", [
   catalogMetadata.extend({
     kind: z.literal("system-prompt"), configType: z.literal("boolean"), content: SystemPromptInputSchema.shape.content,
   }),
-  catalogMetadata.extend({ kind: ContextCatalogKindSchema.exclude(["system-prompt"]) }),
+  catalogMetadata.extend({ kind: ContextCatalogKindSchema.exclude(["system-prompt", "conversation-history"]) }),
+  catalogMetadata.extend({ id: z.literal("rule.history"), kind: z.literal("conversation-history"), configType: z.literal("boolean"), sortOrder: z.never().optional() }),
 ]);
 export const ContextConfigValueSchema = z.union([z.boolean(), z.number().int(), z.string()]);
-export const ContextSelectionSchema = z.strictObject({ items: z.record(ContextItemIdSchema, ContextConfigValueSchema) });
-export const ContextProfileSchema = ContextSelectionSchema.extend({ usage: ContextUsageSchema });
+const retention = z.union([z.literal("all"), z.literal("placeholder"), z.int().positive()]);
+export const HistorySettingsSchema = z.strictObject({ enabled: z.boolean(), userImages: retention, toolImages: retention });
+export type HistorySettings = z.infer<typeof HistorySettingsSchema>;
+const imageCounts = z.strictObject({ full: z.int().nonnegative(), placeholders: z.int().nonnegative(), missing: z.int().nonnegative() });
+export type HistoryImageCounts = z.infer<typeof imageCounts>;
+export const ContextSelectionSchema = z.strictObject({
+  items: z.record(ContextItemIdSchema, ContextConfigValueSchema).refine(items => !Object.hasOwn(items, "rule.history")),
+  history: HistorySettingsSchema.optional(),
+});
+export const ContextProfileSchema = ContextSelectionSchema.extend({ usage: ContextUsageSchema, history: HistorySettingsSchema });
 export type ContextUsage = z.infer<typeof ContextUsageSchema>;
 export type ContextCatalogEdit = z.infer<typeof ContextCatalogEditSchema>;
 export type ContextCatalogItem = z.infer<typeof ContextCatalogItemSchema>;
@@ -189,6 +201,7 @@ export const RunContentSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("tool"), callId: z.string(), name: z.string(), arguments: z.string(),
     status: z.enum(["running", "completed", "failed", "skipped", "unknown"]), output: z.string().optional(),
+    image: ImageInfoSchema.optional(),
     registeredAt: z.number().optional(), startedAt: z.number().optional(), finishedAt: z.number().optional(),
   }),
 ]);
@@ -233,22 +246,24 @@ export const UserMessagePrefixSchema = z.strictObject({
 });
 export type UserMessagePrefixPart = z.infer<typeof UserMessagePrefixPartSchema>;
 export type UserMessagePrefix = z.infer<typeof UserMessagePrefixSchema>;
-const prefixFields = { userPrefix: UserMessagePrefixSchema.optional() };
-export const RunSubmissionSchema = RunSchema.extend(prefixFields);
-export const PersistentChatSubmissionSchema = ExecutionSnapshotSchema.extend(prefixFields);
+const inputFields = { userPrefix: UserMessagePrefixSchema.optional(), images: MessageImagesSchema.optional() };
+export const RunSubmissionSchema = RunSchema.extend(inputFields);
+export const PersistentChatSubmissionSchema = ExecutionSnapshotSchema.extend(inputFields);
 const messageFields = { id: z.string(), createdAt: z.number(), runId: RunIdSchema };
 export const ChatMessageSchema = z.discriminatedUnion("role", [
-  z.object({ ...messageFields, ...prefixFields, role: z.literal("user"), text: z.string() }),
+  z.object({ ...messageFields, ...inputFields, role: z.literal("user"), text: z.string() }),
   z.object({ ...messageFields, role: z.literal("assistant") }),
 ]);
 export const ConversationDetailSchema = z.object({
   conversation: ConversationSchema, messages: z.array(ChatMessageSchema), runs: z.array(RunSchema),
 });
-export const PersistentChatEntrySchema = z.object({ text: z.string(), ...prefixFields, run: ExecutionSnapshotSchema });
+export const PersistentChatEntrySchema = z.object({ text: z.string(), ...inputFields, run: ExecutionSnapshotSchema });
 export const PersistentChatDetailSchema = z.object({ entries: z.array(PersistentChatEntrySchema) });
 export const SubmitMessageSchema = z.strictObject({
-  requestId: z.uuid(), text: MessageTextSchema,
-});
+  requestId: z.uuid(),
+  text: MessageBodySchema.default(""),
+  imageIds: UserImageIdsSchema.optional(),
+}).refine(input => input.text.length > 0 || input.imageIds !== undefined, "请输入消息正文或选择图片。");
 export type ServerInfo = z.infer<typeof ServerInfoSchema>;
 export type Conversation = z.infer<typeof ConversationSchema>;
 export type ConversationDetail = z.infer<typeof ConversationDetailSchema>;
@@ -260,7 +275,8 @@ export type RunSubmission = z.infer<typeof RunSubmissionSchema>;
 export type PersistentChatSubmission = z.infer<typeof PersistentChatSubmissionSchema>;
 export type SubmitMessage = z.infer<typeof SubmitMessageSchema>;
 
-const ContextPreviewTargetSchema = ContextProfileSchema.extend({
+const ContextPreviewTargetSchema = ContextSelectionSchema.extend({
+  usage: ContextUsageSchema,
   conversationId: ConversationSchema.shape.id.optional(),
   scheduledPlanId: ScheduledTaskSourceSchema.shape.planId.optional(),
 });
@@ -277,6 +293,7 @@ export const ContextPreviewSchema = z.strictObject({
     status: z.enum(["applied", "disabled", "no-content", "target-required", "gap-not-met"]),
     text: z.string().optional(),
     lifetime: z.enum(["temporary", "permanent"]).optional(),
+    imageCounts: imageCounts.optional(), images: z.array(ImageInfoSchema).optional(),
   })),
 });
 export type ContextPreviewInput = z.infer<typeof ContextPreviewInputSchema>;
@@ -290,6 +307,7 @@ const ContextAssemblySchema = z.strictObject({
     value: ContextConfigValueSchema,
     applied: z.boolean(),
   }).strict()),
+  history: HistorySettingsSchema.extend({ imageCounts }).optional(),
   historyMessages: z.number().int().nonnegative(),
   historyRuns: z.array(z.strictObject({ runId: RunIdSchema, inputPreview: z.string(), messageCount: z.number().int().positive() })),
   userPrefix: z.array(z.strictObject({

@@ -1,12 +1,13 @@
-import type { ContextCatalogEdit, ContextCatalogItem, SystemPromptInput, ContextAssembly, ContextPreview, UserMessagePrefix } from "../api/contracts.ts";
-import type { JsonObject, ProviderMessage } from "../provider/index.ts";
+import { defaultHistory, resolveHistory, type ContextHistory, type ReadHistoryImage } from "./history.ts";
+import type { HistorySettings, ContextCatalogEdit, ContextCatalogItem, SystemPromptInput, ContextAssembly, ContextPreview, UserMessagePrefix } from "../api/contracts.ts";
+import type { ImagePart, InputContent, JsonObject, ProviderMessage } from "../provider/index.ts";
 import type { RuntimeServices, RuntimeTool } from "../runtime/index.ts";
 import { runContextRules } from "./rules.ts";
 import { formatUserMessage } from "./user-message.ts";
 import { ContextCatalog, ContextConfigurationError, initialSystemPrompt, type ContextCatalogStore } from "./catalog.ts";
 
 export { formatUserMessage, ContextConfigurationError, initialSystemPrompt };
-export type { ContextCatalogStore, ContextCatalogItem };
+export type { ContextCatalogStore, ContextCatalogItem, ContextHistory };
 
 const conversationUsages = ["session-chat", "persistent-chat"] as const;
 const usages = [...conversationUsages, "scheduled-task"] as const;
@@ -16,10 +17,12 @@ export type ContextConfigValue = boolean | number | string;
 export type InputSourceReader = () => JsonObject | undefined;
 
 export interface ContextSelection {
+  history?: HistorySettings;
   items: Record<string, ContextConfigValue>;
 }
 
 export interface ContextProfile extends ContextSelection {
+  history: HistorySettings;
   usage: ContextUsage;
 }
 
@@ -30,7 +33,7 @@ interface LegacyContextProfile {
   version?: 1;
 }
 
-export type StoredContextProfile = (ContextProfile & { version: 2 }) | LegacyContextProfile;
+export type StoredContextProfile = (ContextProfile & { version: 3 }) | (Omit<ContextProfile, "history"> & { version: 2 }) | LegacyContextProfile;
 
 export interface ContextProfileStore {
   load(): Promise<StoredContextProfile[] | undefined>;
@@ -45,16 +48,12 @@ export interface ContextToolRegistration {
   enabledByDefault?: boolean;
 }
 
-export interface ContextHistory {
-  messages: ProviderMessage[];
-  runs: ContextAssembly["historyRuns"];
-}
-
 interface ContextRunInput {
   usage: ContextUsage;
   readHistory(): ContextHistory;
   readPreviousInputAt(): number | undefined;
   userMessage: string;
+  userImages?: ImagePart[];
   createdAt: number;
   readInputSource?: InputSourceReader;
 }
@@ -70,6 +69,7 @@ interface PreparedRun extends Pick<RuntimeServices, "tools" | "allowedTools" | "
   messages: ProviderMessage[];
   userPrefix?: UserMessagePrefix;
   assembly: ContextAssembly;
+  loadHistory?(signal: AbortSignal, addFile: (bytes: number) => void): Promise<{ messages: ProviderMessage[]; assembly: ContextAssembly }>;
 }
 
 function validValue(item: ContextCatalogItem, value: ContextConfigValue): boolean {
@@ -85,11 +85,13 @@ export class ContextService {
   readonly #tools: Map<string, ContextToolRegistration>;
   readonly #catalog: ContextCatalog;
   readonly #profileStore: ContextProfileStore;
+  readonly #readImage?: ReadHistoryImage;
   #profiles: ContextProfile[] = [];
   #pending: Promise<unknown> = Promise.resolve();
 
-  constructor(options: { catalog: ContextCatalogStore; profiles: ContextProfileStore; tools: readonly ContextToolRegistration[] }) {
-    const ids = [...runContextRules, ...options.tools].map(item => item.id);
+  constructor(options: { catalog: ContextCatalogStore; profiles: ContextProfileStore; readHistoryImage?: ReadHistoryImage; tools: readonly ContextToolRegistration[] }) {
+    this.#readImage = options.readHistoryImage;
+    const ids = ["rule.history", ...[...runContextRules, ...options.tools].map(item => item.id)];
     if (new Set(ids).size !== ids.length || new Set(options.tools.map(({ tool }) => tool.name)).size !== options.tools.length) {
       throw new Error("Context rule IDs, tool IDs and tool protocol names must be unique.");
     }
@@ -105,11 +107,15 @@ export class ContextService {
     if (saved && (savedUsages.size !== saved.length || conversationUsages.some(usage => !savedUsages.has(usage)))) {
       throw new Error("Invalid context profiles: each conversation usage must appear once and the scheduled usage cannot repeat.");
     }
-    const profiles = saved?.map(profile => profile.version === 2
-      ? { usage: profile.usage, items: { ...profile.items } }
-      : this.#migrateProfile(profile)) ?? [];
+    const profiles = saved?.map((profile): ContextProfile => {
+      if (profile.version === 3) return { usage: profile.usage, items: { ...profile.items }, history: { ...profile.history } };
+      if (profile.version !== 2) return this.#migrateProfile(profile);
+      const { ["rule.history"]: enabled = true, ...items } = profile.items;
+      if (typeof enabled !== "boolean") throw new Error("Invalid stored history setting.");
+      return { usage: profile.usage, items, history: { ...defaultHistory, enabled } };
+    }) ?? [];
     for (const usage of usages) {
-      if (!savedUsages.has(usage)) profiles.push({ usage, items: Object.fromEntries(this.#catalog.defaults(usage)) });
+      if (!savedUsages.has(usage)) profiles.push({ usage, history: { ...defaultHistory }, items: Object.fromEntries(this.#catalog.defaults(usage)) });
     }
     const removed = this.#prunePromptSelections(profiles);
     for (const { items } of profiles) {
@@ -118,7 +124,7 @@ export class ContextService {
         if (item && !validValue(item, value)) throw new Error(`Invalid stored context value for ${id}.`);
       }
     }
-    if (removed || savedUsages.size < usages.length || saved?.some(profile => profile.version !== 2)) await this.#profileStore.save(profiles);
+    if (removed || savedUsages.size < usages.length || saved?.some(profile => profile.version !== 3)) await this.#profileStore.save(profiles);
     this.#profiles = profiles;
   }
 
@@ -150,7 +156,8 @@ export class ContextService {
         items[id] = ruleIds.includes(id) || (version === undefined && defaultValue);
       }
     }
-    return { usage, items };
+    delete items["rule.history"];
+    return { usage, items, history: { ...defaultHistory, enabled: version === undefined || ruleIds.includes("rule.history") } };
   }
 
   catalog() { return this.#catalog.list(); }
@@ -167,17 +174,19 @@ export class ContextService {
     const profile = this.#profiles.find(item => item.usage === usage);
     if (!profile) throw new Error(`Missing context profile for ${usage}.`);
     return {
-      usage,
+      usage, history: { ...profile.history },
       items: Object.fromEntries(this.#catalog.defaults(usage).map(([id, defaultValue]) => [id, profile.items[id] ?? defaultValue])),
     };
   }
 
   saveProfile(usage: ContextUsage, selection: ContextSelection): Promise<ContextProfile> {
     const items = { ...selection.items };
+    const history = selection.history && { ...selection.history };
     const save = this.#pending.then(async () => {
       const values = this.#selectionValues(usage, items);
       const next = this.#profiles.map(profile => ({
-        usage: profile.usage, items: { ...profile.items, ...(profile.usage === usage && values) },
+        usage: profile.usage, history: profile.usage === usage && history ? history : profile.history,
+        items: { ...profile.items, ...(profile.usage === usage && values) },
       }));
       this.#prunePromptSelections(next);
       await this.#profileStore.save(next);
@@ -202,14 +211,14 @@ export class ContextService {
 
   #assemble(
     { readHistory, readPreviousInputAt, userMessage, createdAt, readInputSource }: ContextRunInput,
-    items: ContextSelection["items"],
+    items: ContextSelection["items"], settings: HistorySettings,
     { historyAvailable = true, sourceAvailable = true, itemId }: Pick<ContextPreviewRunInput, "historyAvailable" | "sourceAvailable" | "itemId"> = {},
   ) {
     const catalog = this.catalog();
     const selected = catalog.filter(item => itemId === undefined || item.id === itemId);
     const rules = selected.map(item => this.#runRules.get(item.id)).filter(rule => rule !== undefined);
     const selectedTools = catalog.filter(item => items[item.id] === true).map(item => this.#tools.get(item.id)).filter(tool => tool !== undefined);
-    const history = historyAvailable && rules.some(rule => rule.kind === "conversation-history" && items[rule.id] === true)
+    const history = historyAvailable && settings.enabled && (!itemId || itemId === "rule.history")
       ? readHistory() : { messages: [], runs: [] };
     const prompts = selected.flatMap(item => item.kind === "system-prompt" && items[item.id] === true
       ? [{ id: item.id, text: item.content }] : []);
@@ -238,17 +247,19 @@ export class ContextService {
     };
   }
 
-  preview(input: ContextPreviewRunInput): ContextPreview {
+  async preview(input: ContextPreviewRunInput): Promise<ContextPreview> {
     const { usage, itemId, createdAt, targetLabel, historyAvailable = true, sourceAvailable = true } = input;
     const items = this.#selectionValues(usage, input.items);
-    if (itemId !== undefined && !Object.hasOwn(items, itemId)) {
+    const settings = input.history ?? this.profile(usage).history;
+    if (itemId !== undefined && !this.#catalog.get(itemId)) {
       throw new ContextConfigurationError(404, "上下文目录项不存在。");
     }
     const { catalog, history, prompts, selectedTools, userPrefix, parts, afterInputGap, userMessage } =
-      this.#assemble(input, items, { historyAvailable, sourceAvailable, itemId });
+      this.#assemble(input, items, settings, { historyAvailable, sourceAvailable, itemId });
+    const resolved = await resolveHistory(history, settings, this.#readImage);
     const sections = catalog.filter(item => itemId === undefined || item.id === itemId)
       .map(({ id, kind, displayName }): ContextPreview["sections"][number] => {
-        const value = items[id];
+        const value = kind === "conversation-history" ? settings.enabled : items[id];
         if (value === undefined) throw new Error(`Missing context value for ${id}.`);
         const section = { id, kind, displayName, value };
         if (value === false || value === 0) return { ...section, status: "disabled" };
@@ -261,7 +272,8 @@ export class ContextService {
           }
           case "conversation-history":
             if (!historyAvailable) return { ...section, status: "target-required" };
-            if (history.messages.length > 0) return { ...section, status: "applied", text: JSON.stringify(history.messages, null, 2) };
+            if (history.messages.length > 0) return { ...section, status: "applied",
+              imageCounts: resolved.counts, images: resolved.images, text: JSON.stringify(resolved.messages, null, 2) };
             break;
           case "user-prefix": {
             if (!sourceAvailable) return { ...section, status: "target-required" };
@@ -292,24 +304,29 @@ export class ContextService {
   }
 
   prepareRun(input: ContextRunInput): PreparedRun {
-    const { items } = this.profile(input.usage);
-    const { catalog, history, prompts, selectedTools, userPrefix, parts, inputGap, userMessage } = this.#assemble(input, items);
+    const { items, history: settings } = this.profile(input.usage);
+    const { catalog, history, prompts, selectedTools, userPrefix, parts, inputGap, userMessage } = this.#assemble(input, items, settings);
     const systemPrompt = prompts.map(section => section.text).join("\n\n");
     const systemMessages: ProviderMessage[] = systemPrompt ? [{ role: "system", content: systemPrompt }] : [];
+    const content: InputContent = input.userImages?.length
+      ? [...(userMessage ? [{ type: "text" as const, text: userMessage }] : []), ...input.userImages]
+      : userMessage;
     const applied = new Set([
       ...prompts.map(section => section.id), ...parts.map(part => part.ruleId), ...selectedTools.map(tool => tool.id),
     ]);
-    return {
-      messages: [...systemMessages, ...history.messages, { role: "user", content: userMessage }],
+    const messagesWith = (past: ProviderMessage[]): ProviderMessage[] => [...systemMessages, ...past, { role: "user", content }];
+    const prepared: PreparedRun = {
+      messages: messagesWith(history.messages),
       userPrefix: parts.length ? userPrefix : undefined,
       tools: selectedTools.map(({ tool }) => tool),
       allowedTools: selectedTools.map(({ tool }) => tool.name),
       assembly: {
         rules: catalog.map(({ id, kind, displayName }) => {
-          const value = items[id];
+          const value = kind === "conversation-history" ? settings.enabled : items[id];
           if (value === undefined) throw new Error(`Missing context value for ${id}.`);
           return { id, kind, displayName, value, applied: kind === "conversation-history" ? history.messages.length > 0 : applied.has(id) };
         }),
+        history: { ...settings, imageCounts: { full: 0, placeholders: 0, missing: 0 } },
         historyMessages: history.messages.length,
         historyRuns: history.runs,
         userPrefix: parts.map(({ ruleId, data }) => ({
@@ -318,5 +335,15 @@ export class ContextService {
         ...(inputGap && { inputGap }),
       },
     };
+    if (history.attachments?.length) {
+      prepared.loadHistory = async (signal, addFile) => {
+        const resolved = await resolveHistory(history, settings, this.#readImage, { signal, addFile });
+        return {
+          messages: messagesWith(resolved.messages),
+          assembly: { ...prepared.assembly, history: { ...settings, imageCounts: resolved.counts } },
+        };
+      };
+    }
+    return prepared;
   }
 }

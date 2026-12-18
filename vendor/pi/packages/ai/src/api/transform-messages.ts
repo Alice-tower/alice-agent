@@ -118,6 +118,8 @@ export function transformMessages<TApi extends Api>(
 
 		// Assistant messages need transformation check
 		if (msg.role === "assistant") {
+			// A provider can reuse an earlier turn's ID without requiring the same normalization.
+			toolCallIdMap.clear();
 			const assistantMsg = msg as AssistantMessage;
 			const isSameModel =
 				assistantMsg.provider === model.provider &&

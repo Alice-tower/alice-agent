@@ -1,10 +1,13 @@
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
-import { ContextItemIdSchema, ContextProfileSchema, ContextUsageSchema } from "../api/contracts.ts";
+import { ContextConfigValueSchema, ContextItemIdSchema, ContextProfileSchema, ContextUsageSchema } from "../api/contracts.ts";
 import type { ContextProfile, ContextProfileStore, StoredContextProfile } from "../context/index.ts";
 import { writeJsonAtomically } from "./json-file.ts";
 
-const currentVersion = 2;
+const currentVersion = 3;
+const V2ProfileSchema = z.strictObject({
+  usage: ContextUsageSchema, version: z.literal(2), items: z.record(ContextItemIdSchema, ContextConfigValueSchema),
+});
 const CurrentProfileSchema = ContextProfileSchema.extend({ version: z.literal(currentVersion) });
 const LegacyProfileSchema = z.strictObject({
   usage: ContextUsageSchema,
@@ -12,7 +15,7 @@ const LegacyProfileSchema = z.strictObject({
   toolIds: z.array(ContextItemIdSchema),
   version: z.literal(1).optional(),
 });
-const StoredContextProfilesSchema = z.array(z.union([CurrentProfileSchema, LegacyProfileSchema]));
+const StoredContextProfilesSchema = z.array(z.union([CurrentProfileSchema, V2ProfileSchema, LegacyProfileSchema]));
 const CurrentContextProfilesSchema = z.array(CurrentProfileSchema);
 
 export class FileContextProfileStore implements ContextProfileStore {

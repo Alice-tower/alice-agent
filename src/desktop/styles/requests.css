@@ -172,3 +172,4 @@
 .assembly-source > code, .assembly-tool code:first-child { min-width: 0; max-width: 40%; }
 .assembly-source > :last-child, .assembly-tool button { flex: none; }
 .request-message:has(summary:focus) { outline: 2px solid #679374; outline-offset: -2px; }
+.request-json .omitted-image { background: #fff1c9; color: #7b5823; border-radius: 3px; }

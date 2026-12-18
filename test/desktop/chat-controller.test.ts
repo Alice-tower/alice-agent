@@ -24,6 +24,7 @@ function fixture(overrides: Partial<DesktopBridge> = {}) {
     createConversation: async () => ok(ordinary),
     conversation: async () => ok(history(active)),
     persistentChat: async () => ok({ entries: [{ text: "常驻消息", run: { ...active, requestId: "persistent" } }] }),
+    uploadImage: async () => assert.fail("unexpected upload"),
     submit: async () => assert.fail("unexpected submission"),
     submitPersistentChat: async () => assert.fail("unexpected persistent submission"),
     cancel: async () => assert.fail("unexpected cancellation"),
@@ -124,4 +125,96 @@ test("a new backend can submit identical text while the previous backend still o
   assert.deepEqual(confirmed, [{ text: "同一段话", revision: 2 }]);
   assert.equal(chat.state.currentRun?.requestId, ids[1]);
   assert.deepEqual(errors, []);
+});
+
+const image = (byte: number) => new File([new Uint8Array([byte])], "same-name.png", { type: "image/png" });
+const info = (byte: number) => ({
+  id: "user_" + byte.toString().repeat(64), width: 1, height: 1, byteSize: 1, mimeType: "image/webp" as const,
+});
+
+for (const persistent of [false, true]) {
+  test(`${persistent ? "persistent" : "ordinary"} history can confirm an image retry during upload without a second submission`, async () => {
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const ids: string[] = [];
+    const completed = () => ({ ...active, requestId: ids[0]!, status: "completed" as const, finishedAt: 3, updatedAt: 3 });
+    const submit = async ({ requestId }: { requestId: string }) => {
+      ids.push(requestId);
+      return { ok: false as const, error: "响应丢失" };
+    };
+    const { chat, confirmed } = fixture({
+      conversation: async () => ok(ids.length ? history(completed()) : history()),
+      persistentChat: async () => ok({ entries: ids.length ? [{ text: "", images: [info(1)], run: completed() }] : [] }),
+      uploadImage: async () => {
+        if (ids.length) { started.resolve(); await resume.promise; }
+        return ok(info(1));
+      },
+      submit: (_id, message) => submit(message), submitPersistentChat: submit,
+    });
+    await chat.select(persistent ? "persistent-chat" : ordinary.id);
+    await chat.send("", 1, [image(1)]);
+    const retry = chat.send("", 1, [image(1)]);
+    await started.promise;
+    await chat.refresh();
+    resume.resolve();
+    await retry;
+    assert.deepEqual(confirmed, [{ text: "", revision: 1 }]);
+    assert.equal(ids.length, 1);
+    assert.ok(chat.canSend);
+    await chat.send("", 2, [image(1)]);
+    assert.equal(ids.length, 2);
+    assert.notEqual(ids[0], ids[1]);
+  });
+
+  test(`${persistent ? "persistent" : "ordinary"} retries depend on ordered image content, including same-name replacements`, async () => {
+    const ids: string[] = [];
+    const submit = async (message: { requestId: string }) => {
+      ids.push(message.requestId);
+      return { ok: false as const, error: "响应丢失" };
+    };
+    const { chat, confirmed } = fixture({
+      conversation: async () => ok(history()),
+      persistentChat: async () => ok({ entries: [] }),
+      uploadImage: async bytes => ok(info(new Uint8Array(bytes)[0]!)),
+      submit: (_id, message) => submit(message), submitPersistentChat: submit,
+    });
+    await chat.select(persistent ? "persistent-chat" : ordinary.id);
+    await chat.send("相同文字", 1, [image(1), image(2)]);
+    await chat.send("相同文字", 2, [image(1), image(2)]);
+    await chat.send("相同文字", 3, [image(2), image(1)]);
+    await chat.send("相同文字", 4, [image(1), image(3)]);
+    await chat.send("相同文字", 5);
+    assert.equal(ids.length, 5);
+    assert.equal(ids[0], ids[1]);
+    assert.equal(new Set(ids).size, 4);
+    assert.deepEqual(confirmed, []);
+  });
+}
+
+test("a cancelled or stale upload cannot send a message, start the next upload or clear a draft", async () => {
+  for (const action of ["cancel", "select", "reset"]) {
+    const started = Promise.withResolvers<void>();
+    const result = Promise.withResolvers<BridgeResult<ReturnType<typeof info>>>();
+    let uploads = 0;
+    let submissions = 0;
+    const { chat, session, confirmed, errors } = fixture({
+      conversation: async () => ok(history()),
+      uploadImage: () => { uploads++; started.resolve(); return result.promise; },
+      submit: async () => { submissions++; return ok(active); },
+    });
+    await chat.initialize();
+    const pending = chat.send("", 1, [image(1), image(2)]);
+    await started.promise;
+    assert.ok(chat.state.uploading);
+    if (action === "cancel") await chat.cancel();
+    else if (action === "select") await chat.select("persistent-chat");
+    else { session.invalidate(); chat.reset(); }
+    result.resolve(ok(info(1)));
+    await pending;
+    assert.equal(uploads, 1);
+    assert.equal(submissions, 0);
+    assert.equal(chat.state.sending, false);
+    assert.deepEqual(confirmed, []);
+    assert.deepEqual(errors, []);
+  }
 });

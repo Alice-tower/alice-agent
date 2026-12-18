@@ -1,4 +1,4 @@
-import type { CompressionSettings, Conversation, ConversationDetail, ModelRequestDetail, ModelRequestGroup, PersistentChatDetail, RunSnapshot, SubmitMessage, TokenCounts, UserMessagePrefix } from "../api/contracts.ts";
+import type { CompressionSettings, ImageInfo, Conversation, ConversationDetail, ModelRequestDetail, ModelRequestGroup, PersistentChatDetail, RunSnapshot, SubmitMessage, TokenCounts, UserMessagePrefix } from "../api/contracts.ts";
 import type { ContextHistory } from "../context/index.ts";
 import type { ProviderMessage } from "../provider/index.ts";
 import type { ExecutionRecord, RunPersistence } from "../run-execution/index.ts";
@@ -22,8 +22,8 @@ export interface ChatStore extends RunPersistence<RunSnapshot> {
   requestRecords(id: string): ModelRequestGroup[];
   requestRecord(id: string, recordId: string): ModelRequestDetail | undefined;
   runStatus(conversationId: string): ChatRunStatus | undefined;
-  findRequest(conversationId: string, requestId: string): { run: RunRecord; input: SubmitMessage; userPrefix?: UserMessagePrefix } | undefined;
-  startRun(run: Omit<RunRecord, "id">, input: SubmitMessage, prefix?: UserMessagePrefix): RunRecord;
+  findRequest(conversationId: string, requestId: string): { run: RunRecord; input: SubmitMessage; userPrefix?: UserMessagePrefix; images?: ImageInfo[] } | undefined;
+  startRun(run: Omit<RunRecord, "id">, input: SubmitMessage, prefix?: UserMessagePrefix, images?: ImageInfo[]): RunRecord;
   interruptRunning(): void;
 }
 
@@ -37,7 +37,7 @@ export interface PersistentChatStore extends RunPersistence {
   requestRecord(recordId: string): ModelRequestDetail | undefined;
   runStatus(): ChatRunStatus | undefined;
   activeRun(): ExecutionRecord | undefined;
-  findRequest(requestId: string): { run: ExecutionRecord; text: string; userPrefix?: UserMessagePrefix } | undefined;
-  startRun(run: Omit<ExecutionRecord, "id">, text: string, prefix?: UserMessagePrefix): ExecutionRecord;
+  findRequest(requestId: string): { run: ExecutionRecord; text: string; userPrefix?: UserMessagePrefix; images?: ImageInfo[] } | undefined;
+  startRun(run: Omit<ExecutionRecord, "id">, text: string, prefix?: UserMessagePrefix, images?: ImageInfo[]): ExecutionRecord;
   interruptRunning(): void;
 }

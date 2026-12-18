@@ -1,5 +1,5 @@
 export type ProviderErrorCode =
-  | "configuration" | "invalid-request" | "unsupported-protocol"
+  | "configuration" | "invalid-request" | "unsupported-protocol" | "image-request-too-large"
   | "authentication" | "not-found" | "rate-limit" | "http"
   | "network" | "protocol" | "timeout" | "cancelled";
 

@@ -147,6 +147,22 @@ describe("openai-completions convertMessages", () => {
 			(part) => part?.type === "image_url",
 		);
 		expect(imageParts.length).toBe(2);
+		expect(imageMessage.content).toEqual([
+			{ type: "text", text: expect.stringContaining('"tool_call_id":"tool-1"') },
+			imageParts[0],
+			{ type: "text", text: expect.stringContaining('"tool_call_id":"tool-2"') },
+			imageParts[1],
+		]);
+
+		const native = convertMessages(model, context, compat, { nativeToolImages: true });
+		expect(native.slice(2)).toEqual(["tool-1", "tool-2"].map((id) => ({
+			role: "tool",
+			tool_call_id: id,
+			content: [
+				{ type: "text", text: "Read image file [image/png]" },
+				{ type: "image_url", image_url: { url: "data:image/png;base64,ZmFrZQ==" } },
+			],
+		})));
 	});
 
 	// Whitespace-only cases: https://github.com/earendil-works/pi/issues/8720

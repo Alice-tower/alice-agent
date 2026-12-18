@@ -24,7 +24,7 @@
     "start:backend": "node --env-file-if-exists=.env dist/backend/main.js",
     "start:backend:proxy": "node --use-env-proxy --env-file-if-exists=.env dist/backend/main.js",
     "start:desktop": "electron dist/desktop/main.cjs",
-    "test:desktop": "node --test test/e2e/desktop.test.ts test/e2e/backend-switch.test.ts test/e2e/model-settings.test.ts test/e2e/client-session.test.ts",
+    "test:desktop": "node --test test/e2e/images.test.ts test/e2e/desktop.test.ts test/e2e/backend-switch.test.ts test/e2e/model-settings.test.ts test/e2e/client-session.test.ts",
     "setup:desktop": "node scripts/setup-desktop.mjs"
   },
   "dependencies": {
@@ -35,6 +35,7 @@
     "dompurify": "3.4.18",
     "entities": "9.0.0",
     "marked": "18.2.1",
+    "sharp": "0.35.6",
     "zod": "4.6.7"
   },
   "devDependencies": {

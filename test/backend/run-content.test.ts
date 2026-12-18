@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { isRunActive, type ExecutionSnapshot, type RunSnapshot } from "../../src/api/contracts.ts";
 import { createPiRuntime, type AgentRuntime, type RuntimeEvent } from "../../src/runtime/index.ts";
-import { createBackendTimeTool } from "../../src/tools/index.ts";
+import { createBackendTimeTool, textToolResult } from "../../src/tools/index.ts";
 import { RunService } from "../../src/runs/index.ts";
 import { PersistentChatService } from "../../src/persistent-chat/index.ts";
 import { openSqliteStorage } from "../../src/storage/index.ts";
@@ -70,10 +70,10 @@ test("model messages publish atomically before task completion and survive multi
     yield { type: "tool-start", turn: 1, toolCallId: "first", name: "clock", arguments: {}, registeredAt: firstRegisteredAt, startedAt: Date.now() };
     reached.resolve();
     await gate.promise;
-    yield { type: "tool-end", turn: 1, toolCallId: "first", name: "clock", content: "12:00", isError: false };
+    yield { type: "tool-end", turn: 1, toolCallId: "first", name: "clock", ...textToolResult("12:00"), isError: false };
     const secondRegisteredAt = yield* registerTool(1, "second", "clock", signal);
     yield { type: "tool-start", turn: 1, toolCallId: "second", name: "clock", arguments: {}, registeredAt: secondRegisteredAt, startedAt: Date.now() };
-    yield { type: "tool-end", turn: 1, toolCallId: "second", name: "clock", content: "12:01", isError: false };
+    yield { type: "tool-end", turn: 1, toolCallId: "second", name: "clock", ...textToolResult("12:01"), isError: false };
     yield { type: "assistant-message", turn: 2, message: finalMessage };
     yield { type: "done", result: { status: "completed", turns: 2, messages: [...request.messages, finalMessage] } };
   } };
@@ -156,7 +156,7 @@ for (const { name, emitDeltas, persistent } of [
   test(`Pi truncation preserves unfinished content before blocked tools (${name})`, async t => {
     let calls = 0;
     let executions = 0;
-    const tool = { ...createBackendTimeTool(), execute: async () => { executions++; return "first result"; } };
+    const tool = { ...createBackendTimeTool(), execute: async () => { executions++; return textToolResult("first result"); } };
     const provider: LlmProvider = {
       id: "mock", protocol: "openai-chat", listModels: async () => [{ id: "test-model", name: "Test" }],
       complete: async () => { throw new Error("Runtime uses streaming internally"); },
@@ -264,7 +264,7 @@ for (const [phase, outcome] of [
       executions++;
       entered.resolve();
       await release.promise;
-      return "result";
+      return textToolResult("result");
     } };
     const models = await mockModels({
       id: "mock", protocol: "openai-chat", listModels: async () => [{ id: "test-model", name: "Test" }],
@@ -352,7 +352,7 @@ test("embedded NUL round-trips through chat retry, snapshots and continuation hi
     yield { type: "assistant-message", turn: 1, message: { role: "assistant", content: [toolCall] } };
     const registeredAt = yield* registerTool(1, toolCall.id, toolCall.name, signal);
     yield { type: "tool-start", turn: 1, toolCallId: toolCall.id, name: toolCall.name, arguments: toolCall.arguments, registeredAt, startedAt: Date.now() };
-    yield { type: "tool-end", turn: 1, toolCallId: toolCall.id, name: toolCall.name, content: output, isError: false };
+    yield { type: "tool-end", turn: 1, toolCallId: toolCall.id, name: toolCall.name, ...textToolResult(output), isError: false };
     yield { type: "assistant-message", turn: 2, message: { role: "assistant", content: [{ type: "text", text: reply }] } };
     yield { type: "done", result: { status: "completed", messages: request.messages, turns: 2 } };
   } } });
@@ -421,7 +421,7 @@ test("reused tool call IDs keep separate display blocks and queryable audit rows
       for (const call of calls) {
         const registeredAt = yield* registerTool(turn, call.id, call.name, signal);
         yield { type: "tool-start", turn, toolCallId: call.id, name: call.name, arguments: call.arguments, registeredAt, startedAt: Date.now() };
-        yield { type: "tool-end", turn, toolCallId: call.id, name: call.name, content: `result-${turn}-${call.id}`, isError: turn === 2 };
+        yield { type: "tool-end", turn, toolCallId: call.id, name: call.name, ...textToolResult(`result-${turn}-${call.id}`), isError: turn === 2 };
       }
     }
     yield { type: "done", result: {
@@ -573,4 +573,101 @@ test("restart publishes persisted unfinished content with an interruption marker
   assert.equal(recoveredStore.run(run.id)?.pendingContent, undefined);
   assert.deepEqual(service.conversation(conversation.id).runs[0], recovered);
   assert.deepEqual(recoveredStore.history(conversation.id), []);
+});
+
+for (const [action, status, code] of [
+  ["finish reading", "completed", undefined],
+  ["timeout", "limited", "timeout"],
+  ["cancel", "cancelled", "cancelled"],
+  ["shutdown", "interrupted", "interrupted"],
+] as const) {
+  test(`history image loading shares the task deadline and respects ${action}`, { timeout: 3000 }, async t => {
+    const storage = openSqliteStorage(":memory:");
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<Buffer>();
+    let reads = 0;
+    const context = await mockContext(storage.contextCatalog, [], async () => {
+      reads++;
+      entered.resolve();
+      return release.promise;
+    });
+    const budgets: (number | undefined)[] = [];
+    const runtime: AgentRuntime = { async *run(request) {
+      budgets.push(request.timeoutMs);
+      yield { type: "done", result: { status: "completed", turns: 1, messages: request.messages } };
+    } };
+    const service = new RunService({ store: storage.chat, models: await mockModels(), context, runtime,
+      limits: { timeoutMs: 100, maxTurns: 2 } });
+    const bytes = Buffer.from("image");
+    t.after(async () => { release.resolve(bytes); await service.stop(); storage.close(); });
+    const id = service.createConversation().id;
+    const info = { id: "user_" + "a".repeat(64), mimeType: "image/webp" as const, width: 1, height: 1, byteSize: bytes.length };
+    const first = service.submit(id, { requestId: randomUUID(), text: "", imageIds: [info.id, info.id],
+      loadedImages: [{ info, bytes }, { info, bytes }] });
+    assert.equal((await service.waitForUpdate(first.id, first.updatedAt, t.signal)).status, "completed");
+
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
+    const next = service.submit(id, { requestId: randomUUID(), text: "继续" });
+    const finished = Promise.withResolvers<RunSnapshot>();
+    service.subscribe(next.id, run => { if (!isRunActive(run.status)) finished.resolve(run); });
+    await entered.promise;
+    now = action === "timeout" ? 100 : 35;
+    t.mock.timers.tick(now);
+    if (action === "finish reading") release.resolve(bytes);
+    if (action === "cancel") assert.equal(service.cancel(next.id).status, "cancelling");
+    if (action === "shutdown") await service.stop();
+    const final = await finished.promise;
+    assert.equal(final.status, status);
+    assert.equal(final.error?.code, code);
+    assert.equal(storage.chat.runStatus(id), "idle");
+    // A late file must not load the next attachment, start inference or change the saved outcome.
+    release.resolve(bytes);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(reads, action === "finish reading" ? 2 : 1);
+    assert.deepEqual(budgets, action === "finish reading" ? [100, 65] : [100]);
+    assert.deepEqual(service.run(next.id), final);
+  });
+}
+
+test("tool images stay attached to the tool in chat history without storing inline bytes", async t => {
+  const storage = openSqliteStorage(":memory:");
+  const data = "aW1hZ2UtYnl0ZXM=";
+  const tool = {
+    name: "view_image", description: "Return an image", parameters: { type: "object" },
+    async execute() {
+      return { content: [{ type: "text" as const, text: "example" }, { type: "image" as const, mimeType: "image/webp", data }] };
+    },
+  };
+  const models = await mockModels({
+    id: "mock", protocol: "openai-chat", listModels: async () => [{ id: "test-model", name: "Test" }],
+    complete: async () => { throw new Error("Expected streaming"); },
+    async *stream(request) {
+      const last = request.messages.at(-1);
+      const base = { providerId: "mock", model: request.model };
+      if (last?.role === "user") {
+        yield { type: "done", result: { ...base, finishReason: "tool-calls", message: {
+          role: "assistant", content: [{ type: "tool-call", name: tool.name, arguments: {}, id: "image-1" }],
+        } } };
+      } else {
+        assert.deepEqual(last?.content, (await tool.execute()).content);
+        yield { type: "done", result: { ...base, finishReason: "stop", message: {
+          role: "assistant", content: [{ type: "text", text: "OK" }],
+        } } };
+      }
+    },
+  });
+  const service = new RunService({ store: storage.chat, models, runtime: createPiRuntime(), context: await mockContext(storage.contextCatalog, [tool]) });
+  t.after(async () => { await service.stop(); storage.close(); });
+  const session = service.createConversation();
+  let run = service.submit(session.id, { requestId: randomUUID(), text: "看图" });
+  const signal = AbortSignal.timeout(5000);
+  while (isRunActive(run.status) && !signal.aborted) run = await service.waitForUpdate(run.id, run.updatedAt, signal);
+  assert.equal(run.status, "completed");
+  const history = storage.chat.history(session.id);
+  assert.deepEqual(history.map(message => message.role), ["user", "assistant", "tool", "assistant"]);
+  assert.equal(history[2]?.role === "tool" && history[2].toolCallId, "image-1");
+  assert.equal(history[2]?.content, "example\n[图片 image/webp]");
+  assert.ok(!JSON.stringify(service.conversation(session.id)).includes(data));
 });

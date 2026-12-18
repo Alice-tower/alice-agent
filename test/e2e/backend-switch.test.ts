@@ -47,6 +47,8 @@ test("a delayed request from the previous backend cannot overwrite the current w
   await page.getByTestId("conversation-list").getByText("Backend-A", { exact: true }).waitFor();
   await page.getByRole("heading", { name: "Backend-A", exact: true }).waitFor();
   assert.equal(await page.getByTestId("context-count").innerText(), "— / —");
+  await page.locator("#image-files").setInputFiles({ name: "draft.png", mimeType: "image/png", buffer: Buffer.from("draft") });
+  await page.getByLabel("移除第 1 张图片").waitFor();
   await page.getByTestId("new-conversation").click();
   await page.getByTestId("open-settings").click();
   await page.getByTestId("settings-dialog").waitFor({ state: "visible" });
@@ -56,6 +58,7 @@ test("a delayed request from the previous backend cannot overwrite the current w
   await page.getByTestId("connect").click();
   await page.getByTestId("conversation-list").getByText("Backend-B", { exact: true }).waitFor();
   await page.getByTestId("context-count").filter({ hasText: "41.6K / 64K" }).waitFor();
+  assert.equal(await page.locator("#draft-images > div").count(), 0);
   await app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0]!.webContents.send("test:release"); });
   await page.waitForTimeout(100);
   assert.equal(await page.getByTestId("context-count").innerText(), "41.6K / 64K");

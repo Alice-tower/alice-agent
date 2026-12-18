@@ -174,8 +174,8 @@ export class ContextDirectory {
     name.textContent = item.displayName;
     const rank = document.createElement("span");
     rank.className = "context-sort-value";
-    rank.textContent = String(item.sortOrder);
-    rank.setAttribute("aria-label", `排序 ${item.sortOrder}`);
+    rank.textContent = item.kind === "conversation-history" ? "固定" : String(item.sortOrder);
+    rank.setAttribute("aria-label", item.kind === "conversation-history" ? "位置固定" : `排序 ${item.sortOrder}`);
 
     const edit = document.createElement("button");
     edit.type = "button";
@@ -207,7 +207,7 @@ export class ContextDirectory {
       });
       row.append(remove);
     }
-    row.append(this.#sorting.handle(item, items, this.#editingId !== undefined));
+    if (item.kind !== "conversation-history") row.append(this.#sorting.handle(item, items, this.#editingId !== undefined));
     return row;
   }
 

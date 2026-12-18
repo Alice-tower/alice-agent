@@ -81,7 +81,13 @@ export function toolLinks(results: Assembly["round"]["toolResults"], messages: R
       assistant = message.role === "assistant" ? index : undefined;
       continue;
     }
-    for (const { tool } of message.parts) {
+    // A native Chat tool message represents one result even with multiple images.
+    // Gemini nests images under each response. Supplemental Chat images are separate
+    // protocol messages. In both cases the non-image part already owns the result.
+    const resultParts = message.protocolRole === "tool"
+      ? message.parts.filter(part => part.tool).slice(0, 1)
+      : message.parts.filter(part => !part.image);
+    for (const { tool } of resultParts) {
       if (!tool) continue;
       const call = assistant !== undefined && tool.id && messages?.[assistant]?.parts.some(
         part => part.tool?.id === tool.id && part.tool.name === tool.name,

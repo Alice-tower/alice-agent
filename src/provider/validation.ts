@@ -12,14 +12,16 @@ const toolName = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
 const text = z.strictObject({ type: z.literal("text"), text: z.string(), signature: z.string().optional() });
 const reasoning = z.strictObject({ type: z.literal("reasoning"), text: z.string(), signature: z.string().optional() });
 const toolCall = z.strictObject({ type: z.literal("tool-call"), id: identifier, name: toolName, arguments: jsonObject, signature: z.string().optional() });
-const image = z.strictObject({ type: z.literal("image"), mimeType: z.string().regex(/^image\/[a-zA-Z0-9.+-]+$/), data: z.string().min(1) });
+const image = z.strictObject({ type: z.literal("image"), mimeType: z.string().regex(/^image\/[a-zA-Z0-9.+-]+$/), data: z.base64().min(1) });
+export const InputPartsSchema = z.array(z.union([text, image])).min(1);
+const inputContent = z.union([z.string(), InputPartsSchema]);
 export const ProviderMessageSchema = z.discriminatedUnion("role", [
   z.strictObject({ role: z.literal("system"), content: z.string() }),
-  z.strictObject({ role: z.literal("user"), content: z.union([z.string(), z.array(z.union([text, image])).min(1)]) }),
+  z.strictObject({ role: z.literal("user"), content: inputContent }),
   z.strictObject({ role: z.literal("assistant"), content: z.array(z.union([text, reasoning, toolCall])), origin: z.strictObject({
     providerId: identifier, model: identifier, signatureScope: identifier.optional(),
   }).optional() }),
-  z.strictObject({ role: z.literal("tool"), toolCallId: identifier, name: toolName, content: z.string(), isError: z.boolean().optional() }),
+  z.strictObject({ role: z.literal("tool"), toolCallId: identifier, name: toolName, content: inputContent, isError: z.boolean().optional() }),
 ]);
 const tool = z.strictObject({ name: toolName, description: z.string(), parameters: jsonObject.refine(value => value.type === "object", "Tool schema must have type object") });
 const timeout = z.number().int().min(1).max(2_147_483_647);
@@ -67,8 +69,8 @@ export function parseRequest(input: CompletionRequest, providerId: string): Comp
     || (typeof request.toolChoice === "object" && !names.has(request.toolChoice.name))) {
     throw new ProviderError("invalid-request", providerId, "Tool selection must refer to unique declared tools.");
   }
+  // IDs belong to one assistant turn. A later turn can reuse a completed ID.
   const pending = new Map<string, string>();
-  const usedIds = new Set<string>();
   for (const message of request.messages) {
     if (message.role === "tool") {
       if (pending.get(message.toolCallId) !== message.name) {
@@ -80,8 +82,7 @@ export function parseRequest(input: CompletionRequest, providerId: string): Comp
       if (message.role === "assistant") {
         for (const part of message.content) {
           if (part.type !== "tool-call") continue;
-          if (usedIds.has(part.id)) throw new ProviderError("invalid-request", providerId, "Duplicate tool call ID.");
-          usedIds.add(part.id);
+          if (pending.has(part.id)) throw new ProviderError("invalid-request", providerId, "Duplicate tool call ID.");
           pending.set(part.id, part.name);
         }
       }

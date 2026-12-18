@@ -61,6 +61,10 @@ function jsonTree(source: string, tree: HTMLElement): HTMLElement[] {
     } else {
       const value = textElement("span", token);
       value.className = next === ":" ? "json-key" : token.startsWith('"') ? "json-string" : "json-literal";
+      if (/\[image omitted, sha256=[a-f0-9]{64}\]/.test(token)) {
+        value.classList.add("omitted-image");
+        value.title = "记录中已省略图片数据，实际请求包含完整图片";
+      }
       row.append(value);
     }
   }
@@ -186,6 +190,7 @@ export function jsonView(
   wrap.append(checkbox, "自动换行");
   const copy = copyButton(bridge, view === "request" ? "复制请求 JSON" : "复制组装快照", source);
   toolbar.append(choices, jsonSearch(rows, tree, state), wrap, copy);
+  if (tree.querySelector(".omitted-image")) toolbar.append(textElement("span", "高亮字段已省略图片数据，保留 SHA-256 摘要"));
   pane.append(toolbar);
   return tree;
 }

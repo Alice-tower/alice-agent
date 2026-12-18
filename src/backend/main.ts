@@ -5,12 +5,13 @@ import { ContextService } from "../context/index.ts";
 import { ProviderRegistry, ModelConfiguration } from "../provider/index.ts";
 import { createPiRuntime } from "../runtime/index.ts";
 import { registerBackendTimeTool } from "../tools/index.ts";
-import { openSqliteStorage, FileCompressionSettingsStore, FileContextProfileStore, FileModelConfigurationStore, FileDeveloperSettingsStore } from "../storage/index.ts";
+import { openSqliteStorage, FileImageStore, FileCompressionSettingsStore, FileContextProfileStore, FileModelConfigurationStore, FileDeveloperSettingsStore } from "../storage/index.ts";
 import { ClientSessions } from "./client-sessions.ts";
 import { RunService } from "../runs/index.ts";
 import { PersistentChatService } from "../persistent-chat/index.ts";
 import { ScheduledTaskService } from "../scheduled-tasks/index.ts";
 import { scheduledChatAdapter } from "./scheduled-chat.ts";
+import { backendViewImage } from "./view-image.ts";
 import { createBackendServer } from "./server.ts";
 import { LocalSecretStore } from "../secrets/index.ts";
 
@@ -33,9 +34,11 @@ const tokenPath = secrets.path("access-token");
 const token = process.env.ALICE_ACCESS_TOKEN ?? await secrets.accessToken();
 const providers = new ProviderRegistry();
 const storage = openSqliteStorage(resolve(dataDir, "alice.sqlite"));
+const images = new FileImageStore(resolve(dataDir, "images"));
 const context = new ContextService({
   catalog: storage.contextCatalog, profiles: new FileContextProfileStore(resolve(dataDir, "context-profiles.json")),
-  tools: [registerBackendTimeTool()],
+  readHistoryImage: id => images.historyBytes(id),
+  tools: [registerBackendTimeTool(), backendViewImage(images)],
 });
 await context.initialize();
 const models = new ModelConfiguration(providers, new FileModelConfigurationStore(resolve(dataDir, "model-settings.json")), secrets);
@@ -47,7 +50,7 @@ const scheduledTasks = new ScheduledTaskService({ store: storage.scheduledTasks,
 const sessions = new ClientSessions(() => performance.now(), new FileDeveloperSettingsStore(resolve(dataDir, "developer-settings.json")));
 await sessions.initialize();
 const compressionSettings = new FileCompressionSettingsStore(resolve(dataDir, "compression-settings.json"));
-const server = createBackendServer({ token, service, persistentChat, models, sessions, context, scheduledTasks, compressionSettings });
+const server = createBackendServer({ token, images, service, persistentChat, models, sessions, context, scheduledTasks, compressionSettings });
 let stopping = false;
 const stop = () => {
   if (stopping) return;

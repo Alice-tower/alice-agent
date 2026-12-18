@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as onNextTick } from "node:timers/promises";
+import { MAX_IMAGE_REQUEST_BYTES } from "../../src/api/contracts.ts";
 import { createPiRuntime, type RuntimeEvent, type RuntimeResult, type RuntimeTool } from "../../src/runtime/index.ts";
-import { createBackendTimeTool } from "../../src/tools/index.ts";
+import { createBackendTimeTool, textToolResult } from "../../src/tools/index.ts";
 import { ProviderError, type CompletionRequest, type CompletionResult, type LlmProvider } from "../../src/provider/index.ts";
 
 const input = { model: "test-model", messages: [{ role: "user" as const, content: "What time is it?" }] };
@@ -63,6 +64,7 @@ test("Pi Agent uses Provider, executes a read-only tool, and continues with comp
   const toolResult = requests[1]?.messages.find(message => message.role === "tool");
   assert.equal(toolResult?.role, "tool");
   if (toolResult?.role !== "tool") throw new Error("Missing tool result");
+  assert.ok(typeof toolResult.content === "string");
   assert.equal(JSON.parse(toolResult.content).timezone, Intl.DateTimeFormat().resolvedOptions().timeZone);
   assert.equal(requests[0]?.tools?.[0]?.name, call.name);
   for (const request of requests) {
@@ -72,6 +74,37 @@ test("Pi Agent uses Provider, executes a read-only tool, and continues with comp
   const last = output.result.messages.at(-1);
   assert.equal(last?.role, "assistant");
   if (last?.role === "assistant") assert.equal(last.content[0]?.type === "reasoning" && last.content[0].signature, "reasoning_content");
+});
+
+test("an oversized image batch keeps completed tool results and stops before further calls or model requests", async () => {
+  const block = { type: "image" as const, mimeType: "image/webp", data: "A".repeat(1024 * 1024) };
+  const retained = Array<typeof block>(MAX_IMAGE_REQUEST_BYTES / block.data.length - 1).fill(block);
+  let requests = 0;
+  let executions = 0;
+  const tool: RuntimeTool = {
+    ...createBackendTimeTool(), name: "view_image",
+    execute: async () => {
+      executions++;
+      return { content: [{ ...block, data: "B".repeat(block.data.length) }] };
+    },
+  };
+  const calls = ["one", "two", "three"].map(id => ({ ...call, id, name: tool.name }));
+  const output = await collect(createPiRuntime().run(input, {
+    provider: provider(async function* () {
+      requests++;
+      yield { type: "done", result: result(calls, "tool-calls") };
+    }),
+    tools: [tool], allowedTools: [tool.name],
+    prepareContext: async () => [{ role: "user", content: retained }],
+  }));
+  assert.equal(output.result.status, "failed");
+  assert.equal(output.result.error?.code, "image-request-too-large");
+  assert.equal(requests, 1);
+  assert.equal(executions, 2);
+  assert.deepEqual(output.events.flatMap(event => event.type === "tool-end" && !event.isError ? [event.toolCallId] : []),
+    ["one", "two"]);
+  assert.deepEqual(output.result.messages.flatMap(message => message.role === "tool" && !message.isError ? [message.toolCallId] : []),
+    ["one", "two"]);
 });
 
 test("invalid or contradictory thinking controls fail before any model request", async () => {
@@ -92,7 +125,7 @@ test("invalid or contradictory thinking controls fail before any model request",
 
 test("a tool waits for registration acknowledgement before execute", { timeout: 3_000 }, async () => {
   let executions = 0;
-  const tool: RuntimeTool = { ...createBackendTimeTool(), execute: async () => { executions++; return "saved result"; } };
+  const tool: RuntimeTool = { ...createBackendTimeTool(), execute: async () => { executions++; return textToolResult("saved result"); } };
   const llm = provider(async function* () { yield { type: "done", result: result([call], "tool-calls") }; });
   const registration = Promise.withResolvers<ToolRegistration>();
   const completed = collect(createPiRuntime().run({ ...input, maxTurns: 1 }, {
@@ -106,12 +139,12 @@ test("a tool waits for registration acknowledgement before execute", { timeout: 
   } finally { pending.acknowledge(Date.now()); }
   const output = await completed;
   assert.equal(executions, 1);
-  assert.ok(output.events.some(event => event.type === "tool-end" && !event.isError && event.content === "saved result"));
+  assert.ok(output.events.some(event => event.type === "tool-end" && !event.isError && event.content[0]?.type === "text" && event.content[0].text === "saved result"));
 });
 
 test("registration rejection prevents task side effects", async () => {
   let executions = 0;
-  const tool: RuntimeTool = { ...createBackendTimeTool(), execute: async () => { executions++; return "unused"; } };
+  const tool: RuntimeTool = { ...createBackendTimeTool(), execute: async () => { executions++; return textToolResult("unused"); } };
   const llm = provider(async function* () { yield { type: "done", result: result([call], "tool-calls") }; });
   const output = await collect(createPiRuntime().run(input, { provider: llm, tools: [tool], allowedTools: [call.name] }),
     event => event.acknowledge());
@@ -124,7 +157,7 @@ test("registration rejection prevents task side effects", async () => {
 test("cancellation during registration skips execution even if registration finishes", { timeout: 3_000 }, async () => {
   const controller = new AbortController();
   let executions = 0;
-  const tool: RuntimeTool = { ...createBackendTimeTool(), execute: async () => { executions++; return "unused"; } };
+  const tool: RuntimeTool = { ...createBackendTimeTool(), execute: async () => { executions++; return textToolResult("unused"); } };
   const llm = provider(async function* () { yield { type: "done", result: result([call], "tool-calls") }; });
   const output = await collect(createPiRuntime().run(input, { provider: llm, tools: [tool], allowedTools: [call.name], signal: controller.signal }),
     event => {
@@ -141,7 +174,7 @@ test("cancellation during registration skips execution even if registration fini
 
 test("closing an iterator releases a pending tool registration", { timeout: 3_000 }, async () => {
   let executions = 0;
-  const tool: RuntimeTool = { ...createBackendTimeTool(), execute: async () => { executions++; return "unused"; } };
+  const tool: RuntimeTool = { ...createBackendTimeTool(), execute: async () => { executions++; return textToolResult("unused"); } };
   const llm = provider(async function* () { yield { type: "done", result: result([call], "tool-calls") }; });
   const iterator = createPiRuntime().run(input, { provider: llm, tools: [tool], allowedTools: [call.name] })[Symbol.asyncIterator]();
   let next = await iterator.next();
@@ -155,7 +188,7 @@ test("closing an iterator releases a pending tool registration", { timeout: 3_00
 
 test("execution allowlist is enforced independently of model-visible tools", async () => {
   let executed = false;
-  const tool: RuntimeTool = { ...createBackendTimeTool(), execute: async () => { executed = true; return "secret"; } };
+  const tool: RuntimeTool = { ...createBackendTimeTool(), execute: async () => { executed = true; return textToolResult("secret"); } };
   const llm = provider(async function* () { yield { type: "done", result: result([call], "tool-calls") }; });
   const output = await collect(createPiRuntime().run(input, { provider: llm, tools: [tool], allowedTools: [] }));
   assert.equal(executed, false);
@@ -167,7 +200,7 @@ test("execution allowlist is enforced independently of model-visible tools", asy
 
 test("tool parameter validation runs before execute", async () => {
   let executed = false;
-  const tool: RuntimeTool = { ...createBackendTimeTool(), execute: async () => { executed = true; return "unused"; } };
+  const tool: RuntimeTool = { ...createBackendTimeTool(), execute: async () => { executed = true; return textToolResult("unused"); } };
   const llm = provider(async function* () { yield { type: "done", result: result([{ ...call, arguments: { unknown: true } }], "tool-calls") }; });
   const output = await collect(createPiRuntime().run(input, { provider: llm, tools: [tool], allowedTools: [call.name] }));
   assert.equal(executed, false);
@@ -190,7 +223,7 @@ test("tool failures are sanitized and do not re-enter the model loop", async () 
 test("a failed tool blocks every remaining call in the same batch", async () => {
   const executed: string[] = [];
   const first: RuntimeTool = { ...createBackendTimeTool(), name: "first", execute: async () => { executed.push("first"); throw new Error("failure"); } };
-  const second: RuntimeTool = { ...createBackendTimeTool(), name: "second", execute: async () => { executed.push("second"); return "must not execute"; } };
+  const second: RuntimeTool = { ...createBackendTimeTool(), name: "second", execute: async () => { executed.push("second"); return textToolResult("must not execute"); } };
   const llm = provider(async function* () { yield { type: "done", result: result([
     { ...call, id: "one", name: "first" }, { ...call, id: "two", name: "second" },
   ], "tool-calls") }; });
@@ -349,7 +382,7 @@ test("an already-cancelled run never starts a model request", async () => {
 
 test("cancellation closes pending tool history without waiting for an uncooperative tool", async () => {
   const controller = new AbortController();
-  const tool: RuntimeTool = { ...createBackendTimeTool(), execute: async () => { controller.abort(); await new Promise<void>(() => {}); return "unused"; } };
+  const tool: RuntimeTool = { ...createBackendTimeTool(), execute: async () => { controller.abort(); await new Promise<void>(() => {}); return textToolResult("unused"); } };
   const llm = provider(async function* () { yield { type: "done", result: result([call], "tool-calls") }; });
   const output = await collect(createPiRuntime().run(input, { provider: llm, tools: [tool], allowedTools: [call.name], signal: controller.signal }));
   assert.equal(output.result.status, "cancelled");
@@ -408,4 +441,45 @@ test("thinking starts before the provider produces its first event", async t => 
   }
   assert.equal(providerFinished, true);
   assert.equal(remaining.at(-1)?.type, "done");
+});
+
+test("tool replay keeps image order, call identity and signed reasoning in the next task", async () => {
+  const history: CompletionRequest["messages"] = [
+    ...input.messages,
+    { role: "assistant", content: [
+      { type: "reasoning", text: "look", signature: "reasoning_content" },
+      { ...call, signature: "c2lnbmVk" },
+    ], origin: { providerId: "fake", model: input.model } },
+    { role: "tool", toolCallId: call.id, name: call.name, isError: false, content: [
+      { type: "image", mimeType: "image/webp", data: "bGVmdA==" },
+      { type: "text", text: "between" },
+      { type: "image", mimeType: "image/webp", data: "cmlnaHQ=" },
+    ] },
+    { role: "user", content: "compare" },
+  ];
+  const llm = provider(async function* (request) {
+    assert.deepEqual(request.messages, history);
+    yield { type: "done", result: result([{ type: "text", text: "OK" }]) };
+  });
+  const output = await collect(createPiRuntime().run({ ...input, messages: history }, { provider: llm, tools: [], allowedTools: [] }));
+  assert.equal(output.result.status, "completed");
+});
+
+test("invalid image data cannot enter a request or leak through tool errors", async () => {
+  let requests = 0;
+  const llm = provider(async function* () {
+    requests++;
+    yield { type: "done", result: result([call], "tool-calls") };
+  });
+  const image = { type: "image" as const, mimeType: "image/webp", data: "private!invalid" };
+  const tool: RuntimeTool = { ...createBackendTimeTool(), async execute() { return { content: [image] }; } };
+  const services = { provider: llm, tools: [tool], allowedTools: [tool.name] };
+  const rejected = await collect(createPiRuntime().run({ ...input, messages: [{ role: "user", content: [image] }] }, services));
+  assert.equal(rejected.result.error?.code, "invalid-request");
+  assert.equal(requests, 0);
+  const output = await collect(createPiRuntime().run(input, services));
+  assert.equal(output.result.error?.code, "tool-error");
+  assert.ok(output.events.some(event => event.type === "tool-end" && event.isError));
+  assert.equal(requests, 1);
+  assert.doesNotMatch(JSON.stringify([rejected, output]), /private!invalid/);
 });

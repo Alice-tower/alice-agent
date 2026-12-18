@@ -1,8 +1,11 @@
 import { z } from "zod";
 import { ApplicationError } from "../api/application-error.ts";
-import { isRunActive, type ContextAssembly, type ExecutionSnapshot, type ModelRequestDetail } from "../api/contracts.ts";
-import { ProviderError, type ProviderMessage, type ResolvedModel, type TokenUsage } from "../provider/index.ts";
+import { ImageInfoSchema, isRunActive, type ContextAssembly, type ExecutionSnapshot, type ModelRequestDetail } from "../api/contracts.ts";
+import { ImageRequestSize, ProviderError, type ProviderMessage, type ResolvedModel, type TokenUsage } from "../provider/index.ts";
 import type { AgentRuntime, RequestCompletion, RuntimeEvent, RuntimeResult, RuntimeServices, ToolInvocation } from "../runtime/index.ts";
+import { historyTimeout, loadHistoryWithinBudget, type LoadHistory } from "./input.ts";
+
+export { prepareImages, sameImages, type ChatInput } from "./input.ts";
 
 export const PendingRunContentSchema = z.object({
   insertAt: z.number().int().nonnegative(),
@@ -24,7 +27,7 @@ export interface ExecutionOptions {
 type ToolContent = Extract<ExecutionSnapshot["content"][number], { type: "tool" }>;
 export type ToolInvocationUpdate =
   | { type: "started"; turn: number; tool: ToolContent; skipped?: true }
-  | { type: "finished"; turn: number; callId: string; name: string; status: "completed" | "failed"; output: string; finishedAt: number }
+  | { type: "finished"; turn: number; callId: string; name: string; status: "completed" | "failed"; output: string; image?: ToolContent["image"]; finishedAt: number }
   | { type: "skipped"; turn: number; callId: string; name: string; finishedAt: number };
 
 export type AssistantEvent = Extract<RuntimeEvent, { type: "assistant-message" }>;
@@ -88,13 +91,22 @@ export class RunExecution<Snapshot extends ExecutionSnapshot> {
 
   start(
     run: ExecutionRecord<Snapshot>,
-    { messages, tools, allowedTools, prepareContext, assembly }: { messages: ProviderMessage[]; assembly: ContextAssembly } & Pick<RuntimeServices, "tools" | "allowedTools" | "prepareContext">,
+    { messages, tools, allowedTools, prepareContext, assembly, loadHistory }: {
+      messages: ProviderMessage[]; assembly: ContextAssembly;
+      loadHistory?: LoadHistory;
+    } & Pick<RuntimeServices, "tools" | "allowedTools" | "prepareContext">,
     { provider, policy }: ResolvedModel,
   ): Snapshot {
     const controller = new AbortController();
+    const deadline = performance.now() + this.#limits.timeoutMs;
     const settled = Promise.resolve().then(async () => {
       try {
-        for await (const event of this.#runtime.run({ messages, model: policy.model, ...this.#limits, ...policy.parameters }, {
+        let { timeoutMs } = this.#limits;
+        if (loadHistory) {
+          const size = new ImageRequestSize(provider.id, messages);
+          ({ messages, assembly, timeoutMs } = await loadHistoryWithinBudget(loadHistory, size, controller, deadline));
+        }
+        for await (const event of this.#runtime.run({ messages, model: policy.model, maxTurns: this.#limits.maxTurns, timeoutMs, ...policy.parameters }, {
           provider, tools, allowedTools, prepareContext, signal: controller.signal,
           onModelRequest: (turn, round, request) => this.#recordRequest(run, controller.signal, {
             turn, createdAt: Date.now(), model: policy.model, assembly: { initial: assembly, policy, round }, request,
@@ -171,9 +183,13 @@ export class RunExecution<Snapshot extends ExecutionSnapshot> {
             if (tool?.type === "tool") {
               const status = event.isError ? "failed" : "completed";
               const finishedAt = Date.now();
-              toolUpdate = { type: "finished", turn: event.turn, callId: tool.callId, name: tool.name, status, output: event.content, finishedAt };
+              // Keep a reference on the original result, never the inline bytes.
+              const image = event.image && ImageInfoSchema.parse(event.image);
+              const output = event.content.flatMap(part => part.type === "text" ? [part.text] : image ? [] : [`[图片 ${part.mimeType}]`]).join("\n");
+              if (image) tool.image = image;
+              toolUpdate = { type: "finished", turn: event.turn, callId: tool.callId, name: tool.name, status, output, ...(image && { image }), finishedAt };
               tool.status = status;
-              tool.output = event.content;
+              tool.output = output;
               tool.finishedAt = finishedAt;
             }
             delete run.activity;
@@ -194,8 +210,16 @@ export class RunExecution<Snapshot extends ExecutionSnapshot> {
         throw new Error("Runtime ended without a result");
       } catch (error) {
         const saved = this.#store.run(run.id) ?? run;
-        this.#finish(saved, controller.signal.aborted ? "cancelled" : "failed", {
-          code: error instanceof ProviderError ? error.code : "execution", message: "执行未能完成，请检查模型连接或重新发送。",
+        if (controller.signal.reason === historyTimeout) {
+          return this.#finish(saved, "limited", { code: "timeout", message: "任务已达到时间上限。" }, controller.signal);
+        }
+        if (controller.signal.aborted) {
+          return this.#finish(saved, "cancelled", { code: "cancelled", message: "任务已取消。" }, controller.signal);
+        }
+        this.#finish(saved, "failed", {
+          code: error instanceof ProviderError ? error.code : "execution",
+          message: error instanceof ProviderError && error.code === "image-request-too-large"
+            ? error.message : "执行未能完成，请检查模型连接或重新发送。",
         }, controller.signal);
       }
     }).finally(() => { this.#active.delete(run.id); });

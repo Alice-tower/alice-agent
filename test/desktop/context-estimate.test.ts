@@ -77,3 +77,12 @@ test("integer allocations preserve totals, including reported zero and tied rema
   const amounts = apportion([123, 4, 567, 890, 0], Number.MAX_SAFE_INTEGER);
   assert.equal(amounts.reduce((sum, part) => sum + part, 0), Number.MAX_SAFE_INTEGER);
 });
+
+test("image requests keep provider totals without distributing them by character count", () => {
+  for (const data of ["YWJj", "[image omitted, sha256=" + "a".repeat(64) + "]"]) {
+    const { weights } = breakdown({ messages: [{ role: "user", content: [
+      { type: "text", text: "describe" }, { type: "image_url", image_url: { url: "data:image/webp;base64," + data } },
+    ] }] }, ["user"]);
+    assert.equal(weights, undefined);
+  }
+});

@@ -652,6 +652,8 @@ context.messages.push({
 });
 ```
 
+For Chat Completions, Pi sends tool images after the batch of tool results in a single user message. Each image carries a preceding label with the tool name, call ID and original part index. For endpoints that support images directly in tool messages, such as DeepSeek Chat, set `nativeToolImages: true` in the OpenAI Completions options to keep text and images together in their original order.
+
 ### Streaming Tool Calls with Partial JSON
 
 During streaming, tool call arguments are progressively parsed as they arrive. This enables real-time UI updates before the complete arguments are available:

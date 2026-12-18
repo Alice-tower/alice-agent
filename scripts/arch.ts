@@ -160,6 +160,7 @@ export const PACKAGE_BOUNDARIES: readonly PackageBoundaryRule[] = [
   { label: "Pi AI", match: packageOrSubpath("@earendil-works/pi-ai"), modules: ["provider", "runtime"] },
   { label: "Pi Schema", match: packageOrSubpath("@earendil-works/pi-schema"), modules: ["provider", "runtime"] },
   { label: "Pi Telemetry", match: packageOrSubpath("@earendil-works/pi-telemetry"), modules: ["provider", "runtime"] },
+  { label: "图片处理", match: packageOrSubpath("sharp"), modules: ["storage"] },
   { label: "SQLite 驱动", match: pkg => pkg === "node:sqlite" || pkg === "sqlite", modules: ["storage"] },
   { label: "Electron API", match: packageOrSubpath("electron"), files: ["desktop/main.ts", "desktop/preload.ts"] },
   { label: "桌面端 Markdown 渲染库", match: packageOrSubpath("marked", "dompurify", "entities"), modules: ["desktop"] },

@@ -26,8 +26,12 @@ export interface ToolCallPart {
 export interface ImagePart {
   type: "image";
   mimeType: string;
+  /** Raw Base64 without a data URL prefix. */
   data: string;
 }
+
+export type InputPart = TextPart | ImagePart;
+export type InputContent = string | InputPart[];
 
 export interface AssistantMessage {
   role: "assistant";
@@ -38,9 +42,9 @@ export interface AssistantMessage {
 
 export type ProviderMessage =
   | { role: "system"; content: string }
-  | { role: "user"; content: string | (TextPart | ImagePart)[] }
+  | { role: "user"; content: InputContent }
   | AssistantMessage
-  | { role: "tool"; toolCallId: string; name: string; content: string; isError?: boolean };
+  | { role: "tool"; toolCallId: string; name: string; content: InputContent; isError?: boolean };
 
 export interface ToolDefinition {
   name: string;

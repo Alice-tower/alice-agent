@@ -19,7 +19,8 @@ export function toPiMessages(messages: ProviderMessage[], model: Model<string>, 
       };
       case "tool": return {
         role: "toolResult", toolCallId: message.toolCallId, toolName: message.name,
-        content: [{ type: "text", text: message.content }], isError: message.isError ?? false, timestamp: 0,
+        content: typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content,
+        isError: message.isError ?? false, timestamp: 0,
       };
       case "assistant": return {
         role: "assistant", timestamp: 0,

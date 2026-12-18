@@ -9,6 +9,7 @@ import { httpError, ProviderError } from "./errors.ts";
 import { fromPiResult, fromPiToolCall, toPiMessages } from "./pi-messages.ts";
 import { operation, parseConfig, parseRequest } from "./validation.ts";
 import { captureModelRequest } from "./request-capture.ts";
+import { ImageRequestSize } from "./image-request-size.ts";
 
 const settingsSchema = z.strictObject({ location: VertexLocationSchema });
 const catalog = new Map<string, Model<"google-vertex">>(Object.values(GOOGLE_VERTEX_MODELS).map(model => [model.id, model]));
@@ -114,6 +115,7 @@ class GoogleVertexProvider implements LlmProvider {
 
   async *stream(input: CompletionRequest, options?: RequestOptions): AsyncIterable<ProviderEvent> {
     const request = parseRequest(input, this.id);
+    const size = new ImageRequestSize(this.id, request.messages);
     const parameters = vertexModelParametersSchema(request.model).safeParse({
       maxOutputTokens: request.maxOutputTokens,
       thinkingEnabled: request.thinkingEnabled, reasoningEffort: request.reasoningEffort,
@@ -161,9 +163,14 @@ class GoogleVertexProvider implements LlmProvider {
         ...(effort !== undefined && { thinking: { enabled: true, level: thinkingLevels[effort] } }),
         maxTokens: request.maxOutputTokens,
         toolChoice: request.toolChoice === "required" ? "any" : request.toolChoice,
-        ...(observer && { onPayload: (payload: unknown) => {
+        ...((observer || size.hasImages) && { onPayload: (payload: unknown) => {
           const params = vertexPayloadSchema.parse(payload);
           const capture: typeof fetch = (url, init) => {
+            try { size.checkBody(init?.body); }
+            catch (error) {
+              if (error instanceof ProviderError) failure = error;
+              throw error;
+            }
             captureModelRequest(observer, url, init);
             return fetch(url, init);
           };

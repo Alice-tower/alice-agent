@@ -28,14 +28,24 @@ export function toPi(messages: ProviderMessage[], model: Model<string>): Message
     if (message.role === "system") return { role: "system", content: message.content, timestamp: 0 };
     if (message.role === "user") return { role: "user", content: message.content, timestamp: 0 };
     if (message.role === "assistant") return piAssistant(message, model, message.content.some(part => part.type === "tool-call") ? "tool-calls" : "stop");
-    return { role: "toolResult", toolCallId: message.toolCallId, toolName: message.name, content: [{ type: "text", text: message.content }], isError: message.isError ?? false, timestamp: 0 };
+    return {
+      role: "toolResult", toolCallId: message.toolCallId, toolName: message.name,
+      content: typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content,
+      isError: message.isError ?? false, timestamp: 0,
+    };
   });
 }
 
 export function fromPi(message: Message): ProviderMessage {
   if (message.role === "system") return { role: "system", content: getSystemMessageText(message) };
   if (message.role === "user") return { role: "user", content: message.content };
-  if (message.role === "toolResult") return { role: "tool", toolCallId: message.toolCallId, name: message.toolName, content: message.content.filter(part => part.type === "text").map(part => part.text).join("\n"), isError: message.isError };
+  if (message.role === "toolResult") {
+    const [first] = message.content;
+    return {
+      role: "tool", toolCallId: message.toolCallId, name: message.toolName, isError: message.isError,
+      content: message.content.length === 1 && first?.type === "text" ? first.text : message.content,
+    };
+  }
   const signatureScope = "signatureScope" in message && typeof message.signatureScope === "string" ? message.signatureScope : undefined;
   return {
     role: "assistant", origin: { providerId: message.provider, model: message.model, ...(signatureScope !== undefined && { signatureScope }) },

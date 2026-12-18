@@ -159,6 +159,25 @@ test("assembles interleaved tool calls and replays assistant/tool history withou
   assert.equal(history.find(message => message.role === "tool")?.tool_call_id, "call-a");
 });
 
+test("tool ID normalization is scoped to the matching assistant turn", async t => {
+  const server = await fixture(t, (_, response) => sse(response, [chunk({ content: "OK" }, "stop")]));
+  const provider = new ProviderRegistry().add({ id: "local", protocol: "openai-chat", baseUrl: server.baseUrl });
+  const call = { type: "tool-call" as const, id: "same|item", name: tool.name, arguments: {} };
+  const result = { role: "tool" as const, toolCallId: call.id, name: tool.name, content: "sunny" };
+  await assert.rejects(provider.complete({ ...request, messages: [
+    { role: "assistant", content: [call, call] }, result,
+  ] }), errorCode("invalid-request"));
+  await provider.complete({ ...request, messages: [
+    ...request.messages,
+    { role: "assistant", origin: { providerId: "other", model: "old" }, content: [call] }, result,
+    { role: "assistant", content: [call] }, result,
+  ] });
+  assert.equal(server.requests.length, 1);
+  const messages = server.requests[0]?.body.messages as { tool_call_id?: string; tool_calls?: { id: string }[] }[];
+  assert.deepEqual(messages.flatMap(m => m.tool_calls?.map(c => c.id) ?? []), ["same_item", "same|item"]);
+  assert.deepEqual(messages.flatMap(m => m.tool_call_id ?? []), ["same_item", "same|item"]);
+});
+
 test("retains length as a distinct finish reason", async t => {
   const server = await fixture(t, (_, response) => sse(response, [chunk({ content: "partial" }, "length")]));
   const provider = new ProviderRegistry().add({ id: "local", protocol: "openai-chat", baseUrl: server.baseUrl });

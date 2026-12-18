@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { BackendClient, ClientError, validateConnection } from "./backend-client.ts";
 import { RunReferenceSchema, type BridgeResult, type ConnectionInput, type ConnectionState, type ConnectResult, type RunReference, type RunUpdate } from "./bridge.ts";
-import { CompressionSettingsSchema, DeveloperSettingsSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
+import { ImageIdSchema, MAX_IMAGE_BYTES, CompressionSettingsSchema, DeveloperSettingsSchema, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
 import { SystemPromptInputSchema, ContextCatalogEditSchema, ContextCatalogKindSchema, ContextCatalogOrderSchema, ContextItemIdSchema, ContextPreviewInputSchema, ContextSelectionSchema, ContextUsageSchema, ModelRequestScopeSchema, RunIdSchema } from "../api/contracts.ts";
 import { ScheduledTaskAcknowledgeSchema, ScheduledTaskPlanInputSchema, ScheduledTaskPlanQuerySchema, ScheduledTaskPlanStatusInputSchema, ScheduledTaskRetryInputSchema, ScheduledTaskRunQuerySchema } from "../api/scheduled-tasks.ts";
 import { ConnectionSettings, type PreparedConnectionSettings } from "./settings.ts";
@@ -214,6 +214,13 @@ handle("saveScheduledTaskPlan", (input, id) => requireClient().saveScheduledTask
 handle("enableScheduledTaskPlan", (id, enabled) => requireClient().enableScheduledTaskPlan(idSchema.parse(id), ScheduledTaskPlanStatusInputSchema.parse({ enabled }).enabled));
 handle("acknowledgeScheduledTaskFailures", ids => requireClient().acknowledgeScheduledTaskFailures(ScheduledTaskAcknowledgeSchema.parse({ ids }).ids));
 handle("retryScheduledTaskRun", (id, requestId) => requireClient().retryScheduledTaskRun(idSchema.parse(id), ScheduledTaskRetryInputSchema.parse({ requestId }).requestId));
+handle("uploadImage", bytes => {
+  if (!(bytes instanceof ArrayBuffer) || !bytes.byteLength || bytes.byteLength > MAX_IMAGE_BYTES) {
+    throw new ClientError("图片为空或超过 20 MiB。");
+  }
+  return requireClient().uploadImage(bytes);
+});
+handle("readImage", id => requireClient().readImage(ImageIdSchema.parse(id)));
 handle("submit", (id, input) => requireClient().submit(idSchema.parse(id), SubmitMessageSchema.parse(input)));
 handle("persistentChat", () => requireClient().persistentChat());
 handle("submitPersistentChat", input => requireClient().submitPersistentChat(SubmitMessageSchema.parse(input)));

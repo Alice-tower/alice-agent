@@ -1,4 +1,5 @@
 import type { ChatMessage, UserMessagePrefix } from "../api/contracts.ts";
+import type { ChatImages } from "./chat-images.ts";
 import { reuseChild } from "./dom-reconcile.ts";
 
 const defaultPrefixNames = new Map([
@@ -82,9 +83,9 @@ function prefixDetails(id: string, prefix: UserMessagePrefix) {
   return details;
 }
 
-export function userMessage(parent: HTMLElement, item: Extract<ChatMessage, { role: "user" }>, author?: string) {
+export function userMessage(parent: HTMLElement, item: Extract<ChatMessage, { role: "user" }>, gallery: ChatImages, author?: string) {
   const { id, text, createdAt, userPrefix } = item;
-  return reuseChild(parent, `user:${id}`, JSON.stringify([text, author, createdAt, userPrefix]), () => {
+  return reuseChild(parent, `user:${id}`, JSON.stringify([text, author, createdAt, userPrefix, item.images]), () => {
     const article = message("user");
     const bubble = document.createElement("div");
     bubble.className = "user-bubble";
@@ -93,7 +94,8 @@ export function userMessage(parent: HTMLElement, item: Extract<ChatMessage, { ro
     body.textContent = text;
     const details = userPrefix && prefixDetails(id, userPrefix);
     if (details) bubble.append(details);
-    bubble.append(body);
+    if (text) bubble.append(body);
+    if (item.images) bubble.append(gallery.row(item.images));
     article.append(messageLabel(author ?? "你", createdAt), bubble);
     return article;
   });

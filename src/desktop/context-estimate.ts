@@ -29,7 +29,8 @@ export function contextBreakdown(
     { name: "任务执行", count: parts.execution, start: parts.input + 1 },
     { name: "工具声明", count: declarations?.length ?? declaredCount, start: undefined },
   ];
-  if (!parts.aligned || !messages || !declarations) return { rows, weights: undefined };
+  const hasImages = messages?.some(message => message.parts.some(part => part.image));
+  if (hasImages || !parts.aligned || !messages || !declarations) return { rows, weights: undefined };
   const weights = rows.map(({ start, count }) => start === undefined
     ? declarations.reduce((sum, declaration) => sum + weight(declaration), 0)
     : messages.slice(start, start + count).reduce((sum, message) => sum + messageWeight(message), 0));

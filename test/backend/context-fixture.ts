@@ -10,13 +10,14 @@ export function mockCatalog(): ContextCatalogStore {
   };
 }
 
-export async function mockContext(catalog?: ContextCatalogStore, tools: RuntimeTool[] = []) {
+export async function mockContext(catalog?: ContextCatalogStore, tools: RuntimeTool[] = [],
+  readHistoryImage?: (id: string) => Promise<Buffer | undefined>) {
   let profiles: StoredContextProfile[] | undefined;
   const context = new ContextService({
-    catalog: catalog ?? mockCatalog(),
+    catalog: catalog ?? mockCatalog(), readHistoryImage,
     profiles: {
       load: async () => profiles,
-      save: async next => { profiles = structuredClone(next.map(profile => ({ ...profile, version: 2 }))); },
+      save: async next => { profiles = structuredClone(next.map(profile => ({ ...profile, version: 3 }))); },
     },
     tools: tools.map((tool, index) => tool.name === "get_backend_time" ? { ...registerBackendTimeTool(), tool } : {
       id: `tool.${index + 1}`, displayName: tool.name, sortOrder: index, tool, enabledByDefault: true,

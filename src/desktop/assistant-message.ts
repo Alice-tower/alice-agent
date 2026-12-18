@@ -1,5 +1,6 @@
 import { isRunActive, type ExecutionSnapshot } from "../api/contracts.ts";
 import type { DesktopBridge } from "./bridge.ts";
+import type { ChatImages } from "./chat-images.ts";
 import { disclosure, message, messageLabel } from "./chat-message.ts";
 import { reconcileChildren, reuseChild } from "./dom-reconcile.ts";
 import { renderMarkdown } from "./markdown.ts";
@@ -9,7 +10,10 @@ const statusLabels: Record<ExecutionSnapshot["status"], string> = {
   running: "正在处理", cancelling: "正在停止…", completed: "已完成", failed: "执行失败", cancelled: "已停止", limited: "已达到执行上限", interrupted: "后端重启，任务已中断",
 };
 
-function toolName(name: string) { return name === "get_backend_time" ? "读取后端时间" : name; }
+function toolName(name: string) {
+  if (name === "view_image") return "查看图片";
+  return name === "get_backend_time" ? "读取后端时间" : name;
+}
 
 function runStatus(run: ExecutionSnapshot) {
   if (run.status !== "running") return statusLabels[run.status];
@@ -43,7 +47,7 @@ function toolMetadata(tool: ToolContent) {
   return details;
 }
 
-function toolSection(tool: ToolContent, key: string) {
+function toolSection(tool: ToolContent, key: string, gallery: ChatImages) {
   const unknown = tool.status === "unknown";
   const section = disclosure(key, tool.status === "running" || unknown); section.className = "tool-section run-activity";
   const summary = document.createElement("summary");
@@ -62,6 +66,7 @@ function toolSection(tool: ToolContent, key: string) {
   const row = document.createElement("div"); row.className = "tool-heading"; row.append(title, state); card.append(row);
   if (unknown) card.append(toolMetadata(tool));
   if (tool.output) { const output = document.createElement("pre"); output.textContent = tool.output; card.append(output); }
+  if (tool.image) card.append(gallery.row([tool.image]));
   section.append(summary, card);
   return section;
 }
@@ -80,7 +85,7 @@ function displayRunContent(content: ExecutionSnapshot["content"]): ExecutionSnap
   return blocks;
 }
 
-export function assistantMessage(parent: HTMLElement, run: ExecutionSnapshot, bridge: DesktopBridge) {
+export function assistantMessage(parent: HTMLElement, run: ExecutionSnapshot, bridge: DesktopBridge, gallery: ChatImages) {
   const article = reuseChild(parent, `assistant:${run.id}`, run.id, () => message("assistant"));
   const createdAt = run.messageCreatedAt ?? run.finishedAt;
   const children = [reuseChild(article, "label", String(createdAt), () => messageLabel("Alice", createdAt))];
@@ -107,7 +112,7 @@ export function assistantMessage(parent: HTMLElement, run: ExecutionSnapshot, br
       }));
     } else {
       const key = `tool:${toolIndex++}`;
-      children.push(reuseChild(article, key, JSON.stringify(part), () => toolSection(part, `${run.id}:${key}`)));
+      children.push(reuseChild(article, key, JSON.stringify(part), () => toolSection(part, `${run.id}:${key}`, gallery)));
     }
   }
   if (isRunActive(run.status)) {

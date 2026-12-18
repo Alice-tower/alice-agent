@@ -5,7 +5,7 @@ import {
   ModelsSchema, ModelSettingsSchema, ModelPolicyInputSchema, ModelPolicySchema, ModelUsageInputSchema, ProviderInputSchema, ProviderTestInputSchema, ProviderDetailsSchema, ProviderListSchema, RunSchema, ServerInfoSchema, SubmitMessageSchema,
   SystemPromptInputSchema, ContextCatalogEditSchema, ContextCatalogItemSchema, ContextCatalogKindSchema, ContextCatalogOrderSchema, ContextPreviewInputSchema, ContextPreviewSchema, ContextProfileSchema, ContextSelectionSchema,
   CompressionSettingsSchema, ModelRequestDetailSchema, ModelRequestGroupsSchema, TokenCountsSchema,
-  PersistentChatSubmissionSchema, RunSubmissionSchema,
+  ImageInfoSchema, ImageIdSchema, PersistentChatSubmissionSchema, RunSubmissionSchema,
 } from "../api/contracts.ts";
 import type { ClientSessionResult, DeveloperSettings, ExecutionSnapshot, ModelPolicyInput, ModelUsage, ModelUsageInput, ProviderInput, ProviderTestInput, SubmitMessage } from "../api/contracts.ts";
 import type { SystemPromptInput, ContextCatalogEdit, ContextCatalogItem, ContextPreviewInput, ContextSelection, ContextUsage } from "../api/contracts.ts";
@@ -158,20 +158,27 @@ export class BackendClient {
   }
 
   async #request<T>(path: string, schema: z.ZodType<T>, method = "GET", body?: unknown, sessionRequired = true, signal?: AbortSignal): Promise<T> {
+    return this.#fetch(path, async response => {
+      const parsed = schema.safeParse(await response.json());
+      if (!parsed.success) throw new ClientError("后端返回了不兼容的数据，请检查客户端与后端版本。", "protocol");
+      return parsed.data;
+    }, method, body, sessionRequired, signal);
+  }
+
+  async #fetch<T>(path: string, read: (response: Response) => Promise<T>, method = "GET", body?: unknown, sessionRequired = true, signal?: AbortSignal): Promise<T> {
     this.#assertLive();
     if (sessionRequired && !this.#credential) throw new ClientError("请先连接后端。", "session");
     try {
       const response = await fetch(`${this.#connection.baseUrl}/api/v${API_VERSION}${path}`, {
         method,
-        headers: { Authorization: `Bearer ${this.#connection.token}`, ...(this.#credential ? { [CLIENT_SESSION_HEADER]: this.#credential } : {}), ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        headers: { Authorization: `Bearer ${this.#connection.token}`, ...(this.#credential ? { [CLIENT_SESSION_HEADER]: this.#credential } : {}), ...(body !== undefined ? { "Content-Type": body instanceof ArrayBuffer ? "application/octet-stream" : "application/json" } : {}) },
+        ...(body !== undefined ? { body: body instanceof ArrayBuffer ? body : JSON.stringify(body) } : {}),
         signal: AbortSignal.any([this.#lifetime.signal, AbortSignal.timeout(sessionRequired ? 15_000 : 5_000), ...(path.endsWith("/heartbeat") ? [AbortSignal.timeout(5_000)] : []), ...(signal ? [signal] : [])]), redirect: "error",
       });
       if (!response.ok) await this.#rejectResponse(response, path);
-      const parsed = schema.safeParse(await response.json());
+      const result = await read(response);
       this.#assertLive();
-      if (!parsed.success) throw new ClientError("后端返回了不兼容的数据，请检查客户端与后端版本。", "protocol");
-      return parsed.data;
+      return result;
     } catch (error) {
       if (error instanceof ClientError) {
         if (sessionRequired && (error.kind === "session" || error.kind === "authentication" || error.kind === "version")) {
@@ -194,6 +201,9 @@ export class BackendClient {
     if (response.status === 410) {
       if (code === API_VERSION_MISMATCH) throw new ClientError("前后端协议版本不一致，请更新到相同版本后重新连接。", "version");
       throw new ClientError("客户端连接已失效，可能已被其他客户端接管，请重新连接。", "session");
+    }
+    if (payload.success && (path === "/images" || ["image-not-found", "invalid-image", "image-request-too-large", "request-conflict"].includes(code))) {
+      throw new ClientError(payload.data.error.message);
     }
     if (path.startsWith("/scheduled-tasks/") && payload.success) throw new ClientError(payload.data.error.message);
     if (code === "model-configuration" && payload.success) throw new ClientError(payload.data.error.message);
@@ -319,6 +329,23 @@ export class BackendClient {
     const path = `/scheduled-tasks/runs/${encodeURIComponent(id)}/retry`;
     return this.#request(path, ScheduledTaskRunSchema, "POST", { requestId });
   }
+  uploadImage(bytes: ArrayBuffer) {
+    return this.#request("/images", ImageInfoSchema, "POST", bytes);
+  }
+
+  readImage(id: string) {
+    return this.#fetch(`/images/${ImageIdSchema.parse(id)}`, async response => {
+      const size = Number(response.headers.get("content-length"));
+      if (response.headers.get("content-type") !== "image/webp" || !Number.isSafeInteger(size) || size < 1 || size > 32 * 1024 * 1024) {
+        await response.body?.cancel();
+        throw new ClientError("后端图片格式或大小异常。", "protocol");
+      }
+      const bytes = await response.arrayBuffer();
+      if (bytes.byteLength !== size) throw new ClientError("图片不完整。", "protocol");
+      return bytes;
+    });
+  }
+
   submit(id: string, input: SubmitMessage) {
     return this.#submit(`/conversations/${encodeURIComponent(id)}/messages`, RunSubmissionSchema, input);
   }

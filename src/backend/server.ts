@@ -2,15 +2,16 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { ApplicationError } from "../api/application-error.ts";
+import { base64Size, IMAGE_REQUEST_SIZE_ERROR, MAX_IMAGE_REQUEST_BYTES } from "../api/contracts.ts";
 import { SystemPromptInputSchema, ContextCatalogEditSchema, ContextCatalogKindSchema, ContextCatalogOrderSchema, ContextItemIdSchema, ContextPreviewInputSchema, ContextSelectionSchema, ContextUsageSchema, ConversationSchema, RunIdSchema } from "../api/contracts.ts";
-import { API_VERSION, API_VERSION_MISMATCH, CLIENT_SESSION_HEADER, ClientSessionInputSchema, CompressionSettingsSchema, DeveloperSettingsSchema, MAX_MESSAGE_TEXT_BYTES, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
+import { API_VERSION, API_VERSION_MISMATCH, CLIENT_SESSION_HEADER, ClientSessionInputSchema, CompressionSettingsSchema, DeveloperSettingsSchema, ImageIdSchema, MAX_IMAGE_BYTES, MAX_MESSAGE_TEXT_BYTES, ProviderInputSchema, ProviderTestInputSchema, ModelPolicyInputSchema, ModelUsageSchema, ModelUsageInputSchema, SubmitMessageSchema } from "../api/contracts.ts";
 import { ContextConfigurationError, type ContextService } from "../context/index.ts";
 import { ClientSessions, ClientSessionError } from "./client-sessions.ts";
 import { ProviderError, ModelConfigurationError, type ModelConfiguration } from "../provider/index.ts";
 import type { PersistentChatService } from "../persistent-chat/index.ts";
 import type { RunService } from "../runs/index.ts";
 import type { ScheduledTaskService } from "../scheduled-tasks/index.ts";
-import type { CompressionSettingsStore } from "../storage/index.ts";
+import type { CompressionSettingsStore, FileImageStore } from "../storage/index.ts";
 import { scheduledTaskRoute } from "./scheduled-task-routes.ts";
 import { previewContext } from "./context-preview.ts";
 
@@ -27,16 +28,21 @@ const bodyLimits = {
   message: MAX_MESSAGE_TEXT_BYTES * 8,
 };
 
-async function body(request: IncomingMessage, limit = bodyLimits.standard): Promise<unknown> {
-  if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) throw new ApplicationError(415, "content-type", "请求必须使用 JSON。");
+async function readBytes(request: IncomingMessage, limit: number): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
     if (size > limit) throw new ApplicationError(413, "body-too-large", "请求内容过长。");
-    chunks.push(Buffer.from(chunk));
+    chunks.push(chunk);
   }
-  try { return JSON.parse(Buffer.concat(chunks).toString()); }
+  return Buffer.concat(chunks, size);
+}
+
+async function body(request: IncomingMessage, limit = bodyLimits.standard): Promise<unknown> {
+  if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) throw new ApplicationError(415, "content-type", "请求必须使用 JSON。");
+  const bytes = await readBytes(request, limit);
+  try { return JSON.parse(bytes.toString()); }
   catch { throw new ApplicationError(400, "json", "JSON 格式不正确。"); }
 }
 
@@ -44,6 +50,7 @@ export function createBackendServer(options: {
   token: string; service: RunService; persistentChat: PersistentChatService; models: ModelConfiguration; context: ContextService; sessions?: ClientSessions;
   scheduledTasks?: ScheduledTaskService;
   compressionSettings?: CompressionSettingsStore;
+  images?: Pick<FileImageStore, "read" | "save">;
 }) {
   if (options.token.length < 24) throw new Error("Backend token must contain at least 24 characters");
   const { service, persistentChat, models, context } = options;
@@ -84,6 +91,51 @@ export function createBackendServer(options: {
       if (parts.length === 4 && parts[2] === "client-session" && parts[3] === "heartbeat" && method === "POST") {
         z.strictObject({}).parse(await readBody()); sessions.heartbeat(credential); return json(200, {});
       }
+      const checkActive = () => {
+        sessions.require(credential);
+        if (response.destroyed) throw new ApplicationError(400, "disconnected", "连接已断开。");
+      };
+      if (parts[2] === "images" && options.images) {
+        if (method === "POST" && parts.length === 3) {
+          const type = request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase();
+          if (type !== "application/octet-stream" && !type?.startsWith("image/")) {
+            throw new ApplicationError(415, "content-type", "请直接上传图片文件。");
+          }
+          const bytes = await readBytes(request, MAX_IMAGE_BYTES);
+          return json(201, await options.images.save("user", bytes, checkActive));
+        }
+        if (method === "GET" && parts.length === 4) {
+          const { info, bytes } = await options.images.read(ImageIdSchema.parse(parts[3]));
+          checkActive();
+          response.writeHead(200, { "content-type": info.mimeType, "content-length": bytes.length,
+            "cache-control": "no-store", "x-content-type-options": "nosniff" });
+          return response.end(bytes);
+        }
+      }
+      if (method === "POST" && ((parts[2] === "conversations" && parts.length === 5 && parts[4] === "messages")
+        || (parts[2] === "persistent-chat" && parts.length === 4 && parts[3] === "messages"))) {
+        const input = SubmitMessageSchema.parse(await readBody("message"));
+        const id = parts[2] === "conversations" ? parts[3] : undefined;
+        const loadedImages = [];
+        if (input.imageIds) {
+          // Retries are checked against the stored input even if the image file has since disappeared.
+          const existing = id ? service.findRequest(id, input.requestId) : persistentChat.findRequest(input.requestId);
+          if (!existing) {
+            if (!options.images) throw new ApplicationError(503, "images-unavailable", "图片存储不可用。");
+            let encodedBytes = 0;
+            for (const imageId of input.imageIds) {
+              const image = await options.images.read(imageId);
+              checkActive();
+              encodedBytes += base64Size(image.bytes.length);
+              if (encodedBytes > MAX_IMAGE_REQUEST_BYTES) throw new ApplicationError(413, "image-request-too-large", IMAGE_REQUEST_SIZE_ERROR);
+              loadedImages.push(image);
+            }
+          }
+        }
+        checkActive();
+        const message = loadedImages.length ? { ...input, loadedImages } : input;
+        return json(202, id ? service.submit(id, message) : persistentChat.submit(message));
+      }
       if (parts[2] === "scheduled-tasks" && options.scheduledTasks) {
         const result = await scheduledTaskRoute(options.scheduledTasks, parts.slice(3), method, url.searchParams, readBody);
         if (result) return json(result.status, result.body);
@@ -112,7 +164,9 @@ export function createBackendServer(options: {
       }
       if (parts[2] === "context") {
         if (parts.length === 4 && parts[3] === "preview" && method === "POST") {
-          return json(200, previewContext(ContextPreviewInputSchema.parse(await readBody("message")), options));
+          const preview = await previewContext(ContextPreviewInputSchema.parse(await readBody("message")), options);
+          checkActive();
+          return json(200, preview);
         }
         if (parts[3] === "catalog") {
           if (parts.length === 4 && method === "GET") return json(200, context.catalog());
@@ -172,7 +226,6 @@ export function createBackendServer(options: {
         if (parts.length === 3 && method === "GET") return json(200, service.listConversations());
         if (parts.length === 3 && method === "POST") { z.strictObject({}).parse(await readBody()); return json(201, service.createConversation()); }
         if (parts.length === 4 && method === "GET") return json(200, service.conversation(parts[3]!));
-        if (parts.length === 5 && parts[4] === "messages" && method === "POST") return json(202, service.submit(parts[3]!, SubmitMessageSchema.parse(await readBody("message"))));
         if (parts[4] === "request-records" && method === "GET") {
           const id = ConversationSchema.shape.id.parse(parts[3]);
           if (parts.length === 5) return json(200, service.requestRecords(id));
@@ -183,9 +236,6 @@ export function createBackendServer(options: {
       const isPersistent = parts[2] === "persistent-chat";
       if (isPersistent) {
         if (parts.length === 3 && method === "GET") return json(200, persistentChat.detail());
-        if (parts.length === 4 && parts[3] === "messages" && method === "POST") {
-          return json(202, persistentChat.submit(SubmitMessageSchema.parse(await readBody("message"))));
-        }
         if (parts[3] === "request-records" && method === "GET") {
           if (parts.length === 4) return json(200, persistentChat.requestRecords());
           if (parts.length === 5 && parts[4] === "latest-usage") return json(200, persistentChat.latestRequestUsage());

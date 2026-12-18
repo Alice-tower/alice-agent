@@ -9,7 +9,7 @@ import { PersistentChatService } from "../../src/persistent-chat/index.ts";
 import { RunService } from "../../src/runs/index.ts";
 import { createPiRuntime } from "../../src/runtime/index.ts";
 import { openSqliteStorage } from "../../src/storage/index.ts";
-import { createBackendTimeTool } from "../../src/tools/index.ts";
+import { createBackendTimeTool, textToolResult } from "../../src/tools/index.ts";
 import { chunk, fixture, sse } from "../provider/fixture.ts";
 import { mockContext } from "./context-fixture.ts";
 import { memoryModelConfiguration } from "./model-fixture.ts";
@@ -44,9 +44,9 @@ test("request records correlate real payloads and assembly decisions with the sc
   await models.setUsage("chat", { primaryPolicyId: policy.id });
   await models.setUsage("persistent-chat", { primaryPolicyId: policy.id });
   const storage = openSqliteStorage(":memory:");
-  const tool = { ...createBackendTimeTool(), execute: async () => "固定时钟" };
+  const tool = { ...createBackendTimeTool(), execute: async () => textToolResult("固定时钟") };
   const context = await mockContext(storage.contextCatalog, [tool]);
-  await context.saveProfile("session-chat", { items: { "rule.history": false, "rule.message-time": 1 } });
+  await context.saveProfile("session-chat", { history: { enabled: false, userImages: 3, toolImages: 1 }, items: { "rule.message-time": 1 } });
   const runtime = createPiRuntime();
   const service = new RunService({ store: storage.chat, models, runtime, context });
   const persistentChat = new PersistentChatService({ store: storage.persistentChat, models, runtime, context });
@@ -98,7 +98,7 @@ test("request records correlate real payloads and assembly decisions with the sc
   assert.equal(await client.latestRequestUsage(other.id), null);
 
   context.editCatalogItem("rule.message-time", { displayName: "修改后的名称" });
-  await context.saveProfile("session-chat", { items: { "rule.history": true, "rule.message-time": 4 } });
+  await context.saveProfile("session-chat", { history: { enabled: true, userImages: 3, toolImages: 1 }, items: { "rule.message-time": 4 } });
   const groups = await client.requestRecords(conversation.id);
   assert.equal(groups.length, 1);
   const group = groups[0];
@@ -196,7 +196,7 @@ test("each model send stores its own reported counters and terminal status", { t
   await models.setUsage("chat", { primaryPolicyId: policy.id });
   await models.setUsage("persistent-chat", { primaryPolicyId: policy.id });
   const storage = openSqliteStorage(path);
-  const context = await mockContext(storage.contextCatalog, [{ ...createBackendTimeTool(), execute: async () => "12:00" }]);
+  const context = await mockContext(storage.contextCatalog, [{ ...createBackendTimeTool(), execute: async () => textToolResult("12:00") }]);
   const runtime = createPiRuntime();
   const service = new RunService({ store: storage.chat, models, runtime, context });
   const persistent = new PersistentChatService({ store: storage.persistentChat, models, runtime, context });
@@ -262,7 +262,10 @@ function requestRecord(providerId: string, model: string) {
   return {
     turn: 1, createdAt: 20, model,
     assembly: {
-      initial: { rules: [], historyMessages: 0, historyRuns: [], userPrefix: [] },
+      initial: {
+        rules: [{ id: "rule.history", kind: "conversation-history" as const, displayName: "原会话历史", value: true, applied: false }],
+        historyMessages: 0, historyRuns: [], userPrefix: [],
+      },
       policy: { id: randomUUID(), name: "测试策略", providerId, providerName: "测试供应商", model, parameters: {} },
       round: { messageRoles: ["user" as const], tools: [], toolResults: [] },
     },
@@ -331,7 +334,7 @@ test("v12 migration keeps request IDs, payloads and policy references without in
   } finally { upgraded.close(); }
   const db = new DatabaseSync(path, { readOnly: true });
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 13);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 15);
     assert.deepEqual(db.prepare(`
       SELECT id, provider_id, policy_id, status, finished_at, total_tokens FROM model_request_records ORDER BY id
     `).all().map(row => Object.values(row)), [

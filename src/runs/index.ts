@@ -1,9 +1,9 @@
 import { ApplicationError } from "../api/application-error.ts";
-import { RunSchema, RunSubmissionSchema, type RunSnapshot, type RunSubmission, type SubmitMessage } from "../api/contracts.ts";
+import { RunSchema, RunSubmissionSchema, type RunSnapshot, type RunSubmission } from "../api/contracts.ts";
 import type { ScheduledTaskSource } from "../api/scheduled-tasks.ts";
 import type { ContextService, InputSourceReader } from "../context/index.ts";
 import type { ModelResolver } from "../provider/index.ts";
-import { RunExecution, type ExecutionOptions } from "../run-execution/index.ts";
+import { prepareImages, RunExecution, sameImages, type ChatInput, type ExecutionOptions } from "../run-execution/index.ts";
 import type { ChatStore } from "../storage/index.ts";
 
 export class RunService {
@@ -56,7 +56,7 @@ export class RunService {
     return existing && RunSchema.parse(existing.run);
   }
 
-  submit(conversationId: string, input: SubmitMessage, source?: {
+  submit(conversationId: string, input: ChatInput, source?: {
     scheduledTask?: ScheduledTaskSource; readInputSource?: InputSourceReader;
   }): RunSubmission {
     const scheduledTask = source?.scheduledTask;
@@ -64,18 +64,20 @@ export class RunService {
     if (status === undefined) throw new ApplicationError(404, "not-found", "对话不存在。");
     const existing = this.#store.findRequest(conversationId, input.requestId);
     if (existing) {
-      if (existing.input.text !== input.text || existing.run.scheduledTask?.runId !== scheduledTask?.runId) {
+      if (existing.input.text !== input.text || !sameImages(input.imageIds, existing.images)
+        || existing.run.scheduledTask?.runId !== scheduledTask?.runId) {
         throw new ApplicationError(409, "request-conflict", "请求标识已用于其他内容。");
       }
-      const { run, userPrefix } = existing;
-      return RunSubmissionSchema.parse({ ...run, ...(userPrefix && { userPrefix }) });
+      const { run, userPrefix, images } = existing;
+      return RunSubmissionSchema.parse({ ...run, ...(userPrefix && { userPrefix }), ...(images && { images }) });
     }
     if (status !== "idle") throw new ApplicationError(409, "conversation-busy", "当前对话仍在执行，请等待或取消后再发送。");
+    const { images, parts } = prepareImages(input);
     const resolved = this.#models.resolve("chat");
     const { provider, policy } = resolved;
     const now = Date.now();
     const context = this.#context.prepareRun({
-      usage: scheduledTask ? "scheduled-task" : "session-chat", userMessage: input.text, createdAt: now,
+      usage: scheduledTask ? "scheduled-task" : "session-chat", userMessage: input.text, userImages: parts, createdAt: now,
       readInputSource: source?.readInputSource,
       ...this.contextReaders(conversationId),
     });
@@ -84,8 +86,8 @@ export class RunService {
       conversationId, requestId: input.requestId, providerId: provider.id, model: policy.model, policy,
       status: "running", turns: 0, content: [], createdAt: now, updatedAt: now,
       ...(scheduledTask && { scheduledTask }),
-    }, input, userPrefix);
-    return { ...this.#execution.start(run, context, resolved), ...(userPrefix && { userPrefix }) };
+    }, { requestId: input.requestId, text: input.text }, userPrefix, images);
+    return { ...this.#execution.start(run, context, resolved), ...(userPrefix && { userPrefix }), ...(images && { images }) };
   }
 
   run(id: string) { return this.#execution.run(id); }

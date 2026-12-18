@@ -31,7 +31,9 @@ test("Pi Runtime calls Ollama, executes backend time tool and completes", { skip
   assert.ok(events.some(event => event.type === "tool-start" && event.name === "get_backend_time"));
   const toolEnd = events.find(event => event.type === "tool-end");
   assert.ok(toolEnd?.type === "tool-end" && !toolEnd.isError);
-  assert.equal(typeof JSON.parse(toolEnd.content).secondsUntilMidnight, "number");
+  const [part] = toolEnd.content;
+  assert.ok(part?.type === "text");
+  assert.equal(typeof JSON.parse(part.text).secondsUntilMidnight, "number");
   assert.ok(done.result.turns >= 2);
   assert.ok(done.result.messages.some(message => message.role === "tool"));
   const last = done.result.messages.at(-1);

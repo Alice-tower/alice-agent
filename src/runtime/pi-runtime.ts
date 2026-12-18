@@ -2,15 +2,16 @@ import { runAgentLoop } from "@earendil-works/pi-agent-core";
 import type { AgentEvent, AgentTool } from "@earendil-works/pi-agent-core";
 import type { Model } from "@earendil-works/pi-ai";
 import { z } from "zod";
-import { VertexSafetySettingsSchema } from "../provider/index.ts";
+import { ImageRequestSize, InputPartsSchema, ProviderError, ProviderMessageSchema, VertexSafetySettingsSchema } from "../provider/index.ts";
 import type { JsonObject, ProviderMessage } from "../provider/index.ts";
-import type { AgentRuntime, RuntimeEvent, RuntimeRequest, RuntimeResult, RuntimeServices, ToolInvocation } from "./contracts.ts";
+import type { AgentRuntime, RuntimeEvent, RuntimeRequest, RuntimeResult, RuntimeServices, RuntimeToolResult, ToolInvocation } from "./contracts.ts";
+import { ToolImageSchema } from "./contracts.ts";
 import { abortable, Channel } from "./channel.ts";
 import { fromPi, toPi } from "./messages.ts";
 import { providerBridge } from "./provider-bridge.ts";
 
 const limits = z.object({
-  model: z.string().min(1), messages: z.array(z.unknown()).min(1), maxTurns: z.number().int().min(1).max(100).default(8),
+  model: z.string().min(1), messages: z.array(ProviderMessageSchema).min(1), maxTurns: z.number().int().min(1).max(100).default(8),
   maxOutputTokens: z.number().int().positive().optional(),
   thinkingEnabled: z.boolean().optional(), reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
   includeThoughts: z.boolean().optional(),
@@ -20,6 +21,11 @@ const limits = z.object({
 }).refine(value => value.thinkingEnabled !== false || (value.reasoningEffort === undefined && value.thinkingBudgetTokens === undefined));
 const toolNames = z.array(z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/));
 const jsonObject = z.record(z.string(), z.json());
+
+const toolResult = z.strictObject({ content: InputPartsSchema, image: ToolImageSchema.optional() })
+  .refine(({ content, image }) => !image || (content.filter(part => part.type === "image").length === 1
+    && content.some(part => part.type === "image" && part.mimeType === image.mimeType)));
+const failedContent = (): RuntimeToolResult["content"] => [{ type: "text", text: "工具执行失败或未执行。" }];
 
 const toolFailure = (message: string) => ({
   content: [{ type: "text" as const, text: message }], details: {}, isError: true, terminate: true,
@@ -45,7 +51,7 @@ export function createPiRuntime(): AgentRuntime {
       const channel = new Channel<RuntimeEvent>();
       const controller = new AbortController();
       const allowed = new Set(services.allowedTools);
-      const history: ProviderMessage[] = structuredClone(request.messages);
+      const history: ProviderMessage[] = [...parsed.data.messages];
       let turns = 0;
       let pendingTool: (ToolInvocation & { arguments: JsonObject }) | undefined;
       let timedOut = false;
@@ -61,6 +67,19 @@ export function createPiRuntime(): AgentRuntime {
       timer.unref();
       const model: Model<"alice-provider"> = { id: request.model, name: request.model, api: "alice-provider", provider: services.provider.id, baseUrl: "", reasoning: false, input: ["text", "image"], contextWindow: Number.MAX_SAFE_INTEGER, maxTokens: Number.MAX_SAFE_INTEGER, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
       const toolError = () => { error ??= { code: "tool-error", message: "工具执行失败。" }; };
+      const visibleImages = new Set<string>();
+      let size: ImageRequestSize;
+      const onInput = (input: ProviderMessage[]) => {
+        // A prepareContext callback may replace the input between turns.
+        size = new ImageRequestSize(services.provider.id, input);
+        visibleImages.clear();
+        for (const message of input) {
+          if ((message.role === "user" || message.role === "tool") && Array.isArray(message.content)) {
+            for (const part of message.content) if (part.type === "image") visibleImages.add(part.data);
+          }
+        }
+      };
+      const toolContext = { hasImage: (data: string) => visibleImages.has(data) };
       const tools: AgentTool<JsonObject>[] = services.tools.map(tool => ({
         name: tool.name, label: tool.name, description: tool.description, parameters: tool.parameters,
         execute: async (toolCallId, args) => {
@@ -101,14 +120,13 @@ export function createPiRuntime(): AgentRuntime {
             return toolFailure(error.message);
           }
           channel.push({ type: "tool-start", ...invocation, arguments: proposedArguments, registeredAt, startedAt: Date.now() });
-          const observed: { result?: { content: string; isError: boolean } } = {};
+          const observed: { result?: RuntimeToolResult & { isError: boolean } } = {};
           const execution = (async () => {
             try {
-              const content = await tool.execute(validated.data, signal);
-              if (typeof content !== "string") throw new Error("Invalid tool result");
-              if (!signal.aborted) observed.result = { content, isError: false };
+              const output = toolResult.parse(await tool.execute(validated.data, signal, toolContext));
+              if (!signal.aborted) observed.result = { ...output, isError: false };
             } catch {
-              if (!signal.aborted) observed.result = { content: "工具执行失败或未执行。", isError: true };
+              if (!signal.aborted) observed.result = { content: failedContent(), isError: true };
             }
           })();
           await abortable(execution, signal).catch(cause => { if (!signal.aborted) throw cause; });
@@ -120,7 +138,18 @@ export function createPiRuntime(): AgentRuntime {
             toolError();
             return toolFailure("工具执行失败。");
           }
-          return { content: [{ type: "text", text: result.content }], details: {} };
+          // Keep the completed tool snapshot, but stop an oversized batch before
+          // accumulating more images or attempting the next model request.
+          try { size.addParts(result.content); }
+          catch (cause) {
+            if (!(cause instanceof ProviderError)) throw cause;
+            error = { code: cause.code, message: cause.message };
+            // The next request is too large, but this tool already succeeded.
+            return { content: result.content, details: {}, terminate: true };
+          }
+          // Later sequential calls in the same turn can already reuse this result.
+          for (const part of result.content) if (part.type === "image") visibleImages.add(part.data);
+          return { content: result.content, details: {} };
         },
       }));
       const emit = (event: AgentEvent): void => {
@@ -156,13 +185,13 @@ export function createPiRuntime(): AgentRuntime {
           if (controller.signal.aborted) return;
           toolError();
           channel.push({ type: "tool-start", ...invocation, arguments: args, skipped: true });
-          channel.push({ type: "tool-end", ...invocation, content: "工具执行失败或未执行。", isError: true });
+          channel.push({ type: "tool-end", ...invocation, content: failedContent(), isError: true });
         }
       };
       const producer = (async () => {
         try {
           if (controller.signal.aborted) return;
-          await runAgentLoop([], { messages: toPi(request.messages, model), tools }, {
+          await runAgentLoop([], { messages: toPi(parsed.data.messages, model), tools }, {
             model, convertToLlm: messages => messages, toolExecution: "sequential",
             beforeToolCall: async ({ toolCall }) => {
               if (error) return { block: true, reason: "本次任务已失败，后续工具未执行。", terminate: true };
@@ -178,7 +207,7 @@ export function createPiRuntime(): AgentRuntime {
               if (turns >= parsed.data.maxTurns && message.content.some(part => part.type === "toolCall")) { limitReached = true; return { action: "end" }; }
               return undefined;
             },
-          }, emit, controller.signal, providerBridge(request, services, controller.signal, () => turns, (code, message) => { error = { code, message }; }));
+          }, emit, controller.signal, providerBridge(request, services, controller.signal, onInput, () => turns, (code, message) => { error = { code, message }; }));
         } catch {
           error ??= { code: "runtime-error", message: "任务执行失败。" };
         } finally {

@@ -1,0 +1,237 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { test } from "node:test";
+import { _electron } from "playwright";
+import sharp from "sharp";
+import { backendViewImage, createBackendServer } from "../../src/backend/index.ts";
+import { RunService } from "../../src/runs/index.ts";
+import { PersistentChatService } from "../../src/persistent-chat/index.ts";
+import { createPiRuntime } from "../../src/runtime/index.ts";
+import { FileImageStore, FileCompressionSettingsStore, openSqliteStorage } from "../../src/storage/index.ts";
+import { mockContext } from "../backend/context-fixture.ts";
+import { memoryModelConfiguration } from "../backend/model-fixture.ts";
+import { chunk, fixture, sse } from "../provider/fixture.ts";
+
+test("Electron sends ordered attachments, inspects tool images and reconnects to both chats", { timeout: 60_000 }, async t => {
+  const temp = resolve("tmp/e2e", randomUUID());
+  await mkdir(temp, { recursive: true });
+  const png = (background: string) => sharp({ create: { width: 96, height: 64, channels: 3, background } }).png().toBuffer();
+  const red = await png("#e58461");
+  const blue = await png("#5182bd");
+  const sample = resolve(temp, "tool.webp");
+  await writeFile(sample, await sharp(await png("#7eab79")).webp().toBuffer());
+  const upstream = await fixture(t, (request, response) => {
+    if (request.path.endsWith("/models")) return void response.end(JSON.stringify({ data: [{ id: "test-model" }] }));
+    const first = !request.rawBody.includes("tool_call_id");
+    if (first) sse(response, [chunk({ tool_calls: [
+      { index: 0, id: "sample-1", type: "function", function: { name: "view_image", arguments: JSON.stringify({ path: sample }) } },
+    ] }, "tool_calls")]);
+    else sse(response, [{ ...chunk({ content: "已收到图片" }, "stop"), usage: {
+      prompt_tokens: 345, completion_tokens: 10, total_tokens: 355,
+    } }]);
+  });
+  const { models } = await memoryModelConfiguration();
+  const provider = await models.saveProvider({ name: "Mock", protocol: "openai-chat", baseUrl: upstream.baseUrl, maxTokensField: "both" });
+  const policy = await models.savePolicy({ name: "Test", providerId: provider.id, model: "test-model", parameters: {} });
+  await models.setUsage("chat", { primaryPolicyId: policy.id });
+  await models.setUsage("persistent-chat", { primaryPolicyId: policy.id });
+  const storage = openSqliteStorage(resolve(temp, "test.sqlite"));
+  const images = new FileImageStore(resolve(temp, "images"));
+  const context = await mockContext(storage.contextCatalog, [backendViewImage(images).tool], id => images.historyBytes(id));
+  const shared = { models, context, runtime: createPiRuntime() };
+  const service = new RunService({ store: storage.chat, ...shared });
+  const persistentChat = new PersistentChatService({ store: storage.persistentChat, ...shared });
+  const token = randomUUID();
+  const uploading = Promise.withResolvers<void>();
+  const proceed = Promise.withResolvers<void>();
+  const save = images.save.bind(images);
+  let holdUpload = false;
+  t.mock.method(images, "save", async (...args: Parameters<typeof save>) => {
+    if (holdUpload) { uploading.resolve(); await proceed.promise; }
+    return save(...args);
+  });
+  const compressionSettings = new FileCompressionSettingsStore(resolve(temp, "compression.json"));
+  const server = createBackendServer({ token, images, compressionSettings, service, persistentChat, models, context });
+  await new Promise<void>(ready => server.listen(0, "127.0.0.1", ready));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  t.after(async () => {
+    await Promise.all([service.stop(), persistentChat.stop()]);
+    server.closeAllConnections();
+    await new Promise<void>(done => server.close(() => done()));
+    storage.close();
+  });
+  const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
+  env.ALICE_E2E_URL = `http://127.0.0.1:${address.port}`;
+  env.ALICE_DESKTOP_DATA_DIR = resolve(temp, "desktop");
+  delete env.ELECTRON_RUN_AS_NODE;
+  const launch = () => _electron.launch({ args: [resolve("dist/desktop/main.cjs")], env });
+  let app = await launch();
+  t.after(async () => { await app.close(); });
+  const errors: string[] = [];
+  async function connect() {
+    const page = await app.firstWindow();
+    page.setDefaultTimeout(7000);
+    page.on("pageerror", error => errors.push(error.message));
+    await page.locator("#workspace, #connection-dialog").filter({ visible: true }).first().waitFor();
+    if (await page.locator("#connection-dialog").isVisible()) {
+      await page.getByTestId("access-token").fill(token);
+      await page.getByTestId("connect").click();
+    }
+    await page.getByTestId("workspace").waitFor();
+    return page;
+  }
+  let page = await connect();
+  const picker = page.locator("#image-files");
+  const draft = page.locator("#draft-images img");
+  const thumbnails = () => page.locator(".message.user .chat-images img");
+  const input = page.getByTestId("message-input");
+  const send = page.getByTestId("send");
+  const file = { name: "test.png", mimeType: "image/png", buffer: red };
+  await picker.setInputFiles({ ...file, buffer: Buffer.from("damaged") });
+  await send.click();
+  await page.getByTestId("error").filter({ hasText: /损坏/ }).waitFor();
+  assert.equal(upstream.requests.filter(item => item.path.endsWith("/completions")).length, 0);
+  await page.getByLabel("移除第 1 张图片").click();
+  assert.equal(await send.isDisabled(), true);
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "添加图片" }).click();
+  await (await chooser).setFiles([file, { ...file, name: "second.png", buffer: blue }]);
+  const transfer = (type: "paste" | "drop", data: Buffer) => input.evaluate((node, { type, bytes }) => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([new Uint8Array(bytes)], "test.png", { type: "image/png" }));
+    node.dispatchEvent(type === "paste" ? new ClipboardEvent(type, { clipboardData: transfer, bubbles: true })
+      : new DragEvent(type, { dataTransfer: transfer, bubbles: true }));
+  }, { type, bytes: Array.from(data) });
+  const attach = page.getByRole("button", { name: "添加图片" });
+  const removeSecond = page.getByLabel("移除第 2 张图片");
+  holdUpload = true;
+  await send.click();
+  await uploading.promise;
+  try {
+    assert.ok(await attach.isDisabled());
+    assert.ok(await removeSecond.isDisabled());
+    assert.ok(await input.isEditable());
+    await transfer("paste", blue);
+    await transfer("drop", blue);
+    assert.equal(await draft.count(), 2);
+    await page.getByRole("button", { name: "取消发送" }).click();
+  } finally {
+    holdUpload = false;
+    proceed.resolve();
+  }
+  assert.ok(await attach.isEnabled());
+  await removeSecond.click();
+  await draft.waitFor();
+  assert.ok(await send.isEnabled());
+  await page.getByTestId("persistent-chat").click();
+  await page.getByRole("heading", { name: "常驻对话" }).waitFor();
+  assert.equal(await draft.count(), 0);
+  await transfer("paste", blue);
+  await input.fill("看看这张图");
+  await page.getByTestId("conversation-item").first().click();
+  await draft.waitFor();
+  assert.equal(await input.inputValue(), "");
+  await transfer("drop", blue);
+  assert.equal(await draft.count(), 2);
+  await page.screenshot({ path: resolve("tmp/screenshots/alice-image-draft.png") });
+  await send.click();
+  await page.getByText("已收到图片", { exact: true }).waitFor();
+  assert.equal(await draft.count(), 0);
+  await thumbnails().nth(1).waitFor();
+  assert.equal(await page.locator(".message.user").count(), 1);
+  const ids = await page.locator(".message.user .chat-images > div").evaluateAll(nodes => nodes.map(node => node.dataset.imageId!));
+  assert.equal(ids.length, 2);
+  assert.notEqual(ids[0], ids[1]);
+  const wire = upstream.requests.find(request => request.path.endsWith("/completions"))!.rawBody;
+  const encoded = await Promise.all(ids.map(async id => (await images.read(id)).bytes.toString("base64")));
+  assert.ok(wire.includes(encoded[0]!) && wire.indexOf(encoded[0]!) < wire.indexOf(encoded[1]!));
+  assert.equal(await thumbnails().evaluateAll(nodes => nodes.every(node => node instanceof HTMLImageElement && node.naturalWidth === 96 && node.clientWidth > 0)), true);
+  await page.screenshot({ path: resolve("tmp/screenshots/alice-image-chat.png") });
+  await thumbnails().first().click();
+  await page.locator("#image-viewer[open] img").waitFor();
+  await page.keyboard.press("Escape");
+  const openTool = async () => {
+    await page.locator(".tool-section > summary").click();
+    await page.locator(".tool-card .chat-images img").waitFor();
+    await page.locator(".tool-card .chat-images img").click();
+    await page.locator("#image-viewer[open] img").waitFor();
+    await page.keyboard.press("Escape");
+  };
+  await openTool();
+  await page.screenshot({ path: resolve("tmp/screenshots/alice-view-image.png") });
+  await page.locator("#open-context").click();
+  const usage = page.locator("#context-profile-usage");
+  const userPolicy = page.getByLabel("用户图片", { exact: true });
+  const toolPolicy = page.getByLabel("工具图片", { exact: true });
+  const userCount = page.getByLabel("用户图片保留任务数");
+  const toolCount = page.getByLabel("工具图片保留任务数");
+  assert.equal(await userCount.inputValue(), "3");
+  assert.equal(await toolCount.inputValue(), "1");
+  await page.screenshot({ path: resolve("tmp/screenshots/alice-history-settings.png") });
+  await page.getByRole("button", { name: "预览会话历史", exact: true }).click();
+  const preview = page.locator("#context-preview-dialog");
+  const gallery = preview.locator(".chat-images img");
+  await preview.getByText(/完整图片 3 张 · 文字占位 0 张/).waitFor();
+  await gallery.nth(2).waitFor();
+  await page.screenshot({ path: resolve("tmp/screenshots/alice-history-preview.png") });
+  await gallery.first().click();
+  await page.locator("#image-viewer[open] img").waitFor();
+  await page.keyboard.press("Escape");
+  await page.locator("#close-context-preview").click();
+  await userPolicy.selectOption("placeholder");
+  await toolPolicy.selectOption("all");
+  await page.locator("#open-context-preview").click();
+  await preview.getByText(/完整图片 1 张 · 文字占位 2 张/).waitFor();
+  await preview.getByRole("tab", { name: "会话历史", exact: true }).click();
+  await gallery.waitFor();
+  assert.equal(await gallery.count(), 1);
+  await page.locator("#close-context-preview").click();
+  await page.locator("#save-context-profile").click();
+  await page.getByTestId("context-profile-feedback").filter({ hasText: "已保存" }).waitFor();
+  for (const target of ["persistent-chat", "scheduled-task"]) {
+    await usage.selectOption(target);
+    await userCount.waitFor();
+    assert.equal(await userCount.inputValue(), "3");
+    assert.equal(await toolCount.inputValue(), "1");
+  }
+  await usage.selectOption("session-chat");
+  await userCount.waitFor({ state: "hidden" });
+  assert.equal(await userPolicy.inputValue(), "placeholder");
+  assert.equal(await toolPolicy.inputValue(), "all");
+  await page.locator("#open-context").click();
+  await page.locator("#open-request-records").click();
+  await page.locator(".request-group > summary").filter({ hasText: "[图片]" }).click();
+  await page.getByRole("button", { name: /^第 2 轮/ }).click();
+  await page.getByText("工具图片 · view_image · sample-1").scrollIntoViewIfNeeded();
+  await page.screenshot({ path: resolve("tmp/screenshots/alice-image-request.png") });
+  assert.equal(await page.locator(".request-message strong").filter({ hasText: "用户" }).count(), 1);
+  await page.getByRole("tab", { name: "组装详情" }).click();
+  await page.getByText(/Token 用量以供应商上报为准/).waitFor();
+  await page.getByRole("tab", { name: "原始 JSON" }).click();
+  await page.locator(".omitted-image").first().waitFor();
+  assert.equal(await page.locator(".omitted-image").count(), 3);
+  await page.keyboard.press("Escape");
+  await page.getByTestId("persistent-chat").click();
+  await draft.waitFor();
+  assert.equal(await input.inputValue(), "看看这张图");
+  await input.press("Enter");
+  await page.getByText("已收到图片", { exact: true }).waitFor();
+  await thumbnails().waitFor();
+  assert.equal(await page.locator(".message.user .chat-images > div").getAttribute("data-image-id"), ids[1]);
+  await app.close();
+  await rm(resolve(temp, "images/user", ids[0] + ".webp"));
+  await rm(sample);
+  app = await launch();
+  page = await connect();
+  await page.getByText("图片不可用").waitFor();
+  await openTool();
+  await thumbnails().waitFor();
+  await page.getByTestId("persistent-chat").click();
+  await page.getByText("看看这张图", { exact: true }).waitFor();
+  await thumbnails().waitFor();
+  assert.equal(await page.locator(".message.user .chat-images > div").getAttribute("data-image-id"), ids[1]);
+  assert.deepEqual(errors, []);
+});

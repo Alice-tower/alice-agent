@@ -12,17 +12,17 @@ const emptyReaders = {
 };
 
 export function previewContext(
-  { usage, items, itemId, conversationId, scheduledPlanId, userMessage = "" }: ContextPreviewInput,
+  { usage, items, history, itemId, conversationId, scheduledPlanId, userMessage = "" }: ContextPreviewInput,
   { context, service, persistentChat, scheduledTasks }: {
     context: ContextService; service: RunService; persistentChat: PersistentChatService; scheduledTasks?: ScheduledTaskService;
   },
-): ContextPreview {
+): Promise<ContextPreview> {
   if ((conversationId !== undefined && usage !== "session-chat") || (scheduledPlanId !== undefined && usage !== "scheduled-task")) {
     throw new ApplicationError(400, "context-preview-target", "预览目标与规则用途不匹配。");
   }
 
   const now = Date.now();
-  const selection = { usage, items, itemId, createdAt: now };
+  const selection = { usage, items, history, itemId, createdAt: now };
   const sessionReaders = (id: string) => {
     if (!service.hasConversation(id)) throw new ApplicationError(404, "not-found", "对话不存在。");
     return service.contextReaders(id);

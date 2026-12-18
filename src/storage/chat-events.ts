@@ -1,8 +1,9 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { z } from "zod";
-import { ExecutionSnapshotSchema, isRunActive, RunIdSchema, RunStatusSchema, UserMessagePrefixSchema } from "../api/contracts.ts";
-import type { RunUsage, UserMessagePrefix } from "../api/contracts.ts";
-import { formatUserMessage } from "../context/index.ts";
+import { ExecutionSnapshotSchema, isRunActive, RunIdSchema, RunStatusSchema } from "../api/contracts.ts";
+import type { ImageInfo, RunUsage, UserMessagePrefix } from "../api/contracts.ts";
+import { decodeToolResult, encodeToolImage, historyToolResult } from "./chat-tool-result.ts";
+import { decodeInput, encodeInput, historyInput, inputPreview } from "./chat-input.ts";
 import type { ContextHistory } from "../context/index.ts";
 import { ProviderMessageSchema, type AssistantMessage, type ProviderMessage } from "../provider/index.ts";
 import { markRunInterrupted, PendingRunContentSchema, type AssistantEvent, type ExecutionRecord, type ModelRequestRecord, type ToolInvocationUpdate } from "../run-execution/index.ts";
@@ -119,7 +120,7 @@ function runFromEvents(rows: EventRow[], state: State | undefined): ExecutionRec
         status: tool.outcome ?? "running", arguments: z.string().parse(row.payload_json),
         ...(tool.registeredAt !== undefined && { registeredAt: tool.registeredAt }),
         ...(row.started_at !== null && { startedAt: row.started_at }),
-        ...(result && { output: result.text ?? result.payload_json ?? "" }),
+        ...(result && decodeToolResult(result)),
         ...(row.finished_at !== null && { finishedAt: row.finished_at }),
       } });
     }
@@ -132,19 +133,18 @@ function runFromEvents(rows: EventRow[], state: State | undefined): ExecutionRec
   });
 }
 
-function readUserPrefix(payload: EventRow["payload_json"]): UserMessagePrefix | undefined {
-  return payload === null ? undefined : UserMessagePrefixSchema.parse(JSON.parse(payload));
-}
-
-function historyFromEvents(rows: EventRow[]): ProviderMessage[] {
+function historyFromEvents(rows: EventRow[], history: ContextHistory): ProviderMessage[] {
+  const attachments = new Map<ProviderMessage, { images: ImageInfo[]; text: string }>();
   const messages: ProviderMessage[] = [];
   const turns = new Map<number, { message: AssistantMessage; results: ProviderMessage[] }>();
   const results = toolResults(rows);
   for (const row of rows) {
     if (row.kind === "user_message") {
       const text = z.string().parse(row.text);
-      const parts = readUserPrefix(row.payload_json)?.permanent ?? [];
-      messages.push({ role: "user", content: formatUserMessage(text, parts) });
+      const { content, attachment } = historyInput(text, row.payload_json);
+      const message = { role: "user" as const, content };
+      messages.push(message);
+      if (attachment) attachments.set(message, attachment);
       continue;
     }
     if (row.kind === "tool_result") continue;
@@ -164,7 +164,10 @@ function historyFromEvents(rows: EventRow[]): ProviderMessage[] {
         type: "tool-call", id, name, arguments: ArgumentsSchema.parse(JSON.parse(String(row.payload_json))),
         ...(part.signature !== undefined && { signature: part.signature }),
       });
-      turn.results.push({ role: "tool", toolCallId: id, name, content: result.text ?? result.payload_json ?? "", isError: part.outcome === "failed" });
+      const { content, attachment } = historyToolResult(result);
+      const message = { role: "tool" as const, toolCallId: id, name, content, isError: part.outcome === "failed" };
+      turn.results.push(message);
+      if (attachment) attachments.set(message, attachment);
     } else if (!part.empty && !part.incomplete) {
       turn.message.content.push({
         type: row.kind === "assistant_text" ? "text" : "reasoning",
@@ -173,6 +176,12 @@ function historyFromEvents(rows: EventRow[]): ProviderMessage[] {
     }
   }
   for (const turn of turns.values()) messages.push(turn.message, ...turn.results);
+  for (const [index, message] of messages.entries()) {
+    const attachment = attachments.get(message);
+    if (attachment) (history.attachments ??= []).push({
+      ...attachment, messageIndex: history.messages.length + index, runIndex: history.runs.length,
+    });
+  }
   return messages;
 }
 
@@ -231,8 +240,7 @@ export class SqliteChatEvents {
   #entry(rows: EventRow[], state: State | undefined, usages?: ReadonlyMap<string, RunUsage>) {
     const run = this.#readRun(rows, state, usages);
     const input = rows[0];
-    const userPrefix = readUserPrefix(input?.payload_json ?? null);
-    return { run, text: z.string().parse(input?.text), ...(userPrefix && { userPrefix }) };
+    return { run, text: z.string().parse(input?.text), ...decodeInput(input?.payload_json ?? null) };
   }
 
   entries() {
@@ -256,9 +264,9 @@ export class SqliteChatEvents {
     for (const group of groupRuns(rows)) {
       const input = group[0];
       if (!input || input.kind !== "user_message" || input.id !== input.run_id) throw new Error("Chat history has no task input.");
-      const messages = historyFromEvents(group);
+      const messages = historyFromEvents(group, history);
       history.messages.push(...messages.map(message => ProviderMessageSchema.parse(message)));
-      history.runs.push({ runId: String(input.id), inputPreview: z.string().parse(input.text).slice(0, 120).toWellFormed(), messageCount: messages.length });
+      history.runs.push({ runId: String(input.id), inputPreview: inputPreview(z.string().parse(input.text), 120), messageCount: messages.length });
     }
     return history;
   }
@@ -305,9 +313,8 @@ export class SqliteChatEvents {
     return root && this.#entry(this.#runEvents(Number(root.id)), this.#state());
   }
 
-  startRun(run: Omit<ExecutionRecord, "id">, text: string, prefix?: UserMessagePrefix, registerStart?: () => void): ExecutionRecord {
-    const parts = UserMessagePrefixSchema.optional().parse(prefix);
-    const payload = parts && (parts.temporary.length || parts.permanent.length) ? JSON.stringify(parts) : null;
+  startRun(run: Omit<ExecutionRecord, "id">, text: string, prefix?: UserMessagePrefix, images?: ImageInfo[], registerStart?: () => void): ExecutionRecord {
+    const payload = encodeInput(prefix, images);
     let id = 0;
     writeTransaction(this.#db, () => {
       const inserted = this.#prepareInsert("request_id, direction, kind, created_at, updated_at, text, payload_json, extra_json",
@@ -424,9 +431,9 @@ export class SqliteChatEvents {
       }
     } else {
       if (call.started_at === null && !call.tool.skipped) throw new Error("Chat tool call has no execution to finish.");
-      const insert = this.#prepareInsert("run_id, ref_event_id, direction, kind, turn, created_at, updated_at, text",
-        "?, ?, 'input', 'tool_result', ?, ?, ?, ?");
-      insert(runId, call.id, update.turn, update.finishedAt, update.finishedAt, update.output);
+      const insert = this.#prepareInsert("run_id, ref_event_id, direction, kind, turn, created_at, updated_at, text, payload_json",
+        "?, ?, 'input', 'tool_result', ?, ?, ?, ?, ?");
+      insert(runId, call.id, update.turn, update.finishedAt, update.finishedAt, update.output, encodeToolImage(update.image));
     }
     const outcome = update.type === "skipped" ? "skipped" : update.status;
     this.#db.prepare(`

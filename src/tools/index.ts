@@ -1,5 +1,10 @@
 import { z } from "zod";
 import type { RuntimeTool } from "../runtime/index.ts";
+import { textToolResult } from "./result.ts";
+
+export { registerViewImageTool, type ReadImage } from "./view-image.ts";
+
+export { textToolResult };
 
 export function registerBackendTimeTool() {
   return {
@@ -22,11 +27,11 @@ export function createBackendTimeTool(): RuntimeTool {
       const now = new Date();
       const midnight = new Date(now);
       midnight.setHours(24, 0, 0, 0);
-      return JSON.stringify({
+      return textToolResult(JSON.stringify({
         iso: now.toISOString(), local: now.toString(),
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         secondsUntilMidnight: Math.floor((midnight.getTime() - now.getTime()) / 1000),
-      });
+      }));
     },
   };
 }

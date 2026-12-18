@@ -196,3 +196,12 @@
 .context-preview-block .detail-feedback { margin-bottom: 6px; }
 .detail-text { margin: 0; color: #303e2c; font-size: 13px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
 :is(.context-preview-block, .request-record-content) .detail-text { padding: 8px 10px; border-radius: 5px; background: #edf1e9; }
+
+.history-policies { margin: 0; padding: 4px 0 0; border: 0; min-width: 0; display: grid; gap: 8px; }
+.history-policies:disabled { opacity: .58; }
+.history-policy { display: flex; align-items: center; gap: 7px; color: #526650; font-size: 12px; }
+.history-policy select, .history-policy input { min-width: 0; border: 1px solid #d8e0cf; border-radius: 7px; padding: 6px; background: #fffefa; color: #3b4b36; }
+.history-policy select { flex: 1; }
+.history-policy input { width: 53px; margin: 0; }
+.history-policies p { margin: 0; font-size: 11px; }
+#context-preview-content .chat-images { margin: 8px 0; }

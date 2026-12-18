@@ -41,9 +41,9 @@ test("fresh databases store assistant content once and keep only current tables"
   } finally { storage.close(); }
   const db = new DatabaseSync(path, { readOnly: true });
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 13);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 15);
     assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => row.name),
-      ["context_items", "model_request_details", "model_request_records", "persistent_chat_events", "persistent_chat_state",
+      ["context_history", "context_items", "model_request_details", "model_request_records", "persistent_chat_events", "persistent_chat_state",
         "scheduled_task_plans", "scheduled_task_runs", "session_chat_events", "session_chat_state"]);
     const eventColumns = [
       "id", "run_id", "ref_event_id", "request_id", "direction", "kind", "turn", "created_at", "updated_at",
@@ -83,14 +83,14 @@ for (const version of [5, 6, 7]) {
       storage.persistentChat.finishRun({ ...persistent, ...completed });
     } finally { storage.close(); }
 
-    const history = { id: "rule.history", kind: "conversation-history", configType: "integer", displayName: "History", sortOrder: 100 } as const;
+    const history = { id: "rule.history", kind: "conversation-history", configType: "boolean", displayName: "会话历史" } as const;
     const clock = { id: "tool.backend-time", kind: "tool", configType: "boolean", displayName: "Clock", sortOrder: 100 } as const;
-    const customHistory = { ...history, displayName: "Conversation history", sortOrder: 70 };
+    const customHistory = { ...history, displayName: "Conversation history" };
     const customClock = { ...clock, displayName: "Local time", sortOrder: 20 };
     const retired = { id: "rule.retired-clock", kind: "system-prompt", configType: "boolean", displayName: "Retired rule", sortOrder: 4 } as const;
     const legacy = new DatabaseSync(path);
     try {
-      legacy.exec("DROP TABLE scheduled_task_runs; DROP TABLE scheduled_task_plans; DROP TABLE model_request_details; DROP TABLE model_request_records; DROP TABLE context_items");
+      legacy.exec("DROP TABLE scheduled_task_runs; DROP TABLE scheduled_task_plans; DROP TABLE model_request_details; DROP TABLE model_request_records; DROP TABLE context_items; DROP TABLE context_history");
       if (version >= 6) {
         const allowedKinds = version === 6 ? "'rule', 'tool'" : "'run-rule', 'inference-rule', 'tool'";
         legacy.exec(`
@@ -102,7 +102,7 @@ for (const version of [5, 6, 7]) {
           ) STRICT;
         `);
         const insert = legacy.prepare("INSERT INTO context_items VALUES (?, ?, ?, ?)");
-        insert.run(customHistory.id, version === 6 ? "rule" : "run-rule", customHistory.displayName, customHistory.sortOrder);
+        insert.run(customHistory.id, version === 6 ? "rule" : "run-rule", customHistory.displayName, 70);
         insert.run(retired.id, version === 6 ? "rule" : "inference-rule", retired.displayName, retired.sortOrder);
         insert.run(customClock.id, "tool", customClock.displayName, customClock.sortOrder);
       }
@@ -114,9 +114,7 @@ for (const version of [5, 6, 7]) {
     try {
       assert.deepEqual(migrated.chat.history(conversationId), [{ role: "user", content: "session history" }]);
       assert.deepEqual(migrated.persistentChat.history(), [{ role: "user", content: "persistent history" }]);
-      assert.deepEqual(migrated.contextCatalog.initialize([]), version === 5 ? [initialSystemPrompt] : [
-        { ...customHistory, configType: "boolean" }, initialSystemPrompt, customClock,
-      ]);
+      assert.deepEqual(migrated.contextCatalog.initialize([]), version === 5 ? [initialSystemPrompt] : [initialSystemPrompt, customClock]);
       const items = migrated.contextCatalog.initialize([history, prefix, clock]);
       assert.deepEqual(items, version === 5 ? [history, initialSystemPrompt, clock, prefix] : [customHistory, initialSystemPrompt, customClock, prefix]);
       migrated.contextCatalog.update([customHistory]);
@@ -130,7 +128,7 @@ for (const version of [5, 6, 7]) {
 
     const db = new DatabaseSync(path, { readOnly: true });
     try {
-      assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 13);
+      assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 15);
       assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE name='legacy_context_items'").get(), undefined);
       if (version >= 6) assert.equal(db.prepare("SELECT display_name FROM context_items WHERE id = ?").get(retired.id)?.display_name, retired.displayName);
     } finally { db.close(); }
@@ -277,7 +275,7 @@ test("v10 scheduled inputs keep their original source and prefix history after u
   }
   const db = new DatabaseSync(path, { readOnly: true });
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 13);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 15);
     assert.deepEqual(tables.map(table => db.prepare(`SELECT extra_json FROM ${table}`).get()?.extra_json), previousMetadata);
     const payloads = tables.map(table => {
       const payload = db.prepare(`SELECT payload_json FROM ${table}`).get()?.payload_json;

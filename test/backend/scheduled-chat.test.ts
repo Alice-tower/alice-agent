@@ -13,7 +13,7 @@ import { RunService } from "../../src/runs/index.ts";
 import { createPiRuntime } from "../../src/runtime/index.ts";
 import { ScheduledTaskService } from "../../src/scheduled-tasks/index.ts";
 import { FileContextProfileStore, openSqliteStorage } from "../../src/storage/index.ts";
-import { registerBackendTimeTool } from "../../src/tools/index.ts";
+import { registerBackendTimeTool, textToolResult } from "../../src/tools/index.ts";
 import { configureChat, memoryModelConfiguration } from "./model-fixture.ts";
 
 const basePrompt = "你是用户的私人助理。请用中文简洁回答。";
@@ -58,7 +58,7 @@ test("scheduled inputs persist source choices and execute explicitly enabled too
   const database = resolve(directory, "alice.sqlite");
   const profiles = new FileContextProfileStore(resolve(directory, "context-profiles.json"));
   const clock = registerBackendTimeTool();
-  const readTime = t.mock.fn(async () => "模拟后端时间");
+  const readTime = t.mock.fn(async () => textToolResult("模拟后端时间"));
   const tools = [{ ...clock, tool: { ...clock.tool, execute: readTime } }];
   const open = async () => {
     const storage = openSqliteStorage(database);
@@ -77,7 +77,7 @@ test("scheduled inputs persist source choices and execute explicitly enabled too
     await services.close();
     await rm(directory, { recursive: true, force: true });
   });
-  await services.context.saveProfile("session-chat", { items: { "rule.history": false } });
+  await services.context.saveProfile("session-chat", { history: { enabled: false, userImages: 3, toolImages: 1 }, items: { } });
   await services.context.saveProfile("persistent-chat", { items: {
     "rule.system-prompt": false, "rule.message-time": 2, "tool.backend-time": false,
   } });
@@ -107,7 +107,7 @@ test("scheduled inputs persist source choices and execute explicitly enabled too
   assert.equal(services.chats.submit(conversationId, sessionInput.text, scheduledTask).id, sessionRun.id);
   assert.throws(() => services.sessions.submit(conversationId, sessionInput), /请求标识已用于其他内容/);
 
-  await services.context.saveProfile("scheduled-task", { items: { "rule.system-prompt": true, "rule.history": false, "rule.message-time": 0 } });
+  await services.context.saveProfile("scheduled-task", { history: { enabled: false, userImages: 3, toolImages: 1 }, items: { "rule.system-prompt": true, "rule.message-time": 0 } });
   const retry = { ...scheduledTask, runId: randomUUID(), retryOfRunId: scheduledTask.runId };
   const persistentInput = { requestId: retry.runId, text: "补发指令" };
   const persistentRun = await complete(services.chats.submit("persistent-chat", persistentInput.text, retry), services.persistent);
@@ -131,7 +131,7 @@ test("scheduled inputs persist source choices and execute explicitly enabled too
   await services.close();
   services = await open();
   assert.deepEqual(services.context.profile("scheduled-task").items, {
-    "rule.system-prompt": true, "rule.history": false,
+    "rule.system-prompt": true,
     "rule.input-source": false, "rule.message-time": 0, "tool.backend-time": true,
   });
   assert.deepEqual(services.sessions.findRequest(conversationId, sessionInput.requestId)?.scheduledTask, scheduledTask);
@@ -192,7 +192,7 @@ test("scheduled inputs persist source choices and execute explicitly enabled too
   assert.equal(clockRequests[1]?.messages.at(-1)?.role, "tool");
   assert.equal(clockRequests[1]?.messages.at(-1)?.content, "模拟后端时间");
 
-  await services.context.saveProfile("session-chat", { items: { "rule.history": true, "rule.input-source": false, "rule.message-time": 0 } });
+  await services.context.saveProfile("session-chat", { history: { enabled: true, userImages: 3, toolImages: 1 }, items: { "rule.input-source": false, "rule.message-time": 0 } });
   await complete(services.sessions.submit(conversationId, { requestId: randomUUID(), text: "继续" }), services.sessions);
   assert.deepEqual(requests.at(-1)?.tools?.map(tool => tool.name), ["get_backend_time"]);
   assert.deepEqual(userInputs(), ["手动消息", scheduledMessage, omittedText, "继续"]);

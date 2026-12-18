@@ -2,6 +2,7 @@ import type { ContextAssembly, ModelRequestSummary } from "../api/contracts.ts";
 import { contextGroups } from "./context-directory.ts";
 import { apportion, contextBreakdown } from "./context-estimate.ts";
 import { byInterval, composition, duration, ruleDecision, toolLinks, type LoadedRequest, type Rule } from "./request-assembly.ts";
+import { historyCounts, historyPolicy } from "./history-settings.ts";
 import { roleLabel } from "./request-messages.ts";
 import { button, textElement } from "./request-ui.ts";
 import { renderRequestUsage } from "./token-usage.ts";
@@ -91,7 +92,9 @@ function overview({ detail, messages, declarations }: LoadedRequest, parts: Brea
   }
   group.append(table);
   if (!weights) {
-    group.append(textElement("p", !parts.aligned
+    const hasImages = messages?.some(message => message.parts.some(part => part.image));
+    group.append(textElement("p", hasImages ? "请求含图片，仅显示数量。Token 用量以供应商上报为准。"
+      : !parts.aligned
       ? "实际发送的消息无法与组装快照一一对应，仅显示数量。"
       : "请求内容不足以估算输入占比，仅显示数量。"));
     return { group };
@@ -232,7 +235,14 @@ export function assemblyView(input: LoadedRequest, jump: Jump) {
     if (!rules.length) group.append(textElement("p", empty));
     for (const rule of rules) group.append(ruleRow(rule, initial, input.inputCreatedAt));
     if (kind === "system-prompt" && parts?.aligned && parts.system) group.append(jumpLink(applied > 1 ? "查看合并后的系统消息" : "查看系统消息", 0, jump));
-    if (kind === "conversation-history") historySources(group, initial.historyRuns, parts, jump);
+    if (kind === "conversation-history") {
+      if (initial.history?.enabled) {
+        const { userImages, toolImages, imageCounts } = initial.history;
+        group.append(textElement("p", `用户图片 · ${historyPolicy(userImages)}　工具图片 · ${historyPolicy(toolImages)}`),
+          textElement("p", historyCounts(imageCounts)));
+      }
+      historySources(group, initial.historyRuns, parts, jump);
+    }
     if (kind === "tool") {
       tools = group;
       tools.tabIndex = -1;

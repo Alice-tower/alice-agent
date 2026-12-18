@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { API_VERSION, CLIENT_SESSION_HEADER, ContextCatalogItemSchema, ContextPreviewSchema, isRunActive, type ContextPreviewInput, type ExecutionSnapshot, type UserMessagePrefixPart } from "../../src/api/contracts.ts";
 import { createBackendServer } from "../../src/backend/index.ts";
@@ -14,7 +15,7 @@ import { RunService } from "../../src/runs/index.ts";
 import { createPiRuntime } from "../../src/runtime/index.ts";
 import { ScheduledTaskService } from "../../src/scheduled-tasks/index.ts";
 import { FileContextProfileStore, openSqliteStorage } from "../../src/storage/index.ts";
-import { registerBackendTimeTool } from "../../src/tools/index.ts";
+import { registerBackendTimeTool, textToolResult } from "../../src/tools/index.ts";
 import { mockCatalog, mockContext } from "./context-fixture.ts";
 import { configureChat, memoryModelConfiguration } from "./model-fixture.ts";
 
@@ -25,12 +26,13 @@ const historyRule = "rule.history";
 const inputSource = "rule.input-source";
 const messageTime = "rule.message-time";
 const basePrompt = "你是用户的私人助理。请用中文简洁回答。";
-const defaults = { [systemRule]: true, [historyRule]: true, [inputSource]: true, [messageTime]: 0, [timeTool]: true };
+const history = { enabled: true, userImages: 3, toolImages: 1 };
+const defaults = { [systemRule]: true, [inputSource]: true, [messageTime]: 0, [timeTool]: true };
 const scheduledDefaults = { ...defaults, [timeTool]: false };
-const disabled = { items: {
-  [systemRule]: false, [historyRule]: false, [inputSource]: false, [messageTime]: 0, [timeTool]: false,
+const disabled = { history: { ...history, enabled: false }, items: {
+  [systemRule]: false, [inputSource]: false, [messageTime]: 0, [timeTool]: false,
 } };
-const replay = { items: { ...disabled.items, [systemRule]: true, [historyRule]: true } };
+const replay = { history, items: { ...disabled.items, [systemRule]: true } };
 
 function withTimestamp(text: string, createdAt: number): string {
   return `【系统注入】\n{"timestamp":"${new Date(createdAt).toISOString()}"}\n\n【输入内容】\n${text}`;
@@ -66,7 +68,7 @@ test("context choices reach both chat entry points, stay fixed within a task, an
   const { policy } = await configureChat(models);
   await models.setUsage("persistent-chat", { primaryPolicyId: policy.id });
   const clock = registerBackendTimeTool();
-  const readTime = t.mock.fn(async () => "模拟时间结果");
+  const readTime = t.mock.fn(async () => textToolResult("模拟时间结果"));
   const context = new ContextService({
     catalog: storage.contextCatalog, profiles: new FileContextProfileStore(profilePath),
     tools: [{ ...clock, tool: { ...clock.tool, execute: readTime } }],
@@ -115,11 +117,11 @@ test("context choices reach both chat entry points, stay fixed within a task, an
     ["tool", timeTool, "boolean"],
   ]);
   assert.equal(items.find(item => item.id === inputSource)?.displayName, "输入来源");
-  assert.equal(items.find(item => item.id === historyRule)?.sortOrder, -10);
-  assert.deepEqual(await (await request("profiles/session-chat")).json(), { usage: "session-chat", items: defaults });
-  assert.deepEqual(await (await request("profiles/scheduled-task")).json(), { usage: "scheduled-task", items: scheduledDefaults });
+  assert.equal(items.find(item => item.id === historyRule)?.sortOrder, undefined);
+  assert.deepEqual(await (await request("profiles/session-chat")).json(), { usage: "session-chat", history, items: defaults });
+  assert.deepEqual(await (await request("profiles/scheduled-task")).json(), { usage: "scheduled-task", history, items: scheduledDefaults });
   const scheduledSelection = {
-    items: { ...defaults, [systemRule]: false, [historyRule]: false, [inputSource]: false, [messageTime]: 2 },
+    history: disabled.history, items: { ...defaults, [systemRule]: false, [inputSource]: false, [messageTime]: 2 },
   };
   const saveSchedule = await request("profiles/scheduled-task", scheduledSelection);
   assert.equal(saveSchedule.status, 200);
@@ -138,11 +140,12 @@ test("context choices reach both chat entry points, stay fixed within a task, an
   }
   assert.equal((await request("catalog/tool.missing", { displayName: "不存在", sortOrder: 0 })).status, 404);
   assert.equal((await request(`catalog/${historyRule}`, { displayName: "会话记录", sortOrder: -100.5 })).status, 400);
-  const updatedHistory = await request(`catalog/${historyRule}`, { displayName: "会话记录", sortOrder: -100 });
+  assert.equal((await request(`catalog/${historyRule}`, { displayName: "会话记录", sortOrder: -100 })).status, 400);
+  const updatedHistory = await request(`catalog/${historyRule}`, { displayName: "会话记录" });
   assert.equal(updatedHistory.status, 200);
   const historyItem = ContextCatalogItemSchema.parse(await updatedHistory.json());
   assert.equal(historyItem.displayName, "会话记录");
-  assert.equal(historyItem.sortOrder, -100);
+  assert.equal(historyItem.sortOrder, undefined);
   assert.equal((await request(`catalog/${timeTool}`, { displayName: "后台时钟", sortOrder: -30 })).status, 200);
   assert.equal((await request("catalog/rule.history", { displayName: "会话历史", content: "拒绝" })).status, 400);
   assert.equal((await request("catalog/rule.history", undefined, "DELETE")).status, 404);
@@ -177,8 +180,8 @@ test("context choices reach both chat entry points, stay fixed within a task, an
   assert.deepEqual(reordered.slice(2), beforeOrder.slice(2));
   assert.deepEqual(await (await request(orderPath, order)).json(), reordered);
   const conversation = await client.createConversation();
-  const draft = { ...defaults, [styleId]: true, [historyRule]: false, [messageTime]: 1 };
-  const previewTarget = { usage: "session-chat" as const, items: draft, conversationId: conversation.id };
+  const draft = { ...defaults, [styleId]: true, [messageTime]: 1 };
+  const previewTarget = { usage: "session-chat" as const, history: disabled.history, items: draft, conversationId: conversation.id };
   const previewInput = { ...previewTarget, userMessage: "查时间" };
   const assembled = await preview(previewInput);
   assert.deepEqual(assembled.sections.map(section => [section.id, section.status]), [
@@ -192,7 +195,7 @@ test("context choices reach both chat entry points, stay fixed within a task, an
   assert.equal((await request("preview", { ...previewInput, itemId: timeTool }, "POST")).status, 400);
   const historyReader = t.mock.method(storage.chat, "contextHistory");
   const gapReader = t.mock.method(storage.chat, "latestInputAt");
-  const single = await preview({ ...previewTarget, itemId: timeTool, items: { ...draft, [historyRule]: true, [messageTime]: 3 } });
+  const single = await preview({ ...previewTarget, itemId: timeTool, history, items: { ...draft, [messageTime]: 3 } });
   assert.equal(historyReader.mock.callCount(), 0);
   assert.equal(gapReader.mock.callCount(), 0);
   historyReader.mock.restore();
@@ -251,7 +254,7 @@ test("context choices reach both chat entry points, stay fixed within a task, an
     action: { kind: "llm", text: "生成摘要", target: { kind: "existing-session", sessionId: conversation.id } },
     schedule: { kind: "once", at: scheduledAt, timezone: "Asia/Shanghai" },
   });
-  const scheduledDraft = { usage: "scheduled-task" as const, items: { ...scheduledDefaults, [messageTime]: 4 } };
+  const scheduledDraft = { history, usage: "scheduled-task" as const, items: { ...scheduledDefaults, [messageTime]: 4 } };
   const withoutPlan = await preview(scheduledDraft);
   assert.deepEqual(withoutPlan.sections.filter(section => section.status === "target-required").map(section => section.id),
     [historyRule, inputSource, messageTime]);
@@ -325,7 +328,7 @@ test("gap modes measure task inputs per conversation and replay permanent timest
   const timeToolRegistration = registerBackendTimeTool();
   const tools = [{ ...timeToolRegistration, tool: { ...timeToolRegistration.tool, execute: async () => {
     now += 20 * 60_000;
-    return "工具原文";
+    return textToolResult("工具原文");
   } } }];
   const requests: CompletionRequest[] = [];
   const registry = new ProviderRegistry([{ protocol: "openai-chat", create: config => ({
@@ -359,7 +362,7 @@ test("gap modes measure task inputs per conversation and replay permanent timest
     await rm(directory, { recursive: true, force: true });
   });
   await context.initialize();
-  await context.saveProfile("session-chat", { items: { [historyRule]: false, [messageTime]: 3 } });
+  await context.saveProfile("session-chat", { history: disabled.history, items: { [messageTime]: 3 } });
   await context.saveProfile("persistent-chat", { items: { [messageTime]: 4, [timeTool]: false } });
 
   async function complete(run: ExecutionSnapshot, runner: RunService | PersistentChatService) {
@@ -422,6 +425,67 @@ test("gap modes measure task inputs per conversation and replay permanent timest
   assert.deepEqual(userInputs(), ["常驻首条", permanent, "常驻续接"]);
 });
 
+test("v14 fixed history migration preserves names, other ordering and per-usage options on restart", async t => {
+  await mkdir("tmp", { recursive: true });
+  const directory = await mkdtemp(resolve("tmp/history-upgrade-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = resolve(directory, "alice.sqlite");
+  const profilePath = resolve(directory, "context-profiles.json");
+  openSqliteStorage(path).close();
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`
+      DROP TABLE context_history;
+      CREATE TABLE legacy AS SELECT * FROM context_items;
+      DROP TABLE context_items;
+      CREATE TABLE context_items (
+        id TEXT PRIMARY KEY NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('system-prompt','conversation-history','user-prefix','tool')),
+        config_type TEXT NOT NULL CHECK (config_type IN ('boolean','integer','string')),
+        display_name TEXT NOT NULL, sort_order INTEGER NOT NULL,
+        content TEXT CHECK (content IS NULL OR kind='system-prompt')
+      ) STRICT;
+      INSERT INTO context_items SELECT * FROM legacy;
+      DROP TABLE legacy;
+      INSERT OR REPLACE INTO context_items VALUES ('rule.history','conversation-history','boolean','往来图片',900,NULL),
+        ('rule.input-source','user-prefix','boolean','来源',73,NULL);
+      PRAGMA user_version=14;
+    `);
+  } finally { db.close(); }
+  await writeFile(profilePath, JSON.stringify(["session-chat", "persistent-chat", "scheduled-task"].map(usage =>
+    ({ version: 2, usage, items: { [historyRule]: usage !== "persistent-chat" } }))));
+  const profiles = new FileContextProfileStore(profilePath);
+  for (const first of [true, false]) {
+    const storage = openSqliteStorage(path);
+    try {
+      const service = new ContextService({ profiles, catalog: storage.contextCatalog, tools: [] });
+      await service.initialize();
+      const fixed = service.catalog().find(item => item.id === historyRule)!;
+      assert.equal(fixed.displayName, first ? "往来图片" : "历史回看");
+      assert.equal(Object.hasOwn(fixed, "sortOrder"), false);
+      assert.equal(service.catalog().find(item => item.id === inputSource)?.sortOrder, 73);
+      assert.throws(() => service.editCatalogItem(historyRule, { displayName: "test", sortOrder: 1 }), /固定/);
+      assert.throws(() => service.reorderCatalog("conversation-history", [historyRule]), /固定/);
+      assert.deepEqual(service.profile("session-chat").history, history);
+      assert.deepEqual(service.profile("persistent-chat").history, disabled.history);
+      const scheduled = { ...history, userImages: "all", toolImages: "placeholder" } as const;
+      assert.deepEqual(service.profile("scheduled-task").history, first ? history : scheduled);
+      assert.ok((await profiles.load())?.every(p => p.version === 3 && !(historyRule in p.items)));
+      if (first) {
+        service.editCatalogItem(historyRule, { displayName: "历史回看" });
+        await service.saveProfile("scheduled-task", { items: {}, history: scheduled });
+      }
+    } finally { storage.close(); }
+  }
+  const upgraded = new DatabaseSync(path);
+  try {
+    assert.equal(upgraded.prepare("SELECT id FROM context_items WHERE id='rule.history'").get(), undefined);
+    for (const [id, kind] of [["rule.history", "tool"], ["new", "conversation-history"]]) {
+      assert.throws(() => upgraded.prepare("INSERT INTO context_items VALUES (?,?,'boolean','test',0,NULL)").run(id!, kind!), /CHECK/);
+    }
+  } finally { upgraded.close(); }
+});
+
 test("old saved profiles ignore the retired time rule and keep the other selections", async t => {
   await mkdir(resolve("tmp"), { recursive: true });
   const directory = await mkdtemp(resolve("tmp/context-upgrade-"));
@@ -437,16 +501,16 @@ test("old saved profiles ignore the retired time rule and keep the other selecti
   const options = { profiles, tools: [registerBackendTimeTool()], catalog: storage.contextCatalog };
   const context = new ContextService(options);
   await context.initialize();
-  assert.deepEqual(context.profile("session-chat"), { usage: "session-chat", items: { ...defaults, [timeTool]: false } });
+  assert.deepEqual(context.profile("session-chat"), { usage: "session-chat", history, items: { ...defaults, [timeTool]: false } });
   assert.deepEqual(context.profile("persistent-chat"), {
-    usage: "persistent-chat", items: { ...disabled.items, [inputSource]: true, [timeTool]: true },
+    usage: "persistent-chat", history: disabled.history, items: { ...disabled.items, [inputSource]: true, [timeTool]: true },
   });
   assert.ok(!context.catalog().some(item => item.id === retiredTimeRule));
   const saved = await profiles.load();
   assert.ok(saved?.filter(profile => profile.usage !== "scheduled-task")
-    .every(profile => profile.version === 2 && profile.items[retiredTimeRule] === true));
-  assert.equal(saved?.find(profile => profile.usage === "scheduled-task")?.version, 2);
-  assert.deepEqual(context.profile("scheduled-task"), { usage: "scheduled-task", items: scheduledDefaults });
+    .every(profile => profile.version === 3 && profile.items[retiredTimeRule] === true));
+  assert.equal(saved?.find(profile => profile.usage === "scheduled-task")?.version, 3);
+  assert.deepEqual(context.profile("scheduled-task"), { usage: "scheduled-task", history, items: scheduledDefaults });
 
   const readPreviousInputAt = () => { throw new Error("Gap mode was disabled"); };
   const session = context.prepareRun({
@@ -480,7 +544,7 @@ test("a failed profile save keeps the committed selection and subsequent saves s
       load: async () => profiles,
       save: async next => {
         if (fail) throw new Error("File write failed");
-        profiles = structuredClone(next.map(profile => ({ ...profile, version: 2 })));
+        profiles = structuredClone(next.map(profile => ({ ...profile, version: 3 })));
       },
     },
     tools: [registerBackendTimeTool()],
@@ -505,7 +569,7 @@ for (const savedHistory of [undefined, false]) {
       catalog: mockCatalog(),
       profiles: {
         load: async () => profiles,
-        save: async saved => { profiles = saved.map(profile => ({ ...profile, version: 2 })); },
+        save: async saved => { profiles = saved.map(profile => ({ ...profile, version: 3 })); },
       },
       tools: [registerBackendTimeTool()],
     };
@@ -513,10 +577,11 @@ for (const savedHistory of [undefined, false]) {
     await initial.initialize();
     const restored = new ContextService(options);
     await restored.initialize();
-    assert.deepEqual(profiles.filter(profile => profile.usage !== "scheduled-task"), manual);
+    assert.ok(profiles.every(profile => profile.version === 3 && !Object.hasOwn(profile.items, historyRule)));
     assert.equal(restored.profile("session-chat").items[messageTime], 4);
-    assert.equal(restored.profile("persistent-chat").items[historyRule], false);
-    assert.deepEqual(restored.profile("scheduled-task").items, { ...scheduledDefaults, [historyRule]: savedHistory ?? true });
+    assert.equal(restored.profile("persistent-chat").history.enabled, false);
+    assert.deepEqual(restored.profile("scheduled-task").items, scheduledDefaults);
+    assert.equal(restored.profile("scheduled-task").history.enabled, savedHistory ?? true);
   });
 }
 

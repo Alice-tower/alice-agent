@@ -2,7 +2,7 @@ import { z } from "zod";
 import { RunIdSchema } from "../api/contracts.ts";
 import type { DeveloperSettings, ModelSettings, ModelPolicyInput, ModelPolicy, ModelUsage, ModelUsageInput, Conversation, ConversationDetail, ExecutionSnapshot, PersistentChatDetail, PersistentChatSubmission, ProviderDetails, ProviderInput, ProviderTestInput, RunSubmission, ServerInfo, SubmitMessage } from "../api/contracts.ts";
 import type { SystemPromptInput, ContextCatalogEdit, ContextCatalogItem, ContextPreview, ContextPreviewInput, ContextProfile, ContextSelection, ContextUsage } from "../api/contracts.ts";
-import type { CompressionSettings, ModelRequestDetail, ModelRequestGroup, ModelRequestScope, TokenCounts } from "../api/contracts.ts";
+import type { ImageInfo, CompressionSettings, ModelRequestDetail, ModelRequestGroup, ModelRequestScope, TokenCounts } from "../api/contracts.ts";
 import type { ScheduledTaskPlan, ScheduledTaskPlanInput, ScheduledTaskPlanPage, ScheduledTaskPlanQuery, ScheduledTaskRun, ScheduledTaskRunPage, ScheduledTaskRunQuery, ScheduledTaskSummary, ScheduledTaskUpcoming } from "../api/scheduled-tasks.ts";
 
 export interface ConnectionInput { baseUrl: string; token: string }
@@ -60,6 +60,8 @@ export interface DesktopBridge {
   enableScheduledTaskPlan(id: string, enabled: boolean): Promise<BridgeResult<ScheduledTaskPlan>>;
   acknowledgeScheduledTaskFailures(ids: string[]): Promise<BridgeResult<ScheduledTaskSummary>>;
   retryScheduledTaskRun(id: string, requestId: string): Promise<BridgeResult<ScheduledTaskRun>>;
+  uploadImage(bytes: ArrayBuffer): Promise<BridgeResult<ImageInfo>>;
+  readImage(id: string): Promise<BridgeResult<ArrayBuffer>>;
   submit(id: string, message: SubmitMessage): Promise<BridgeResult<RunSubmission>>;
   persistentChat(): Promise<BridgeResult<PersistentChatDetail>>;
   submitPersistentChat(message: SubmitMessage): Promise<BridgeResult<PersistentChatSubmission>>;

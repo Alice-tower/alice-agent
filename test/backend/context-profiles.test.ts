@@ -12,7 +12,7 @@ async function profilePath(t: TestContext): Promise<string> {
   return resolve(directory, "context-profiles.json");
 }
 
-test("context profile storage reads legacy entries and saves typed version 2 selections", async t => {
+test("context profile storage reads legacy entries and saves typed version 3 selections", async t => {
   const path = await profilePath(t);
   const store = new FileContextProfileStore(path);
   assert.equal(await store.load(), undefined);
@@ -25,18 +25,18 @@ test("context profile storage reads legacy entries and saves typed version 2 sel
   assert.equal(await readFile(path, "utf8"), mixed);
 
   const selections: ContextProfile[] = [
-    { usage: session.usage, items: { "rule.history": false, "rule.limit": 0 } },
-    { usage: persistent.usage, items: { "rule.history": true, "rule.note": "notes", "tool.backend-time": false } },
+    { usage: session.usage, history: { enabled: false, userImages: 2, toolImages: "placeholder" }, items: { "rule.limit": 0 } },
+    { usage: persistent.usage, history: { enabled: true, userImages: "all", toolImages: 3 }, items: { "rule.note": "notes", "tool.backend-time": false } },
   ];
   await store.save(selections);
-  const expected = selections.map(selection => ({ ...selection, version: 2 }));
+  const expected = selections.map(selection => ({ ...selection, version: 3 }));
   assert.deepEqual(JSON.parse(await readFile(path, "utf8")), expected);
   assert.deepEqual(await new FileContextProfileStore(path).load(), expected);
 });
 
 test("context profile storage rejects unknown versions and preserves the file", async t => {
   const path = await profilePath(t);
-  const unsupported = JSON.stringify([{ usage: "session-chat", items: {}, version: 3 }]);
+  const unsupported = JSON.stringify([{ usage: "session-chat", items: {}, version: 4 }]);
   await writeFile(path, unsupported);
 
   await assert.rejects(new FileContextProfileStore(path).load(), { name: "ZodError" });

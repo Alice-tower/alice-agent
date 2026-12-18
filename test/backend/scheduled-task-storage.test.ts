@@ -31,9 +31,9 @@ test("v9 databases gain schedules without changing existing conversations and co
   const path = resolve(directory, "alice.sqlite");
   const initial = openSqliteStorage(path);
   const plan = once();
-  const catalog = { id: "rule.history", kind: "conversation-history", configType: "boolean", displayName: "旧历史", sortOrder: 0 } as const;
+  const catalog = { id: "rule.history", kind: "conversation-history", configType: "boolean", displayName: "旧历史" } as const;
   const { id: sessionId } = initial.chat.createConversation();
-  initial.contextCatalog.initialize([catalog]);
+  initial.contextCatalog.update([catalog]);
   initial.close();
   const legacy = new DatabaseSync(path);
   try {
@@ -44,7 +44,7 @@ test("v9 databases gain schedules without changing existing conversations and co
   const upgraded = openSqliteStorage(path);
   try {
     assert.equal(upgraded.chat.listConversations()[0]?.id, sessionId);
-    assert.deepEqual(upgraded.contextCatalog.initialize([]), [catalog, initialSystemPrompt]);
+    assert.deepEqual(upgraded.contextCatalog.initialize([catalog]), [catalog, initialSystemPrompt]);
     assert.deepEqual(upgraded.scheduledTasks.upcoming(), []);
     upgraded.scheduledTasks.savePlan(plan);
   } finally { upgraded.close(); }

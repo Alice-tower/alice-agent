@@ -2,14 +2,17 @@ import { DatabaseSync } from "node:sqlite";
 import type { ContextCatalogStore } from "../context/index.ts";
 import type { ScheduledTaskStore } from "../scheduled-tasks/index.ts";
 import { SqliteChatEvents } from "./chat-events.ts";
-import { migrateSystemPrompts, SqliteContextCatalogStore } from "./context-catalog.ts";
+import { migrateHistorySettings, migrateSystemPrompts, SqliteContextCatalogStore } from "./context-catalog.ts";
 import type { ChatStore, PersistentChatStore } from "./contracts.ts";
 import { createModelRequestTables, migrateModelRequests } from "./model-requests.ts";
 import { migrateScheduledInputSource } from "./scheduled-source-migration.ts";
 import { createScheduledTaskTables, SqliteScheduledTaskStore } from "./scheduled-tasks.ts";
 import { SqliteChatStore } from "./sqlite.ts";
 
-const schemaVersion = 13;
+const historySettingsSchemaVersion = 15;
+const schemaVersion = historySettingsSchemaVersion;
+const userImageSchemaVersion = 14;
+const requestDetailsSchemaVersion = 13;
 const chatSchemaVersion = 5;
 const firstCatalogSchemaVersion = 6;
 const phasedCatalogSchemaVersion = 7;
@@ -49,7 +52,8 @@ function supportedVersion(db: DatabaseSync) {
   if (version !== 0 && version !== chatSchemaVersion && version !== firstCatalogSchemaVersion
     && version !== phasedCatalogSchemaVersion && version !== contextCatalogSchemaVersion
     && version !== modelRequestsSchemaVersion && version !== scheduledTasksSchemaVersion
-    && version !== scheduledSourceSchemaVersion && version !== systemPromptsSchemaVersion && version !== schemaVersion) {
+    && version !== scheduledSourceSchemaVersion && version !== systemPromptsSchemaVersion
+    && version !== requestDetailsSchemaVersion && version !== userImageSchemaVersion && version !== schemaVersion) {
     throw new Error("Unsupported database version; refusing to modify user data.");
   }
   return version;
@@ -136,6 +140,7 @@ function initialize(db: DatabaseSync): void {
     if (version < scheduledTasksSchemaVersion) createScheduledTaskTables(db);
     if (version === scheduledTasksSchemaVersion) migrateScheduledInputSource(db);
     if (version <= scheduledSourceSchemaVersion) migrateSystemPrompts(db);
+    if (version < historySettingsSchemaVersion) migrateHistorySettings(db);
     if (version < modelRequestsSchemaVersion) createModelRequestTables(db);
     else if (version <= systemPromptsSchemaVersion) migrateModelRequests(db);
     db.exec("UPDATE model_request_records SET status='interrupted' WHERE status='running'");

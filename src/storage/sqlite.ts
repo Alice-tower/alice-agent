@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { ConversationSchema, RunIdSchema, RunSchema, type ChatMessage, type Conversation, type SubmitMessage } from "../api/contracts.ts";
-import type { UserMessagePrefix } from "../api/contracts.ts";
+import type { ImageInfo, UserMessagePrefix } from "../api/contracts.ts";
 import type { AssistantEvent, ModelRequestRecord, ToolInvocationUpdate } from "../run-execution/index.ts";
 import type { ToolInvocation } from "../runtime/index.ts";
+import { inputPreview } from "./chat-input.ts";
 import { SqliteChatEvents } from "./chat-events.ts";
 import type { ChatStore, RunRecord } from "./contracts.ts";
 import { SqliteTextSchema } from "./sqlite-text.ts";
@@ -83,15 +84,15 @@ export class SqliteChatStore implements ChatStore {
   findRequest(conversationId: string, requestId: string) {
     const existing = this.#events(conversationId).findRequest(requestId);
     if (!existing) return undefined;
-    const { run, text, ...prefix } = existing;
-    return { run: { ...run, conversationId }, input: { requestId, text }, ...prefix };
+    const { run, text, ...details } = existing;
+    return { run: { ...run, conversationId }, input: { requestId, text, ...(details.images && { imageIds: details.images.map(image => image.id) }) }, ...details };
   }
 
-  startRun(run: Omit<RunRecord, "id">, input: SubmitMessage, prefix?: UserMessagePrefix): RunRecord {
+  startRun(run: Omit<RunRecord, "id">, input: SubmitMessage, prefix?: UserMessagePrefix, images?: ImageInfo[]): RunRecord {
     const { conversationId } = run;
-    const started = this.#events(conversationId).startRun(run, input.text, prefix, () => {
+    const started = this.#events(conversationId).startRun(run, input.text, prefix, images, () => {
       this.#db.prepare("UPDATE session_chat_state SET title=? WHERE session_id=? AND title=?")
-        .run(input.text.slice(0, 40), conversationId, newTitle);
+        .run(inputPreview(input.text, 40), conversationId, newTitle);
     });
     return { ...started, conversationId };
   }

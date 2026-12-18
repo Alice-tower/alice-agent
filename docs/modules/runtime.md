@@ -11,6 +11,7 @@
 | `runtime` / `AgentRuntime` | 对外执行契约，以事件流返回单次任务的进度和结果；见 [contracts.ts](../../src/runtime/contracts.ts) |
 | `runtime` / `createPiRuntime` | 创建基于 Pi 循环的运行时，接驳项目 Provider、工具及执行控制；见 [pi-runtime.ts](../../src/runtime/pi-runtime.ts) |
 | `runtime` / `RuntimeTool` | 工具接入运行时的公共契约，组合模型可见定义与实际执行能力；见 [contracts.ts](../../src/runtime/contracts.ts) |
+| `tools` / `registerViewImageTool` | 注册查看图片工具，按注入的读图能力获取图片并检查当前上下文是否已有相同内容。见 [view-image.ts](../../src/tools/view-image.ts) |
 | `tools` / `registerBackendTimeTool` | 注册只读时间工具及其目录信息。工具查询后端机器时间。见 [tools/index.ts](../../src/tools/index.ts) |
 
 ## 相关模块
@@ -28,9 +29,11 @@
 
 运行时向编排层提供生成开始、内部文字增量、完整模型消息及工具事件。工具通过参数与权限检查后，运行时发出登记请求，等编排层确认登记已提交才调用工具。收到确认后会再次检查取消信号。若此时确认还未调用，运行时报告跳过。已观察到的实际工具结果和取消等待产生的通知分别处理。异常结束的模型消息标记为未完成，供编排层在任务结束后发布残留内容。文字增量用于后端保存与恢复，不直接交给前端。
 
-运行时提供完整消息与工具结果供调用方续接。进程意外退出后的工具结果由编排层根据已提交的流水判定，结果未知时由用户核对。
+`RuntimeTool.execute` 返回 `RuntimeToolResult`，其中 `content` 为非空的文本和图片片段列表。运行时校验结果，把相同顺序的内容交给 `tool-end` 事件和本次任务的后续推理。纯文本工具可使用 `textToolResult`。单段纯文本在模型消息中仍可用字符串表示。各供应商的工具图片转换见 [对话识图](provider.md#对话识图)。
 
-调用方可提供 `prepareContext`，由运行时在每次请求 Provider 前调用，准备当前推理的消息视图。当前内置规则都在任务启动时完成组装。工具定义和允许名单走独立的运行时参数。 [Provider 接驳](../../src/runtime/provider-bridge.ts)
+运行时提供完整消息与工具结果供调用方续接。`view_image` 通过结果的 `image` 字段将单张快照的引用和元数据传给任务编排层。公开快照和 SQLite 只保存文本与引用。没有快照引用的临时工具图片仍以格式占位。进程意外退出后的工具结果由编排层根据已提交的流水判定，结果未知时由用户核对。
+
+调用方可提供 `prepareContext`，由运行时在每次请求 Provider 前调用，准备当前推理的消息视图。当前内置规则都在任务启动时完成组装。工具定义和允许名单走独立的运行时参数。每次请求根据实际组装结果更新本任务可见的图片，按完整图片内容比较，同轮工具结果也参与去重。工具只通过 `hasImage` 查询是否重复。若同轮工具返回的图片使累计 Base64 大小超过[含图请求上限](provider.md#对话识图)，保留已完成的工具结果，停止后续工具和模型调用，任务标为失败。 [Provider 接驳](../../src/runtime/provider-bridge.ts)
 
 调用方可提供模型请求记录回调。运行时绑定本次推理的轮次、消息角色、可用工具和工具结果标识，把发送时捕获的请求交给任务执行层保存。每次发送的收尾回调最多执行一次，回传请求状态与已收到的 Token 用量。同一计数多次上报时取最新值，流异常结束也保留已收到的计数。收尾回调异常不改变推理结果。取消或本轮推理结束后，运行时忽略迟到的发送和用量通知。 [请求记录](backend/database.md#model_request_records)
 
